@@ -308,9 +308,17 @@ impl ToolExecutor {
                     class: None,
                     limit: args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize,
                 };
-                let res = MindPalaceStore::new(dir)
+                let mut res = MindPalaceStore::new(dir)
                     .search_for_case(&state.case_id, &query)
                     .map_err(|e| e.to_string())?;
+                if state.policy.isolate_case_scope {
+                    res.hits.retain(|hit| {
+                        let src = hit.source_case_id.trim();
+                        src == state.case_id
+                            || src.is_empty()
+                            || matches!(src, "manual" | "operator-manual")
+                    });
+                }
                 Ok((serde_json::to_value(res).unwrap_or(Value::Null), None))
             }
 
@@ -328,6 +336,16 @@ impl ToolExecutor {
         state: &CaseState,
         args: &Value,
     ) -> std::result::Result<Value, String> {
+        if state.policy.isolate_case_scope {
+            return Ok(json!({
+                "isolated_case_scope": true,
+                "nodes": [],
+                "edges": [],
+                "hits": [],
+                "paths": [],
+                "note": "query_estate_graph is disabled in single-point isolated scope mode (isolate_case_scope=true) to prevent cross-Case asset and cognition bleed."
+            }));
+        }
         let estate = self
             .broker
             .estate_graph()
@@ -1127,7 +1145,7 @@ pub(crate) fn operator_ban_reason_for_intent(
     state: &holmes_kernel::CaseState,
     intent: &Intent,
 ) -> Option<String> {
-    if super::cognition::is_prohibited_captcha_solver_text(&format!(
+    if super::cognition::contains_hard_captcha_solver_library(&format!(
         "{} {}",
         intent.title, intent.description
     )) {
@@ -2074,18 +2092,6 @@ pub fn enforce_hygiene_and_operator_bans_on_open_queue(broker: &RuntimeBroker) {
     let Ok(state) = broker.store().read_arc() else {
         return;
     };
-    let active_custom_goal_ids: Vec<String> = state
-        .goals
-        .values()
-        .filter(|g| {
-            matches!(
-                g.status,
-                holmes_kernel::GoalStatus::Open | holmes_kernel::GoalStatus::InProgress
-            ) && !matches!(g.id.as_str(), "goal-1" | "goal-2" | "goal-3")
-                && state.is_operator_or_lead_goal(&g.id)
-        })
-        .map(|g| g.id.clone())
-        .collect();
 
     let sweep_intents: Vec<Intent> = state
         .intents
@@ -2099,7 +2105,7 @@ pub fn enforce_hygiene_and_operator_bans_on_open_queue(broker: &RuntimeBroker) {
 
     for mut it in sweep_intents {
         let was_open = it.status == IntentStatus::Open;
-        let is_captcha_solver = super::cognition::is_prohibited_captcha_solver_text(&format!(
+        let is_captcha_solver = super::cognition::contains_hard_captcha_solver_library(&format!(
             "{} {}",
             it.title, it.description
         ));
@@ -2149,21 +2155,12 @@ pub fn enforce_hygiene_and_operator_bans_on_open_queue(broker: &RuntimeBroker) {
                 .upsert_intent(ActorRole::Runtime, "queue-hygiene", it);
             continue;
         }
-        if it.priority < 450
-            && active_custom_goal_ids.iter().any(|gid| {
-                it.goal_id.as_deref() == Some(gid.as_str())
-                    || it.description.contains(gid)
-                    || it.title.contains(gid)
-            })
-        {
-            it.priority = 450;
-            let _ = broker
-                .store()
-                .upsert_intent(ActorRole::Runtime, "queue-hygiene", it);
-        } else if was_open
+        if was_open
+            && it.created_by_role != Some(ActorRole::Operator)
+            && it.system1_origin.is_none()
             && it.priority > 25
-            && it.priority < 400
-            && is_census_or_sweep_intent(&it.id, &it.title, &it.description)
+            && it.priority < 260
+            && is_census_or_sweep_intent(it.kind, &it.id, &it.title, &it.description)
         {
             it.priority = 25;
             let _ = broker

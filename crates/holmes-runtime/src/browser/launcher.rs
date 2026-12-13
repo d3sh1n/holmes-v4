@@ -401,6 +401,7 @@ pub struct BrowserManager {
     dedicated_processes: tokio::sync::Mutex<BTreeMap<String, SpawnedBrowserProcess>>,
     slots: tokio::sync::RwLock<BTreeMap<String, Arc<BrowserSlot>>>,
     test_cdp_endpoint: Mutex<Option<String>>,
+    ephemeral_poc: std::sync::RwLock<Option<Arc<crate::broker::EphemeralPocRegistry>>>,
 }
 
 impl BrowserManager {
@@ -411,7 +412,18 @@ impl BrowserManager {
             dedicated_processes: tokio::sync::Mutex::new(BTreeMap::new()),
             slots: tokio::sync::RwLock::new(BTreeMap::new()),
             test_cdp_endpoint: Mutex::new(None),
+            ephemeral_poc: std::sync::RwLock::new(None),
         }
+    }
+
+    pub fn set_ephemeral_poc_registry(&self, reg: Arc<crate::broker::EphemeralPocRegistry>) {
+        if let Ok(mut g) = self.ephemeral_poc.write() {
+            *g = Some(reg);
+        }
+    }
+
+    fn current_ephemeral_poc(&self) -> Option<Arc<crate::broker::EphemeralPocRegistry>> {
+        self.ephemeral_poc.read().ok().and_then(|g| g.clone())
     }
 
     /// Inject a deterministic loopback mock CDP WebSocket URL for unit/integration tests so zero
@@ -492,6 +504,9 @@ impl BrowserManager {
             BTreeMap::new(),
         )
         .await?;
+        if let Some(reg) = self.current_ephemeral_poc() {
+            slot.bind_ephemeral_poc_registry(reg);
+        }
         let arc_slot = Arc::new(slot);
 
         let mut wguard = self.slots.write().await;
@@ -541,6 +556,9 @@ impl BrowserManager {
             BTreeMap::new(),
         )
         .await?;
+        if let Some(reg) = self.current_ephemeral_poc() {
+            slot.bind_ephemeral_poc_registry(reg);
+        }
         let arc_slot = Arc::new(slot);
         self.slots
             .write()
@@ -568,6 +586,9 @@ impl BrowserManager {
             egress_proxy_url,
         )
         .await?;
+        if let Some(reg) = self.current_ephemeral_poc() {
+            slot.bind_ephemeral_poc_registry(reg);
+        }
         self.dedicated_processes.lock().await.insert(
             clean.clone(),
             SpawnedBrowserProcess::from_external_cdp(cdp, egress_proxy_url.to_string()),
@@ -589,14 +610,18 @@ impl BrowserManager {
         origin_pinned_headers: BTreeMap<String, BTreeMap<String, String>>,
     ) -> Result<BrowserSlot> {
         let cdp = self.ensure_shared_cdp(egress_proxy_url).await?;
-        BrowserSlot::create_isolated(
+        let slot = BrowserSlot::create_isolated(
             label.to_string(),
             cdp,
             self.store.clone(),
             egress_proxy_url,
             origin_pinned_headers,
         )
-        .await
+        .await?;
+        if let Some(reg) = self.current_ephemeral_poc() {
+            slot.bind_ephemeral_poc_registry(reg);
+        }
+        Ok(slot)
     }
 
     pub async fn get_slot(&self, slot_name: &str) -> Option<Arc<BrowserSlot>> {

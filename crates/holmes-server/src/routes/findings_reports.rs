@@ -456,6 +456,38 @@ fn distill_desensitized_verification_hint(
         holmes_kernel::VerificationSpec::CrashTrace {
             binary_target_id, ..
         } => format!("crash_trace on binary `{binary_target_id}`"),
+        holmes_kernel::VerificationSpec::HttpRace {
+            race_requests,
+            min_winning_responses,
+            ..
+        } => {
+            let summary_reqs: Vec<String> = race_requests
+                .iter()
+                .map(|s| {
+                    let clean_u = holmes_kernel::sanitize_sequence_template_url(&s.url);
+                    let path_tmpl = anonymize_url_path_template(&clean_u);
+                    format!(
+                        "{} <target-origin>{}",
+                        s.method.to_ascii_uppercase(),
+                        path_tmpl
+                    )
+                })
+                .collect();
+            format!(
+                "http_race [{}] -> min_wins={} (credentials & bodies omitted)",
+                summary_reqs.join(" || "),
+                min_winning_responses
+            )
+        }
+        holmes_kernel::VerificationSpec::AsyncOob {
+            trigger_spec,
+            min_hits,
+            ..
+        } => {
+            let inner =
+                distill_desensitized_verification_hint(trigger_spec, case_state, finding_target);
+            format!("async_oob (min_hits={min_hits}; trigger={inner}; token omitted)")
+        }
     }
 }
 
@@ -529,18 +561,25 @@ pub(super) async fn sign_finding(
 
         let mut allowed_cases = BTreeSet::new();
         allowed_cases.insert(pre_state.case_id.clone());
-        if let Some(ref pid) = pre_state.program_id {
+        if !pre_state.policy.isolate_case_scope
+            && let Some(ref pid) = pre_state.program_id
+            && !holmes_kernel::is_dedicated_isolated_program_prefix(pid)
+        {
             if let Ok(prog) = state.program_store().load(pid) {
                 for sc in prog.source_cases {
-                    allowed_cases.insert(sc);
+                    let is_isolated_sib = state
+                        .case_dir(&sc)
+                        .and_then(|d| CaseStore::new(d).read_arc().ok())
+                        .is_some_and(|s| s.policy.isolate_case_scope);
+                    if !is_isolated_sib {
+                        allowed_cases.insert(sc);
+                    }
                 }
             }
             for (cid, dir) in state.list_case_dirs() {
-                if CaseStore::new(dir)
-                    .read_arc()
-                    .ok()
-                    .is_some_and(|s| s.program_id.as_deref() == Some(pid.as_str()))
-                {
+                if CaseStore::new(dir).read_arc().ok().is_some_and(|s| {
+                    s.program_id.as_deref() == Some(pid.as_str()) && !s.policy.isolate_case_scope
+                }) {
                     allowed_cases.insert(cid);
                 }
             }
@@ -557,6 +596,7 @@ pub(super) async fn sign_finding(
                 tags,
                 source_case_id: pre_state.case_id.clone(),
                 published_at_ms: now_ms(),
+                mechanism_template: None,
             },
             allowed_cases,
         ))
@@ -568,6 +608,14 @@ pub(super) async fn sign_finding(
         .store()
         .sign_finding_latest(&fid, req.approved, req.reason)
         .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
+
+    if req.approved
+        && let Some(evo_store) = broker
+            .evolution_store()
+            .or_else(|| Some(state.evolution_store()))
+    {
+        record_signed_finding_experience_telemetry(&evo_store, &updated, &fid);
+    }
 
     let mut mp_published = false;
     let mut mp_warning: Option<String> = None;
@@ -592,6 +640,80 @@ pub(super) async fn sign_finding(
         "mind_palace_published": mp_published,
         "mind_palace_warning": mp_warning,
     })))
+}
+
+fn record_signed_finding_experience_telemetry(
+    evo_store: &holmes_kernel::PlatformEvolutionStore,
+    state: &holmes_kernel::CaseState,
+    finding_id: &str,
+) {
+    let Some(finding) = state.findings.get(finding_id) else {
+        return;
+    };
+    let Some(attempt) = finding
+        .attempt_id
+        .as_deref()
+        .and_then(|aid| state.attempts.get(aid))
+    else {
+        return;
+    };
+    let mut all_assets: BTreeSet<String> = attempt.mounted_card_ids.clone();
+    all_assets.extend(attempt.explicitly_cited_card_ids.iter().cloned());
+    if all_assets.is_empty() {
+        all_assets.insert(holmes_kernel::BASELINE_UNEXPOSED_ASSET_ID.to_string());
+    }
+    let snap = evo_store
+        .load_snapshot()
+        .unwrap_or_else(|_| holmes_kernel::EvolutionSnapshot::default_seeded());
+    let digest_by_id: std::collections::BTreeMap<String, String> = snap
+        .playbooks
+        .iter()
+        .map(|p| {
+            (
+                p.id.clone(),
+                holmes_kernel::compute_single_playbook_digest(p),
+            )
+        })
+        .collect();
+    let telem_store = holmes_kernel::ExperienceTelemetryStore::new(evo_store.directory());
+    let stage = format!("finding_signed:{finding_id}");
+    let recorded_at_ms = now_ms();
+    for asset_id in all_assets {
+        let content_digest = digest_by_id
+            .get(&asset_id)
+            .cloned()
+            .or_else(|| {
+                state.imported_cards.get(&asset_id).map(|card| {
+                    let bytes = serde_json::to_vec(card).unwrap_or_default();
+                    blake3::hash(&bytes).to_hex().to_string()
+                })
+            })
+            .unwrap_or_else(|| blake3::hash(asset_id.as_bytes()).to_hex().to_string());
+        let entry = holmes_kernel::ExperienceTelemetry {
+            asset_id,
+            content_digest,
+            case_id: state.case_id.clone(),
+            attempt_id: attempt.id.clone(),
+            intent_id: attempt.intent_id.clone(),
+            model_route: attempt.model_route.clone(),
+            target_features: std::collections::BTreeMap::new(),
+            mission_phase: "signoff".into(),
+            mounted_card_ids: attempt.mounted_card_ids.clone(),
+            explicitly_cited_card_ids: attempt.explicitly_cited_card_ids.clone(),
+            coverage_delta: 0,
+            unlocked_gap_count: 0,
+            duplicate_probe_count: 0,
+            token_cost: 0,
+            elapsed_ms: 0,
+            verified_signed_outcome: Some("signed".into()),
+            false_narrowed: false,
+            pending_async: false,
+            stage: stage.clone(),
+            idempotency_key: None,
+            recorded_at_ms,
+        };
+        let _ = telem_store.record_live(entry, false);
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -861,7 +983,20 @@ pub(super) async fn export_program_report(
 pub(super) async fn all_findings(State(state): State<AppState>) -> impl IntoResponse {
     let mut list = Vec::new();
     for (case_id, dir) in state.list_case_dirs() {
-        if let Ok(st) = CaseStore::new(dir).read_arc() {
+        let store = CaseStore::new(dir);
+        if let Some(idx) = holmes_kernel::ProjectionSqliteIndex::open_if_fresh(&store)
+            && let Ok(summary) = idx.query_findings_summary()
+        {
+            for finding in summary
+                .findings
+                .into_iter()
+                .filter(|f| f.status != holmes_kernel::FindingStatus::Rejected)
+            {
+                list.push(json!({ "case_id": case_id, "finding": finding }));
+            }
+            continue;
+        }
+        if let Ok(st) = store.read_arc() {
             for finding in st
                 .findings
                 .values()
@@ -890,9 +1025,10 @@ pub(super) async fn list_mind_palace(
     Query(q): Query<MpQuery>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let mp = MindPalaceStore::new(state.mind_palace_dir());
-    let res = mp
+    let q_case = q.case_id.as_deref().unwrap_or("*").trim();
+    let mut res = mp
         .search_for_case(
-            q.case_id.as_deref().unwrap_or("*"),
+            q_case,
             &MindPalaceSearchQuery {
                 text: q.text,
                 tag: q.tag,
@@ -901,6 +1037,17 @@ pub(super) async fn list_mind_palace(
             },
         )
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if q_case != "*"
+        && state
+            .case_dir(q_case)
+            .and_then(|d| CaseStore::new(d).read_arc().ok())
+            .is_some_and(|s| s.policy.isolate_case_scope)
+    {
+        res.hits.retain(|hit| {
+            let src = hit.source_case_id.trim();
+            src == q_case || src.is_empty() || matches!(src, "manual" | "operator-manual")
+        });
+    }
     Ok(Json(serde_json::to_value(res).unwrap_or(Value::Null)))
 }
 
@@ -921,6 +1068,8 @@ pub(super) struct PublishMpReq {
     program_id: Option<String>,
     #[serde(default = "default_ttl")]
     ttl_days: u64,
+    #[serde(default)]
+    mechanism_template: Option<holmes_kernel::MechanismTemplate>,
 }
 
 fn default_ttl() -> u64 {
@@ -957,34 +1106,56 @@ pub(super) async fn publish_mind_palace(
     };
     let mut allowed = req.allowed_case_ids;
     if allowed.is_empty() {
-        if let Some(explicit_pid) = req
+        let src_is_isolated = card_state
+            .as_ref()
+            .is_some_and(|st| st.policy.isolate_case_scope);
+        if src_is_isolated && !is_manual_card {
+            allowed.insert(src_trimmed.to_string());
+        } else if let Some(explicit_pid) = req
             .program_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if let Ok(prog) = state.program_store().load(explicit_pid) {
-                for sc in prog.source_cases {
-                    allowed.insert(sc);
+            if !holmes_kernel::is_dedicated_isolated_program_prefix(explicit_pid) {
+                if let Ok(prog) = state.program_store().load(explicit_pid) {
+                    for sc in prog.source_cases {
+                        let is_iso = state
+                            .case_dir(&sc)
+                            .and_then(|d| CaseStore::new(d).read_arc().ok())
+                            .is_some_and(|s| s.policy.isolate_case_scope);
+                        if !is_iso {
+                            allowed.insert(sc);
+                        }
+                    }
                 }
-            }
-            for (cid, dir) in state.list_case_dirs() {
-                if CaseStore::new(dir)
-                    .read_arc()
-                    .ok()
-                    .is_some_and(|s| s.program_id.as_deref() == Some(explicit_pid))
-                {
-                    allowed.insert(cid);
+                for (cid, dir) in state.list_case_dirs() {
+                    if CaseStore::new(dir).read_arc().ok().is_some_and(|s| {
+                        s.program_id.as_deref() == Some(explicit_pid)
+                            && !s.policy.isolate_case_scope
+                    }) {
+                        allowed.insert(cid);
+                    }
                 }
+            } else if !is_manual_card {
+                allowed.insert(src_trimmed.to_string());
             }
         } else if !is_manual_card {
             allowed.insert(src_trimmed.to_string());
             if let Some(ref st) = card_state
+                && !st.policy.isolate_case_scope
                 && let Some(ref pid) = st.program_id
+                && !holmes_kernel::is_dedicated_isolated_program_prefix(pid)
                 && let Ok(prog) = state.program_store().load(pid)
             {
                 for sc in prog.source_cases {
-                    allowed.insert(sc);
+                    let is_iso = state
+                        .case_dir(&sc)
+                        .and_then(|d| CaseStore::new(d).read_arc().ok())
+                        .is_some_and(|s| s.policy.isolate_case_scope);
+                    if !is_iso {
+                        allowed.insert(sc);
+                    }
                 }
             }
         }
@@ -1002,6 +1173,7 @@ pub(super) async fn publish_mind_palace(
         tags: req.tags,
         source_case_id: req.source_case_id,
         published_at_ms: now_ms(),
+        mechanism_template: req.mechanism_template,
     };
     let hit = mp
         .publish(
@@ -1015,6 +1187,9 @@ pub(super) async fn publish_mind_palace(
     if let Ok(programs) = state.program_store().list() {
         let ts = now_ms();
         for prog in &programs {
+            if holmes_kernel::is_dedicated_isolated_program_prefix(&prog.id) {
+                continue;
+            }
             let _ = state
                 .estate_graph()
                 .import_legacy_program_and_palace(prog, Some(&mp), ts);
@@ -1034,6 +1209,9 @@ pub(super) async fn revoke_mind_palace(
     if let Ok(programs) = state.program_store().list() {
         let ts = now_ms();
         for prog in &programs {
+            if holmes_kernel::is_dedicated_isolated_program_prefix(&prog.id) {
+                continue;
+            }
             let _ = state
                 .estate_graph()
                 .import_legacy_program_and_palace(prog, Some(&mp), ts);

@@ -44,7 +44,7 @@ pub(super) async fn bind_case_program(
     let prog = pstore
         .load(&req.program_id)
         .map_err(|_| api_err(StatusCode::NOT_FOUND, "target AssetProgram not found"))?;
-    let _updated = broker
+    let updated = broker
         .store()
         .link_program(
             ActorRole::Operator,
@@ -54,7 +54,7 @@ pub(super) async fn bind_case_program(
             req.focus_targets,
         )
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
-    if !prog.targets.is_empty() {
+    if !updated.policy.isolate_case_scope && !prog.targets.is_empty() {
         let mut inherited = false;
         let mut last_err: Option<String> = None;
         for _ in 0..8 {
@@ -104,10 +104,18 @@ pub(super) async fn bind_case_program(
         }
     }
     if let Ok(latest) = broker.store().read_arc() {
-        let _ = pstore.sync_from_case(&req.program_id, &latest);
-        let _ = state
-            .estate_graph()
-            .sync_case_state(&req.program_id, &latest);
+        if !latest.policy.isolate_case_scope
+            || holmes_kernel::is_dedicated_isolated_program_id(&req.program_id, &latest.case_id)
+        {
+            let _ = pstore.sync_from_case(&req.program_id, &latest);
+        }
+        if !latest.policy.isolate_case_scope
+            && !holmes_kernel::is_dedicated_isolated_program_prefix(&req.program_id)
+        {
+            let _ = state
+                .estate_graph()
+                .sync_case_state(&req.program_id, &latest);
+        }
     }
     Ok(Json(json!({ "ok": true, "program_id": req.program_id })))
 }
@@ -159,6 +167,20 @@ pub(super) async fn delete_case(
     std::fs::remove_dir_all(&dir)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     evict_telemetry_sidecar_cache(&dir);
+    let solo_pid = holmes_kernel::derive_isolated_program_id(&id);
+    let pstore = state.program_store();
+    if !state.root_dir.join(&id).exists() && pstore.exists(&solo_pid) {
+        let any_other_mounted = state.list_case_dirs().into_iter().any(|(cid, cdir)| {
+            cid != id
+                && CaseStore::new(cdir)
+                    .read_arc()
+                    .ok()
+                    .is_some_and(|s| s.program_id.as_deref() == Some(solo_pid.as_str()))
+        });
+        if !any_other_mounted {
+            let _ = pstore.delete(&solo_pid);
+        }
+    }
     Ok(Json(json!({ "deleted": true, "case_id": id })))
 }
 
@@ -211,6 +233,8 @@ pub(super) struct CreateCaseReq {
     #[serde(default)]
     preferred_provider_id: Option<String>,
     #[serde(default)]
+    isolate_case_scope: Option<bool>,
+    #[serde(default)]
     initial_goals: Vec<InitialGoalReq>,
 }
 
@@ -242,7 +266,7 @@ pub(super) async fn create_case(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    // Resolve AssetProgram & compute merged Scope targets + Case focus_targets.
+    // Resolve AssetProgram & compute merged Scope targets + Case focus_targets (`v4.4 A6` isolation).
     let (
         resolved_prog_id,
         all_targets,
@@ -251,35 +275,78 @@ pub(super) async fn create_case(
         prog_osint_hosts,
         prog_web_intel,
         prog_ignore_risk,
+        effective_isolate,
     ) = if let Some(pid) = explicit_prog_id {
         if !valid_case_id(&pid) {
             return Err(api_err(StatusCode::BAD_REQUEST, "invalid program_id"));
         }
+        let eff_iso = req.isolate_case_scope.unwrap_or(false);
         match pstore.load(&pid) {
             Ok(existing) => {
-                let updated_prog = if !req.targets.is_empty() {
-                    pstore
-                        .update_targets(&pid, req.targets.clone(), Vec::new())
-                        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?
-                } else {
-                    existing
-                };
-                let mut focus = req.focus_target_keys;
-                for t in &req.targets {
-                    let k = t.canonical_key();
-                    if !focus.contains(&k) {
-                        focus.push(k);
+                if eff_iso {
+                    let mut selected: Vec<TargetSpec> = Vec::new();
+                    let mut seen_keys: BTreeSet<String> = BTreeSet::new();
+                    for (k, t) in &existing.targets {
+                        if req.focus_target_keys.iter().any(|fk| fk == k)
+                            && seen_keys.insert(k.clone())
+                        {
+                            selected.push(t.clone());
+                        }
                     }
+                    for t in &req.targets {
+                        let k = t.canonical_key();
+                        if seen_keys.insert(k) {
+                            selected.push(t.clone());
+                        }
+                    }
+                    if selected.is_empty() && existing.targets.len() == 1 {
+                        selected.extend(existing.targets.values().cloned());
+                    }
+                    if selected.is_empty() {
+                        return Err(api_err(
+                            StatusCode::BAD_REQUEST,
+                            "isolated Case under shared AssetProgram requires at least one selected target or focus_target_key",
+                        ));
+                    }
+                    let focus: Vec<String> =
+                        selected.iter().map(TargetSpec::canonical_key).collect();
+                    // R2: NEVER mutate `existing.targets` on the parent AssetProgram when creating an isolated child Case!
+                    (
+                        pid,
+                        selected,
+                        focus,
+                        false,
+                        existing.osint_allowed_hosts,
+                        existing.web_intel,
+                        existing.ignore_risk_approvals,
+                        true,
+                    )
+                } else {
+                    let updated_prog = if !req.targets.is_empty() {
+                        pstore
+                            .update_targets(&pid, req.targets.clone(), Vec::new())
+                            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?
+                    } else {
+                        existing
+                    };
+                    let mut focus = req.focus_target_keys;
+                    for t in &req.targets {
+                        let k = t.canonical_key();
+                        if !focus.contains(&k) {
+                            focus.push(k);
+                        }
+                    }
+                    (
+                        pid,
+                        updated_prog.targets.values().cloned().collect::<Vec<_>>(),
+                        focus,
+                        updated_prog.auto_promote_high_confidence_assets,
+                        updated_prog.osint_allowed_hosts,
+                        updated_prog.web_intel,
+                        updated_prog.ignore_risk_approvals,
+                        false,
+                    )
                 }
-                (
-                    pid,
-                    updated_prog.targets.values().cloned().collect::<Vec<_>>(),
-                    focus,
-                    updated_prog.auto_promote_high_confidence_assets,
-                    updated_prog.osint_allowed_hosts,
-                    updated_prog.web_intel,
-                    updated_prog.ignore_risk_approvals,
-                )
             }
             Err(_) => {
                 if req.targets.is_empty() {
@@ -298,7 +365,11 @@ pub(super) async fn create_case(
                         pname,
                         String::new(),
                         req.targets.clone(),
-                        req.auto_promote_high_confidence_assets,
+                        if eff_iso {
+                            Some(req.auto_promote_high_confidence_assets.unwrap_or(false))
+                        } else {
+                            req.auto_promote_high_confidence_assets
+                        },
                         req.osint_allowed_hosts.clone(),
                         req.web_intel.clone(),
                         req.ignore_risk_approvals,
@@ -317,6 +388,7 @@ pub(super) async fn create_case(
                     created.osint_allowed_hosts,
                     created.web_intel,
                     created.ignore_risk_approvals,
+                    eff_iso,
                 )
             }
         }
@@ -327,6 +399,8 @@ pub(super) async fn create_case(
                 "Case requires at least one target or an existing program_id",
             ));
         }
+        let all_single_point = req.targets.iter().all(|t| !t.is_broad_estate_target());
+        let eff_iso = req.isolate_case_scope.unwrap_or(all_single_point);
         let mut dummy = holmes_kernel::CaseState {
             case_id: case_id.clone(),
             ..Default::default()
@@ -339,48 +413,84 @@ pub(super) async fn create_case(
             .program_name
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(derived_name);
-        let prog = match pstore.load(&derived_pid) {
-            Ok(_) => pstore
-                .update_targets(&derived_pid, req.targets.clone(), Vec::new())
-                .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?,
-            Err(_) => pstore
+        if eff_iso {
+            let solo_pid = holmes_kernel::derive_isolated_program_id(&case_id);
+            let prog = pstore
                 .create_or_update_with_risk(
-                    &derived_pid,
+                    &solo_pid,
                     pname,
                     String::new(),
                     req.targets.clone(),
-                    req.auto_promote_high_confidence_assets,
+                    Some(req.auto_promote_high_confidence_assets.unwrap_or(false)),
                     req.osint_allowed_hosts.clone(),
                     req.web_intel.clone(),
                     req.ignore_risk_approvals,
                 )
-                .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?,
-        };
-        let focus = if !req.focus_target_keys.is_empty() {
-            req.focus_target_keys
+                .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+            let focus = if !req.focus_target_keys.is_empty() {
+                req.focus_target_keys
+            } else {
+                req.targets.iter().map(TargetSpec::canonical_key).collect()
+            };
+            (
+                solo_pid,
+                req.targets.clone(),
+                focus,
+                prog.auto_promote_high_confidence_assets,
+                prog.osint_allowed_hosts,
+                prog.web_intel,
+                prog.ignore_risk_approvals,
+                true,
+            )
         } else {
-            req.targets.iter().map(TargetSpec::canonical_key).collect()
-        };
-        (
-            derived_pid,
-            prog.targets.values().cloned().collect::<Vec<_>>(),
-            focus,
-            prog.auto_promote_high_confidence_assets,
-            prog.osint_allowed_hosts,
-            prog.web_intel,
-            prog.ignore_risk_approvals,
-        )
+            let prog = match pstore.load(&derived_pid) {
+                Ok(_) => pstore
+                    .update_targets(&derived_pid, req.targets.clone(), Vec::new())
+                    .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?,
+                Err(_) => pstore
+                    .create_or_update_with_risk(
+                        &derived_pid,
+                        pname,
+                        String::new(),
+                        req.targets.clone(),
+                        req.auto_promote_high_confidence_assets,
+                        req.osint_allowed_hosts.clone(),
+                        req.web_intel.clone(),
+                        req.ignore_risk_approvals,
+                    )
+                    .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?,
+            };
+            let focus = if !req.focus_target_keys.is_empty() {
+                req.focus_target_keys
+            } else {
+                req.targets.iter().map(TargetSpec::canonical_key).collect()
+            };
+            (
+                derived_pid,
+                prog.targets.values().cloned().collect::<Vec<_>>(),
+                focus,
+                prog.auto_promote_high_confidence_assets,
+                prog.osint_allowed_hosts,
+                prog.web_intel,
+                prog.ignore_risk_approvals,
+                false,
+            )
+        }
     };
 
     let mut policy = BoundaryPolicy {
         sandbox: req.sandbox,
         rate_limit_ms: req.rate_limit_ms,
-        auto_promote_high_confidence_assets: req
-            .auto_promote_high_confidence_assets
-            .unwrap_or(prog_auto_promote),
+        auto_promote_high_confidence_assets: if effective_isolate {
+            req.auto_promote_high_confidence_assets.unwrap_or(false)
+        } else {
+            req.auto_promote_high_confidence_assets
+                .unwrap_or(prog_auto_promote)
+        },
         osint_allowed_hosts: req.osint_allowed_hosts.unwrap_or(prog_osint_hosts),
         web_intel: req.web_intel.unwrap_or(prog_web_intel),
         ignore_risk_approvals: req.ignore_risk_approvals.unwrap_or(prog_ignore_risk),
+        isolate_case_scope: effective_isolate,
         ..BoundaryPolicy::authorized_assessment_default()
     };
     if let Some(w) = req.max_concurrent_workers {
@@ -418,21 +528,23 @@ pub(super) async fn create_case(
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
 
     // Copy shared AssetProgram auth_profiles.json (into externalized `vault/` + redacted projection)
-    // & RECON_STATE.md into the new Case workspace if available (`#95` Step 1).
-    for shared_name in ["auth_profiles.json", "RECON_STATE.md"] {
-        if let Some(shared_content) = pstore.read_shared_file(&resolved_prog_id, shared_name)
-            && !shared_content.trim().is_empty()
-        {
-            if shared_name == "auth_profiles.json" {
-                let _ = holmes_runtime::persist_case_vault_and_projection(
-                    &store,
-                    &shared_content,
-                    true,
-                );
-            } else {
-                let ws = dir.join("workspace");
-                let _ = std::fs::create_dir_all(&ws);
-                let _ = std::fs::write(ws.join(shared_name), shared_content.as_bytes());
+    // & RECON_STATE.md into the new Case workspace ONLY when NOT in isolated scope mode (`#95`, `v4.4 A6`).
+    if !effective_isolate {
+        for shared_name in ["auth_profiles.json", "RECON_STATE.md"] {
+            if let Some(shared_content) = pstore.read_shared_file(&resolved_prog_id, shared_name)
+                && !shared_content.trim().is_empty()
+            {
+                if shared_name == "auth_profiles.json" {
+                    let _ = holmes_runtime::persist_case_vault_and_projection(
+                        &store,
+                        &shared_content,
+                        true,
+                    );
+                } else {
+                    let ws = dir.join("workspace");
+                    let _ = std::fs::create_dir_all(&ws);
+                    let _ = std::fs::write(ws.join(shared_name), shared_content.as_bytes());
+                }
             }
         }
     }
@@ -467,10 +579,18 @@ pub(super) async fn create_case(
     }
 
     if let Ok(latest) = store.read_arc() {
-        let _ = pstore.sync_from_case(&resolved_prog_id, &latest);
-        let _ = state
-            .estate_graph()
-            .sync_case_state(&resolved_prog_id, &latest);
+        if !latest.policy.isolate_case_scope
+            || holmes_kernel::is_dedicated_isolated_program_id(&resolved_prog_id, &latest.case_id)
+        {
+            let _ = pstore.sync_from_case(&resolved_prog_id, &latest);
+        }
+        if !latest.policy.isolate_case_scope
+            && !holmes_kernel::is_dedicated_isolated_program_prefix(&resolved_prog_id)
+        {
+            let _ = state
+                .estate_graph()
+                .sync_case_state(&resolved_prog_id, &latest);
+        }
     }
     let _ = state.ensure_live_broker(&case_id).await;
     Ok((
@@ -478,6 +598,7 @@ pub(super) async fn create_case(
         Json(json!({
             "case_id": case_id,
             "program_id": resolved_prog_id,
+            "isolate_case_scope": effective_isolate,
             "revision": store.overview().map(|o| o.revision).unwrap_or(1),
         })),
     ))
@@ -510,8 +631,16 @@ pub(super) async fn get_case(
         .read_arc()
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let program = if let Some(pid) = case_state.program_id.as_deref() {
-        let _ = state.estate_graph().sync_case_state(pid, &case_state);
-        state.program_store().sync_from_case(pid, &case_state).ok()
+        if case_state.policy.isolate_case_scope {
+            if holmes_kernel::is_dedicated_isolated_program_id(pid, &case_state.case_id) {
+                state.program_store().sync_from_case(pid, &case_state).ok()
+            } else {
+                None
+            }
+        } else {
+            let _ = state.estate_graph().sync_case_state(pid, &case_state);
+            state.program_store().sync_from_case(pid, &case_state).ok()
+        }
     } else {
         None
     };
@@ -534,6 +663,7 @@ pub(super) async fn get_case(
         }
     };
     let curator_status = holmes_agent::get_curator_status(&id);
+    let spec_repair_status = holmes_agent::get_spec_repair_status(&id);
     let mut masked_state = (*case_state).clone();
     masked_state.policy = masked_state.policy.masked_for_api();
     let effective_global_proxy_masked = state
@@ -549,6 +679,7 @@ pub(super) async fn get_case(
         "token_usage": token_usage,
         "telemetry_summary": telemetry_summary,
         "curator_status": curator_status,
+        "spec_repair_status": spec_repair_status,
         "risk_coverage_count": case_state.risk_coverage.len(),
         "overview": overview,
         "program": program,

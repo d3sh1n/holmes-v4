@@ -5,12 +5,16 @@
 //! crystallization, and runs multi-domain Truth Gate #2 verifications.
 
 pub mod browser_slots;
+pub mod concurrency_cohort;
+pub mod ephemeral_poc;
 pub mod http_client;
 pub mod operators;
 pub mod passive_harvest;
+pub mod recon_archive;
 pub mod risk_gate;
 pub mod upstream_proxy;
 pub mod verifier;
+pub mod wire_plan;
 pub mod workspace_fs;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -33,10 +37,23 @@ use crate::web_fetch::CachedWebFetch;
 use crate::web_intel::{IntelGuard, IntelGuardCacheKey};
 use crate::{Result, RuntimeError, RuntimeEvent, now_ms};
 
-pub use http_client::endpoint_role;
+pub use concurrency_cohort::{
+    HttpCohortOptions, HttpCohortResponse, HttpCohortTelemetry, MAX_CONCURRENCY_COHORT_STREAMS,
+    MAX_WORKER_MUTATING_COHORT_STREAMS,
+};
+pub use ephemeral_poc::{
+    DEFAULT_EPHEMERAL_POC_TTL, EphemeralPocGrant, EphemeralPocRegistry, MAX_EPHEMERAL_POC_BYTES,
+    validate_browser_navigation_url_zero_trust,
+};
 #[cfg(test)]
 pub(crate) use http_client::is_safe_cross_origin_redirect_header;
 pub(crate) use http_client::{detect_binary_response, read_bounded_response_body};
+pub use http_client::{
+    endpoint_role, non_auth_request_headers_map, strict_physical_envelope_calibration,
+};
+pub use recon_archive::{
+    MAX_SHADOW_RECON_HARVEST_BYTES, RECON_ARCHIVE_MAX_SHARDS, RECON_ARCHIVE_SHARD_MAX_BYTES,
+};
 #[cfg(test)]
 pub(crate) use risk_gate::verifier_command_action_class;
 pub(crate) use risk_gate::{
@@ -56,10 +73,77 @@ pub use verifier::{
 pub(crate) use verifier::{
     spawn_ephemeral_origin_header_proxy, write_ephemeral_mv3_header_extension,
 };
+pub use wire_plan::WirePlanRunOutcome;
 pub use workspace_fs::normalize_workspace_rel_path;
+
+tokio::task_local! {
+    static ACTIVE_ATTEMPT_ID: String;
+}
+
+/// Bind `attempt_id` onto the current async task scope so every `ExecutionRecord` and
+/// `EndpointObservation` recorded inside `fut` is automatically attributed (`WP2`, zero LLM spoofing).
+pub async fn with_active_attempt_id<F: std::future::Future>(
+    attempt_id: String,
+    fut: F,
+) -> F::Output {
+    ACTIVE_ATTEMPT_ID.scope(attempt_id, fut).await
+}
+
+/// Read the active `attempt_id` bound via [`with_active_attempt_id`], returning `None` if unset or blank.
+pub fn current_active_attempt_id() -> Option<String> {
+    ACTIVE_ATTEMPT_ID
+        .try_with(|id| {
+            let trimmed = id.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        })
+        .ok()
+        .flatten()
+}
+
+/// Pure `CaseState` fallback for out-of-task attribution (e.g. `EgressProxy` traffic from a
+/// `shell_exec` subprocess over `HOLMES_PROXY`): resolves `intent_id -> active_attempt_id`, or if
+/// `intent_id` is `None` and exactly one `Claimed` intent has an `active_attempt_id`, returns it
+/// (`None` when ambiguous).
+pub fn resolve_effective_attempt_id_in_state(
+    state: &CaseState,
+    intent_id: Option<&str>,
+) -> Option<String> {
+    if let Some(iid) = intent_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return state
+            .intents
+            .get(iid)
+            .and_then(|i| i.active_attempt_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+    }
+    let mut unique_claimed: Option<&str> = None;
+    for intent in state.intents.values() {
+        if intent.status == holmes_kernel::IntentStatus::Claimed
+            && let Some(aid) = intent
+                .active_attempt_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            match unique_claimed {
+                None => unique_claimed = Some(aid),
+                Some(prev) if prev == aid => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    unique_claimed.map(ToOwned::to_owned)
+}
 
 pub(crate) const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) const MAX_READ_BYTES: usize = 512 * 1024;
+/// Maximum byte span `fs_read_with_options` may inspect for windowed `byte_offset` / `around_match`
+/// reads (`5 MiB`, matching `MAX_JS_BUNDLE_CAPTURE_BYTES`).
+pub const MAX_WINDOWED_READ_BYTES: usize = 5 * 1024 * 1024;
+/// Maximum character span returned in a single windowed/auto-sliced `fs_read_with_options` call
+/// (`9,200` chars, leaving ~2,800 chars headroom for JSON envelope & quote escaping below `12,000`).
+pub const DEFAULT_FS_READ_WINDOW_CHARS: usize = 9_200;
 pub(crate) const MAX_HTTP_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 /// Bounded streaming capture allowance for `GET *.js`/`*.mjs` frontend bundles so modern
 /// Webpack/Next.js dev bundles (where `node_modules/` precedes app modules) are not truncated
@@ -175,6 +259,16 @@ pub struct HttpProbeResponse {
     pub soft_404_hint: Option<String>,
 }
 
+/// Options for `RuntimeBroker::fs_read_with_options` (`5 MiB` windowed & match-centered reading).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FsReadOptions {
+    pub start_line: Option<usize>,
+    pub end_line: Option<usize>,
+    pub byte_offset: Option<usize>,
+    pub max_chars: Option<usize>,
+    pub around_match: Option<String>,
+}
+
 /// One request's outcome inside an `http_batch`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HttpBatchItemOutcome {
@@ -191,6 +285,10 @@ pub struct HttpBatchItemOutcome {
     pub artifact_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_location: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -229,38 +327,50 @@ pub struct BlindJudgeDecision {
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repair_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_severity: Option<holmes_kernel::SeverityCandidate>,
 }
 
 /// Strictly narrative-blind evidence bundle passed to [`SemanticTruthJudge`] (`#88`).
 ///
 /// Anti-Sycophancy invariant: structurally omits Worker-authored `title`, `summary`,
 /// `impact`, `remediation`, `instance.symptom`, and chat history.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BlindJudgePacket {
     pub finding_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_id: Option<String>,
     pub class: holmes_kernel::FindingClass,
     pub severity_candidate: holmes_kernel::SeverityCandidate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_kind: Option<holmes_kernel::FindingClaimKind>,
     pub target: String,
     pub spec_kind: String,
     pub tier1_passed: bool,
     pub tier1_summary: String,
     /// Desensitized role -> observed identity fingerprints (`userId`, `orgId`, `email`, etc.; NEVER raw tokens).
+    #[serde(default)]
     pub role_identity_anchors: BTreeMap<String, BTreeSet<String>>,
     /// Fresh wire exchanges captured during Tier 1 deterministic replay.
+    #[serde(default)]
     pub tier1_wire_evidence: Vec<serde_json::Value>,
     /// Original on-wire HTTP/DOM/shell captures cited by the proposal (`finding.artifact_hashes`),
     /// populated when `tier1_passed == false` for single-use / full-table FN rescue triage.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub original_wire_artifacts: Vec<serde_json::Value>,
     /// For `CommandPoC`: full PoC script source + `EgressProxy` wire exchanges observed during replay.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_poc_audit: Option<serde_json::Value>,
     /// Calibrated or auto-clustered uniform fault baselines (`OriginResponseBaseline`, `#94` Item 9)
-    /// for the replay origin(s), plus count of distinct `Soft500`/`ServerError` paths on each origin.
+    /// for the replay origin(s), plus count of distinct `Soft5xx`/`ServerError` paths on each origin.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub origin_fault_baselines: Vec<serde_json::Value>,
+    /// Deterministic Stage-1 witness & sentinel audit (`v4.2.3` `P0.3` / `P2.9`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier1_witness_audit: Option<serde_json::Value>,
+    /// Origin-wide authentication transport evidence (`v4.2.3` `P0.4`: cookie vs proven cookie-free header auth).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_auth_transport: Option<serde_json::Value>,
 }
 
 /// Pluggable Tier 2 narrative-blind semantic judge implemented by `holmes-agent` (`#88`).
@@ -290,6 +400,7 @@ pub(crate) struct SigmaJudgeEntry {
     pub verdict: BlindJudgeVerdict,
     pub judge_model: String,
     pub reason: String,
+    pub max_severity: Option<holmes_kernel::SeverityCandidate>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -313,12 +424,14 @@ pub struct RuntimeBroker {
     revision_tx: tokio::sync::watch::Sender<u64>,
     _revision_sub: Arc<holmes_kernel::RevisionSubscription>,
     verify_singleflight: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    finding_commit_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    blind_judge_semaphore: Arc<tokio::sync::Semaphore>,
     blind_judge_sigma_ledger:
         Arc<Mutex<HashMap<PhysicalVerifySig, Arc<tokio::sync::Mutex<SigmaJudgeState>>>>>,
     http_client: reqwest::Client,
     host_last_req: Arc<Mutex<HashMap<String, Instant>>>,
     slot_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
-    slot_cookies: Arc<Mutex<HashMap<String, BTreeMap<String, String>>>>,
+    session_bus: Arc<crate::session_bus::OriginSessionBus>,
     sms_real_phone_dispatches: Arc<Mutex<HashSet<String>>>,
     dns_overrides: Arc<Mutex<HashMap<String, Vec<IpAddr>>>>,
     osint_circuit_breaker: Arc<Mutex<crate::dns::OsintCircuitBreaker>>,
@@ -326,6 +439,7 @@ pub struct RuntimeBroker {
     fs_write_lock: Arc<Mutex<()>>,
     proxy: Arc<tokio::sync::Mutex<Option<EgressProxy>>>,
     browser_manager: Arc<crate::browser::BrowserManager>,
+    ephemeral_poc: Arc<EphemeralPocRegistry>,
     semantic_judge: Arc<std::sync::RwLock<Option<Arc<dyn SemanticTruthJudge>>>>,
     approval_timeout: Duration,
     /// `#90` outbound guard terms, rebuilt only when the Case data feeding them changes.
@@ -339,11 +453,15 @@ pub struct RuntimeBroker {
     evolution_store: Arc<std::sync::RwLock<Option<holmes_kernel::PlatformEvolutionStore>>>,
     /// `#101` Cross-Case Target Estate & Knowledge Graph (`<platform_root>/platform/estate/`).
     estate_graph: Arc<Mutex<Option<Arc<dyn holmes_kernel::EstateGraphStore>>>>,
+    /// `WP9` `B2b` Optional persistent causal OOB callback daemon (`<platform_root>/platform/oob/`).
+    oob_daemon: Arc<std::sync::RwLock<Option<Arc<crate::oob_daemon::PersistentOobDaemon>>>>,
     /// Shared platform-level global upstream proxy fallback (`<platform_root>/platform/proxy_settings.json`).
     global_proxy: Arc<Mutex<SharedGlobalProxy>>,
     /// Case-wide byte-exact peripheral rejection (`401/403/404/405`) cache invalidated on any
     /// origin state mutation (`2xx/3xx` write/cookie exchange), credential update, or primitive change.
     exact_wire_cache: Arc<Mutex<ExactWireDedupCache>>,
+    /// Configurable per-step HTTP timeout (`1..=120` secs, default `30`) for `execute_wire_plan`.
+    wire_plan_step_timeout_secs: Arc<std::sync::atomic::AtomicU64>,
     /// `#83` Phase 0.2: disable `trace.jsonl` -> `trace.1.jsonl` overwrite rotation during
     /// `eval-ablation` benchmark runs so long evaluation traces are 100% lossless.
     disable_trace_rotation: Arc<std::sync::atomic::AtomicBool>,
@@ -381,7 +499,9 @@ impl RuntimeBroker {
         let persisted_sms = load_persisted_sms_dispatches(store.directory());
         let discovered_evo =
             holmes_kernel::PlatformEvolutionStore::discover_for_case_dir(store.directory());
+        let ephemeral_poc = Arc::new(EphemeralPocRegistry::new());
         let browser_manager = Arc::new(crate::browser::BrowserManager::new(store.clone()));
+        browser_manager.set_ephemeral_poc_registry(Arc::clone(&ephemeral_poc));
         let initial_rev = store.current_revision();
         let (revision_tx, _revision_rx) = tokio::sync::watch::channel(initial_rev);
         let tx_for_cb = revision_tx.clone();
@@ -411,11 +531,13 @@ impl RuntimeBroker {
             revision_tx,
             _revision_sub: revision_sub,
             verify_singleflight: Arc::new(Mutex::new(HashMap::new())),
+            finding_commit_locks: Arc::new(Mutex::new(HashMap::new())),
+            blind_judge_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
             blind_judge_sigma_ledger: Arc::new(Mutex::new(HashMap::new())),
             http_client,
             host_last_req: Arc::new(Mutex::new(HashMap::new())),
             slot_locks: Arc::new(Mutex::new(HashMap::new())),
-            slot_cookies: Arc::new(Mutex::new(HashMap::new())),
+            session_bus: Arc::new(crate::session_bus::OriginSessionBus::new()),
             sms_real_phone_dispatches: Arc::new(Mutex::new(persisted_sms)),
             dns_overrides: Arc::new(Mutex::new(HashMap::new())),
             osint_circuit_breaker: Arc::new(Mutex::new(crate::dns::OsintCircuitBreaker::default())),
@@ -423,6 +545,7 @@ impl RuntimeBroker {
             fs_write_lock: Arc::new(Mutex::new(())),
             proxy: Arc::new(tokio::sync::Mutex::new(None)),
             browser_manager,
+            ephemeral_poc,
             semantic_judge: Arc::new(std::sync::RwLock::new(None)),
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
             intel_guard_cache: Arc::new(Mutex::new(None)),
@@ -430,8 +553,10 @@ impl RuntimeBroker {
             intel_inflight: Arc::new(Mutex::new((0, 0))),
             evolution_store: Arc::new(std::sync::RwLock::new(discovered_evo)),
             estate_graph: Arc::new(Mutex::new(None)),
+            oob_daemon: Arc::new(std::sync::RwLock::new(None)),
             global_proxy: Arc::new(Mutex::new(Arc::new(std::sync::RwLock::new(None)))),
             exact_wire_cache: Arc::new(Mutex::new(ExactWireDedupCache::default())),
+            wire_plan_step_timeout_secs: Arc::new(std::sync::atomic::AtomicU64::new(30)),
             disable_trace_rotation: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-hooks"))]
             web_intel_test_dns: Arc::new(Mutex::new(HashMap::new())),
@@ -443,6 +568,136 @@ impl RuntimeBroker {
     /// Subscribe to monotonic store-level revision pulses without fixed-interval polling (`#101`).
     pub fn subscribe_revision(&self) -> tokio::sync::watch::Receiver<u64> {
         self.revision_tx.subscribe()
+    }
+
+    pub fn ephemeral_poc_registry(&self) -> &Arc<EphemeralPocRegistry> {
+        &self.ephemeral_poc
+    }
+
+    pub fn session_bus(&self) -> &Arc<crate::session_bus::OriginSessionBus> {
+        &self.session_bus
+    }
+
+    pub fn wire_plan_step_timeout_secs(&self) -> u64 {
+        self.wire_plan_step_timeout_secs
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .clamp(1, 120)
+    }
+
+    pub fn set_wire_plan_step_timeout_secs(&self, secs: u64) {
+        self.wire_plan_step_timeout_secs
+            .store(secs.clamp(1, 120), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Synchronize `Set-Cookie` and ephemeral CSRF/nonce response headers (`X-CSRF-Token`, etc.)
+    /// into `OriginSessionBus` under `slot_id` (`v4.5` Review §4.6).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync_exchange_headers_to_session_bus(
+        &self,
+        origin_or_host: &str,
+        slot_id: &str,
+        principal: Option<&str>,
+        credential_epoch: u64,
+        set_cookies: &[String],
+        resp_headers: &std::collections::BTreeMap<String, String>,
+        execution_id: Option<&str>,
+    ) -> Vec<holmes_kernel::SecretMaterialRef> {
+        let clean_slot = slot_id.trim();
+        if clean_slot.is_empty() {
+            return Vec::new();
+        }
+        let mut refs = if !set_cookies.is_empty() {
+            self.session_bus.store_set_cookies(
+                origin_or_host,
+                clean_slot,
+                principal,
+                credential_epoch,
+                set_cookies,
+                execution_id,
+            )
+        } else {
+            Vec::new()
+        };
+        let eff_principal = principal
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("browser");
+        for (hk, hv) in resp_headers {
+            if crate::session_bus::is_csrf_or_nonce_name(hk) && !hv.trim().is_empty() {
+                refs.push(self.session_bus.store_ephemeral_secret(
+                    origin_or_host,
+                    clean_slot,
+                    eff_principal,
+                    credential_epoch,
+                    hk,
+                    hv.trim(),
+                    execution_id,
+                ));
+            }
+        }
+        refs
+    }
+
+    pub fn fork_session_slot_cow(
+        &self,
+        origin_or_host: &str,
+        base_slot: &str,
+        child_slot: &str,
+    ) -> crate::session_bus::ServerSessionScopeWarning {
+        self.session_bus
+            .fork_slot_cow(origin_or_host, base_slot, child_slot)
+    }
+
+    /// Per-finding commit mutex (`v4.5` Wave 1B) preventing concurrent primary + instance
+    /// verification commits on the same `finding_id` from racing on CAS appends.
+    pub async fn acquire_finding_commit_lock(
+        &self,
+        finding_id: &str,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut map = self
+                .finding_commit_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            Arc::clone(
+                map.entry(finding_id.to_string())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        lock.lock_owned().await
+    }
+
+    /// Independent Tier-2 `BlindJudge` LLM concurrency semaphore (`v4.5` Wave 1B) so fast
+    /// deterministic Tier-1 replays never queue behind slow Tier-2 LLM judgements.
+    pub fn blind_judge_semaphore(&self) -> &Arc<tokio::sync::Semaphore> {
+        &self.blind_judge_semaphore
+    }
+
+    pub async fn mount_ephemeral_workspace_poc(&self, rel_path: &str) -> Result<String> {
+        if let Some(ref p) = *self.proxy.lock().await {
+            self.ephemeral_poc.register_forbidden_port(p.addr().port());
+        }
+        self.ephemeral_poc
+            .mount_workspace_file(
+                self.store.workspace_dir().as_path(),
+                rel_path,
+                DEFAULT_EPHEMERAL_POC_TTL,
+            )
+            .await
+    }
+
+    pub fn validate_browser_navigation_url(
+        &self,
+        raw_url: &str,
+        has_native_cdp_fetch_interception: bool,
+    ) -> Result<Url> {
+        let state = self.store.read_arc()?;
+        validate_browser_navigation_url_zero_trust(
+            raw_url,
+            &state,
+            Some(&self.ephemeral_poc),
+            has_native_cdp_fetch_interception,
+        )
     }
 
     /// Attach or clear the Tier 2 narrative-blind semantic judge (`#88`).
@@ -508,6 +763,35 @@ impl RuntimeBroker {
 
     pub fn estate_graph(&self) -> Option<Arc<dyn holmes_kernel::EstateGraphStore>> {
         self.estate_graph.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn set_oob_daemon(&self, daemon: Option<Arc<crate::oob_daemon::PersistentOobDaemon>>) {
+        if let Some(ref d) = daemon
+            && let Ok(st) = self.store.read_arc()
+            && !st.case_id.trim().is_empty()
+        {
+            d.register_case_store(&st.case_id, self.store.clone());
+        }
+        if let Ok(mut g) = self.oob_daemon.write() {
+            *g = daemon;
+        }
+    }
+
+    pub fn with_oob_daemon(
+        self,
+        daemon: Option<Arc<crate::oob_daemon::PersistentOobDaemon>>,
+    ) -> Self {
+        self.set_oob_daemon(daemon);
+        self
+    }
+
+    pub fn oob_daemon(&self) -> Option<Arc<crate::oob_daemon::PersistentOobDaemon>> {
+        self.oob_daemon.read().ok().and_then(|g| g.clone())
+    }
+
+    pub async fn trigger_async_oob_wakeup(&self, token: &str) -> Result<bool> {
+        self.trigger_background_oob_verification_on_wakeup(token)
+            .await
     }
 
     pub fn set_disable_trace_rotation(&self, disable: bool) {
@@ -702,6 +986,436 @@ impl RuntimeBroker {
 
     pub fn store(&self) -> &CaseStore {
         &self.store
+    }
+}
+
+/// Context metadata for unified attributed wire exchange ingestion (`v4.5` `G-04`).
+#[derive(Clone, Debug)]
+pub struct AttributedWireIngestContext {
+    pub actor: ActorRole,
+    pub actor_id: String,
+    pub active_intent_id: Option<String>,
+    pub active_auth_profile: Option<String>,
+    pub source: String,
+    pub observed_at_ms: u64,
+}
+
+/// Summary returned by [`RuntimeBroker::ingest_attributed_wire_exchanges`] (`v4.5` `G-04`).
+#[derive(Clone, Debug, Default)]
+pub struct AttributedWireIngestResult {
+    pub ingested_wire_count: usize,
+    pub ingested_wire_summaries: Vec<serde_json::Value>,
+    pub minted_wire_hashes: std::collections::BTreeSet<String>,
+}
+
+fn sanitize_wire_observation_role(raw: Option<&str>) -> String {
+    let Some(r) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "browser".into();
+    };
+    let cleaned: String = r
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        "browser".into()
+    } else {
+        cleaned
+    }
+}
+
+fn resolve_in_scope_wire_origin(state: &CaseState, parsed: &url::Url) -> Option<String> {
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.path().starts_with("/__holmes_poc/") {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let port = parsed.port_or_known_default();
+    if state.policy.denied_by(host, parsed.path()).is_some() {
+        return None;
+    }
+    let cand = holmes_kernel::normalize_web_origin_url(parsed.as_str())
+        .unwrap_or_else(|| parsed.origin().ascii_serialization());
+    let is_loopback = |h: &str| {
+        matches!(
+            h.trim()
+                .trim_matches(['[', ']'])
+                .to_ascii_lowercase()
+                .as_str(),
+            "localhost" | "127.0.0.1" | "::1"
+        )
+    };
+    for t in state.targets.values() {
+        if let holmes_kernel::TargetSpec::WebOrigin { origin, .. } = t {
+            let norm_t = holmes_kernel::normalize_web_origin_url(origin)
+                .unwrap_or_else(|| origin.trim_end_matches('/').to_string());
+            if norm_t.eq_ignore_ascii_case(&cand) {
+                return Some(norm_t);
+            }
+            if is_loopback(host)
+                && let Ok(tu) = url::Url::parse(&norm_t)
+                && let Some(th) = tu.host_str()
+                && is_loopback(th)
+                && tu.scheme().eq_ignore_ascii_case(parsed.scheme())
+                && tu.port_or_known_default() == port
+            {
+                return Some(norm_t);
+            }
+        }
+    }
+    state.is_network_in_scope(host, port).then_some(cand)
+}
+
+impl RuntimeBroker {
+    /// Unified single-exchange attributed wire ingestion entry point (`v4.5` `G-04`).
+    pub fn ingest_attributed_wire_exchange(
+        &self,
+        ctx: &AttributedWireIngestContext,
+        exchange: crate::browser::CapturedNetworkExchange,
+        should_register_artifact: bool,
+    ) -> AttributedWireIngestResult {
+        self.ingest_attributed_wire_exchanges(ctx, vec![(exchange, should_register_artifact)])
+    }
+
+    /// Unified attributed wire ingestion pipeline (`v4.5` `G-04`):
+    /// stamps `attempt_id`, stores content-addressed HTTP wire artifacts, runs spec-aware
+    /// `extract_operation_with_spec` and `classify_envelope_with_spec`, harvests passive
+    /// fixtures & login sessions, and synchronizes `traffic_index.jsonl`.
+    pub fn ingest_attributed_wire_exchanges(
+        &self,
+        ctx: &AttributedWireIngestContext,
+        wire_ready: Vec<(crate::browser::CapturedNetworkExchange, bool)>,
+    ) -> AttributedWireIngestResult {
+        struct StagedWireHarvest {
+            obs: holmes_kernel::EndpointObservation,
+            parsed_url: url::Url,
+            method_upper: String,
+            request_headers: std::collections::BTreeMap<String, String>,
+            request_body: Option<String>,
+            status: u16,
+            response_headers: std::collections::BTreeMap<String, String>,
+            set_cookies: Vec<String>,
+            response_body: String,
+            artifact_hash: Option<String>,
+        }
+
+        if wire_ready.is_empty() {
+            return AttributedWireIngestResult::default();
+        }
+        let Ok(state) = self.store.read_arc() else {
+            return AttributedWireIngestResult::default();
+        };
+        let eff_attempt = self.resolve_effective_attempt_id(ctx.active_intent_id.as_deref());
+        let role = sanitize_wire_observation_role(ctx.active_auth_profile.as_deref());
+        let source_label = if ctx.source.trim().is_empty() {
+            "browser-cdp".to_string()
+        } else {
+            ctx.source.trim().to_string()
+        };
+
+        let mut minted_wire_hashes = std::collections::BTreeSet::new();
+        let mut wire_observations = Vec::new();
+        let mut staged_harvests: Vec<StagedWireHarvest> = Vec::new();
+        let mut ingested_wire_summaries = Vec::new();
+        let mut seen_wire: std::collections::BTreeSet<(String, String, u16, String)> =
+            std::collections::BTreeSet::new();
+
+        for (ex, should_register_artifact) in wire_ready {
+            if wire_observations.len() >= 64 {
+                break;
+            }
+            let Some(st) = ex.status else {
+                continue;
+            };
+            let Ok(parsed) = url::Url::parse(&ex.url) else {
+                continue;
+            };
+            let Some(canon_origin) = resolve_in_scope_wire_origin(&state, &parsed) else {
+                continue;
+            };
+            if !seen_wire.insert((ex.method.clone(), ex.url.clone(), st, role.clone())) {
+                continue;
+            }
+            let resp_body_str = ex.response_body.as_deref().unwrap_or("");
+            let resp_body_bytes = resp_body_str.as_bytes();
+            let set_cookies: Vec<String> = ex
+                .response_headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+                .flat_map(|(_, v)| {
+                    v.lines()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                })
+                .collect();
+            if source_label.starts_with("browser-cdp")
+                || !set_cookies.is_empty()
+                || ex
+                    .response_headers
+                    .keys()
+                    .any(|hk| crate::session_bus::is_csrf_or_nonce_name(hk))
+            {
+                let browser_slot_key = format!(
+                    "browser:{}",
+                    crate::browser::sanitize_slot_name(&ctx.actor_id)
+                );
+                let _ = self.sync_exchange_headers_to_session_bus(
+                    &canon_origin,
+                    &browser_slot_key,
+                    Some(&role),
+                    state.credential_epoch,
+                    &set_cookies,
+                    &ex.response_headers,
+                    None,
+                );
+                if let Some(prof) = ctx
+                    .active_auth_profile
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != browser_slot_key)
+                {
+                    let _ = self.sync_exchange_headers_to_session_bus(
+                        &canon_origin,
+                        prof,
+                        Some(&role),
+                        state.credential_epoch,
+                        &set_cookies,
+                        &ex.response_headers,
+                        None,
+                    );
+                }
+                if (200..300).contains(&st) {
+                    let _ = self.session_bus.record_protected_endpoint_2xx(
+                        &canon_origin,
+                        &browser_slot_key,
+                        parsed.path(),
+                    );
+                }
+            }
+            let artifact_hash = if should_register_artifact {
+                let redirect_location = (300..400)
+                    .contains(&st)
+                    .then(|| {
+                        ex.response_headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+                            .map(|(_, v)| v.clone())
+                    })
+                    .flatten();
+                let capture = serde_json::json!({
+                    "request": {
+                        "method": ex.method,
+                        "url": ex.url,
+                        "headers": ex.request_headers,
+                        "body": ex.request_body,
+                        "follow_redirects": false,
+                    },
+                    "response": {
+                        "status": st,
+                        "final_url": serde_json::Value::Null,
+                        "redirect_location": redirect_location,
+                        "headers": ex.response_headers,
+                        "set_cookies": set_cookies,
+                        "is_binary": false,
+                        "body_len": resp_body_bytes.len(),
+                        "body": resp_body_str,
+                    }
+                });
+                serde_json::to_vec_pretty(&capture)
+                    .ok()
+                    .and_then(|bytes| {
+                        self.store
+                            .store_artifact(
+                                ActorRole::Runtime,
+                                source_label.clone(),
+                                "application/vnd.holmes.http+json",
+                                format!("{} {}", ex.method, parsed.path()),
+                                &bytes,
+                            )
+                            .ok()
+                    })
+                    .map(|meta| {
+                        minted_wire_hashes.insert(meta.hash.clone());
+                        meta.hash
+                    })
+            } else {
+                None
+            };
+
+            let content_type = ex
+                .response_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                .map(|(_, v)| v.clone())
+                .or_else(|| ex.mime_type.clone())
+                .map(|v| v.chars().take(128).collect::<String>());
+            let req_header_names: std::collections::BTreeSet<String> = ex
+                .request_headers
+                .keys()
+                .map(|k| k.trim().to_ascii_lowercase())
+                .filter(|k| !k.is_empty() && k.len() <= 128)
+                .take(64)
+                .collect();
+            let non_auth_headers = non_auth_request_headers_map(&ex.request_headers);
+            let proto_spec = state.origin_protocol_extractors.get(&canon_origin);
+            let strict_cal = strict_physical_envelope_calibration(Some(&state), &canon_origin);
+            let req_body_keys = holmes_kernel::EndpointObservation::extract_json_body_keys(
+                ex.request_body.as_deref(),
+            );
+            let (envelope_verdict, business_code) = if (200..300).contains(&st) {
+                let (v, code) = holmes_kernel::EndpointObservation::classify_envelope_with_spec(
+                    st,
+                    content_type.as_deref(),
+                    resp_body_bytes,
+                    proto_spec,
+                    strict_cal.as_ref(),
+                );
+                (Some(v), code)
+            } else {
+                (None, None)
+            };
+            let response_envelope_deny_hint = envelope_verdict
+                == Some(holmes_kernel::EnvelopeVerdict::BusinessDenied)
+                || holmes_kernel::EndpointObservation::detect_response_envelope_deny_hint(
+                    st,
+                    content_type.as_deref(),
+                    resp_body_bytes,
+                );
+            let path_str = parsed.path().to_string();
+            let tmpl = holmes_kernel::endpoint_path_template(&path_str);
+            let method_upper = ex.method.trim().to_ascii_uppercase();
+            let obs = holmes_kernel::EndpointObservation {
+                method: ex.method.clone(),
+                origin: canon_origin.clone(),
+                path: path_str.clone(),
+                path_template: tmpl,
+                operation: holmes_kernel::EndpointObservation::extract_operation_with_spec(
+                    &ex.method,
+                    parsed.as_str(),
+                    Some(&non_auth_headers),
+                    ex.request_body.as_deref(),
+                    proto_spec,
+                ),
+                role: role.clone(),
+                vector: holmes_kernel::endpoint_vector(
+                    &path_str,
+                    parsed.query().unwrap_or(""),
+                    ex.request_body.as_deref(),
+                ),
+                status: Some(st),
+                signal: holmes_kernel::EndpointSignal::classify(Some(st), false, false),
+                content_type,
+                body_len: resp_body_bytes.len() as u64,
+                actor: ctx.actor,
+                execution_id: None,
+                artifact_hash: artifact_hash.clone(),
+                intent_id: ctx.active_intent_id.clone(),
+                on_wire: true,
+                observed_at_ms: ctx.observed_at_ms,
+                req_header_names,
+                req_body_keys,
+                response_envelope_deny_hint,
+                envelope_verdict,
+                business_code,
+                attempt_id: eff_attempt.clone(),
+            };
+            if obs.validate().is_ok() {
+                if ingested_wire_summaries.len() < 16 {
+                    ingested_wire_summaries.push(serde_json::json!({
+                        "method": obs.method,
+                        "origin": obs.origin,
+                        "path": obs.path,
+                        "status": st,
+                        "artifact_hash": artifact_hash,
+                    }));
+                }
+                if should_register_artifact || method_upper == "DELETE" {
+                    staged_harvests.push(StagedWireHarvest {
+                        obs: obs.clone(),
+                        parsed_url: parsed,
+                        method_upper,
+                        request_headers: ex.request_headers,
+                        request_body: ex.request_body,
+                        status: st,
+                        response_headers: ex.response_headers,
+                        set_cookies,
+                        response_body: resp_body_str.to_string(),
+                        artifact_hash,
+                    });
+                }
+                wire_observations.push(obs);
+            }
+        }
+
+        let ingested_wire_count = wire_observations.len();
+        if !wire_observations.is_empty() {
+            let mut cur_state = self
+                .store
+                .append_latest(
+                    ActorRole::Runtime,
+                    source_label.clone(),
+                    holmes_kernel::Event::EndpointsObserved {
+                        observations: wire_observations,
+                        source: source_label,
+                    },
+                )
+                .ok()
+                .unwrap_or(state);
+            for item in &staged_harvests {
+                if cur_state.is_obs_default_business_success(&item.obs) {
+                    let body_preview: String = item.response_body.chars().take(16_000).collect();
+                    if let Some(next_st) = self.harvest_passive_fixtures_and_login_session(
+                        &cur_state,
+                        &item.obs,
+                        &item.parsed_url,
+                        &item.method_upper,
+                        ctx.active_auth_profile.as_deref(),
+                        &item.request_headers,
+                        item.request_body.as_deref(),
+                        item.status,
+                        &item.response_headers,
+                        &item.set_cookies,
+                        &item.response_body,
+                        &body_preview,
+                        item.artifact_hash.as_deref().unwrap_or(""),
+                    ) {
+                        cur_state = next_st;
+                    }
+                }
+            }
+            let _ = self.sync_traffic_index();
+        }
+
+        AttributedWireIngestResult {
+            ingested_wire_count,
+            ingested_wire_summaries,
+            minted_wire_hashes,
+        }
+    }
+}
+
+impl RuntimeBroker {
+    /// `resolve_effective_attempt_id_in_state` when out-of-task.
+    pub fn resolve_effective_attempt_id(&self, intent_id: Option<&str>) -> Option<String> {
+        if let Some(active) = current_active_attempt_id() {
+            return Some(active);
+        }
+        let state = self.store.read_arc().ok()?;
+        resolve_effective_attempt_id_in_state(&state, intent_id)
+    }
+
+    /// Stamp `attempt_id` automatically on `ExecutionRecord` and its embedded `EndpointObservation`
+    /// (overwriting any caller-supplied `attempt_id` to prevent spoofing) and append to `CaseStore`.
+    pub fn record_execution_attributed(
+        &self,
+        mut record: holmes_kernel::ExecutionRecord,
+    ) -> holmes_kernel::Result<Arc<CaseState>> {
+        let eff_attempt = self.resolve_effective_attempt_id(record.intent_id.as_deref());
+        record.attempt_id = eff_attempt.clone();
+        if let Some(ref mut ep) = record.endpoint {
+            ep.attempt_id = eff_attempt;
+        }
+        self.store.record_execution(record)
     }
 
     pub fn approvals(&self) -> &ApprovalHub {

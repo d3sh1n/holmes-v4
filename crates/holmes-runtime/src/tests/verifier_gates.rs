@@ -95,6 +95,9 @@ async fn multi_domain_verification_runner_promotes_verified_and_falsifies_fake_f
                 appends_to: None,
                 base_severity_candidate: None,
                 instances: Vec::new(),
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -148,6 +151,9 @@ async fn multi_domain_verification_runner_promotes_verified_and_falsifies_fake_f
                 appends_to: None,
                 base_severity_candidate: None,
                 instances: Vec::new(),
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -223,6 +229,9 @@ async fn verifier_replays_state_changing_requests_only_with_approval() {
                     appends_to: None,
                     base_severity_candidate: None,
                     instances: Vec::new(),
+                    claim_kind: None,
+                    attempt_id: None,
+                    claim: None,
                 },
             )
             .unwrap();
@@ -505,6 +514,9 @@ async fn prefix_artifact_reads_subdir_receipts_proxy_ban_hygiene_and_verifier_co
                     appends_to: None,
                     base_severity_candidate: None,
                     instances: Vec::new(),
+                    claim_kind: None,
+                    attempt_id: None,
+                    claim: None,
                 },
             )
             .unwrap();
@@ -599,6 +611,9 @@ async fn prefix_artifact_reads_subdir_receipts_proxy_ban_hygiene_and_verifier_co
                 appends_to: None,
                 base_severity_candidate: None,
                 instances: Vec::new(),
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -648,6 +663,9 @@ async fn prefix_artifact_reads_subdir_receipts_proxy_ban_hygiene_and_verifier_co
                 appends_to: None,
                 base_severity_candidate: None,
                 instances: Vec::new(),
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -805,6 +823,9 @@ async fn issue_85_verifier_blocks_bac_error_status_and_ignored_path_id_while_ver
                     appends_to: None,
                     base_severity_candidate: None,
                     instances: Vec::new(),
+                    claim_kind: None,
+                    attempt_id: None,
+                    claim: None,
                 },
             )
             .unwrap();
@@ -1101,6 +1122,9 @@ async fn issue_87_verifier_fail_closed_sentinel_error_diff_and_declaration_first
                     appends_to: None,
                     base_severity_candidate: None,
                     instances: Vec::new(),
+                    claim_kind: None,
+                    attempt_id: None,
+                    claim: None,
                 },
             )
             .unwrap();
@@ -1659,6 +1683,9 @@ async fn issue_88_tier1_http_sequence_header_assertions_and_scoped_browser_proxy
                     appends_to: None,
                     base_severity_candidate: None,
                     instances: Vec::new(),
+                    claim_kind: None,
+                    attempt_id: None,
+                    claim: None,
                 },
             )
             .unwrap();
@@ -1681,6 +1708,8 @@ async fn issue_88_tier1_http_sequence_header_assertions_and_scoped_browser_proxy
                     expect_body_not_contains: None,
                     expect_header_contains: None,
                     extract_json_pointers: BTreeMap::from([("proj_id".into(), "/id".into())]),
+                    expect_json_pointer_equals: Default::default(),
+                    expect_json_pointer_ne_var: Default::default(),
                 },
                 holmes_kernel::HttpSequenceStep {
                     method: "DELETE".into(),
@@ -1693,6 +1722,8 @@ async fn issue_88_tier1_http_sequence_header_assertions_and_scoped_browser_proxy
                     expect_body_not_contains: None,
                     expect_header_contains: None,
                     extract_json_pointers: BTreeMap::new(),
+                    expect_json_pointer_equals: Default::default(),
+                    expect_json_pointer_ne_var: Default::default(),
                 },
                 holmes_kernel::HttpSequenceStep {
                     method: "GET".into(),
@@ -1705,6 +1736,8 @@ async fn issue_88_tier1_http_sequence_header_assertions_and_scoped_browser_proxy
                     expect_body_not_contains: None,
                     expect_header_contains: None,
                     extract_json_pointers: BTreeMap::new(),
+                    expect_json_pointer_equals: Default::default(),
+                    expect_json_pointer_ne_var: Default::default(),
                 },
             ],
         },
@@ -1741,6 +1774,8 @@ async fn issue_88_tier1_http_sequence_header_assertions_and_scoped_browser_proxy
                     expect_body_not_contains: None,
                     expect_header_contains: None,
                     extract_json_pointers: BTreeMap::new(),
+                    expect_json_pointer_equals: Default::default(),
+                    expect_json_pointer_ne_var: Default::default(),
                 },
                 holmes_kernel::HttpSequenceStep {
                     method: "POST".into(),
@@ -1753,6 +1788,8 @@ async fn issue_88_tier1_http_sequence_header_assertions_and_scoped_browser_proxy
                     expect_body_not_contains: None,
                     expect_header_contains: None,
                     extract_json_pointers: BTreeMap::new(),
+                    expect_json_pointer_equals: Default::default(),
+                    expect_json_pointer_ne_var: Default::default(),
                 },
                 holmes_kernel::HttpSequenceStep {
                     method: "GET".into(),
@@ -1765,6 +1802,8 @@ async fn issue_88_tier1_http_sequence_header_assertions_and_scoped_browser_proxy
                     expect_body_not_contains: Some("enterprise-locked".into()),
                     expect_header_contains: None,
                     extract_json_pointers: BTreeMap::new(),
+                    expect_json_pointer_equals: Default::default(),
+                    expect_json_pointer_ne_var: Default::default(),
                 },
             ],
         },
@@ -2110,6 +2149,9 @@ async fn issue_89_error_diff_gate_b_no_conflict_wire_query_bytes_oob_inconclusiv
                     appends_to: None,
                     base_severity_candidate: None,
                     instances: Vec::new(),
+                    claim_kind: None,
+                    attempt_id: None,
+                    claim: None,
                 },
             )
             .unwrap();
@@ -2441,12 +2483,14 @@ async fn slice_a2_runtime_octet_stream_env_utf8_and_blind_judge() {
                         verdict: BlindJudgeVerdict::Verified,
                         reason: "Confirmed production credentials in /.env cleartext".into(),
                         repair_hint: None,
+                        max_severity: None,
                     })
                 } else {
                     Ok(BlindJudgeDecision {
                         verdict: BlindJudgeVerdict::Falsified,
                         reason: format!("Missing cleartext in body: {body}"),
                         repair_hint: None,
+                        max_severity: None,
                     })
                 }
             })
@@ -2502,6 +2546,9 @@ async fn slice_a2_runtime_octet_stream_env_utf8_and_blind_judge() {
                 appends_to: None,
                 base_severity_candidate: None,
                 instances: Vec::new(),
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -2613,6 +2660,7 @@ async fn slice_a2_runtime_verify_finding_falsifies_uniform_origin_500_baseline()
                     verdict: BlindJudgeVerdict::Falsified,
                     reason: "Uniform 500 origin fault baseline".into(),
                     repair_hint: None,
+                    max_severity: None,
                 })
             })
         }
@@ -2667,6 +2715,9 @@ async fn slice_a2_runtime_verify_finding_falsifies_uniform_origin_500_baseline()
                 appends_to: None,
                 base_severity_candidate: None,
                 instances: Vec::new(),
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -2789,6 +2840,7 @@ async fn issue_100_blind_judge_needle_slicing_and_unconditional_supporting_wire_
                     verdict: BlindJudgeVerdict::Verified,
                     reason: "Wire evidence confirmed".into(),
                     repair_hint: None,
+                    max_severity: None,
                 })
             })
         }
@@ -2857,6 +2909,9 @@ async fn issue_100_blind_judge_needle_slicing_and_unconditional_supporting_wire_
                 appends_to: None,
                 instances: Vec::new(),
                 base_severity_candidate: None,
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -2969,6 +3024,9 @@ async fn issue_100_blind_judge_needle_slicing_and_unconditional_supporting_wire_
                 appends_to: None,
                 instances: Vec::new(),
                 base_severity_candidate: None,
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -3161,6 +3219,9 @@ async fn issue_100_spoofed_image_jpeg_ssrf_preserves_cleartext_and_verifies() {
                 appends_to: None,
                 instances: Vec::new(),
                 base_severity_candidate: None,
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -3299,6 +3360,9 @@ async fn issue_101_slice1_broker_revision_watch_and_verify_singleflight_coalesci
                 appends_to: None,
                 instances: Vec::new(),
                 base_severity_candidate: None,
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -3454,6 +3518,9 @@ async fn v42_stage2_stopped_case_blocks_manual_and_instance_verification_with_ze
                     verifications: Vec::new(),
                 }],
                 base_severity_candidate: None,
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -3629,6 +3696,9 @@ async fn v42_stage2_signed_and_rejected_findings_freeze_verification_with_zero_h
                         verifications: Vec::new(),
                     }],
                     base_severity_candidate: None,
+                    claim_kind: None,
+                    attempt_id: None,
+                    claim: None,
                 },
             )
             .unwrap();
@@ -3651,6 +3721,9 @@ async fn v42_stage2_signed_and_rejected_findings_freeze_verification_with_zero_h
                 repair_hint: None,
                 artifact_hashes: [art.hash.clone()].into(),
                 verified_at_ms: 1,
+                max_severity: None,
+                claim_hash: None,
+                expired: false,
             },
         )
         .unwrap();
@@ -3785,6 +3858,7 @@ async fn v42_stage4_asymmetric_sigma_phys_blind_judge_throttling_and_tier1_pendi
                     verdict: v,
                     reason: format!("mock sigma decision {v:?}"),
                     repair_hint: None,
+                    max_severity: None,
                 })
             })
         }
@@ -3830,6 +3904,9 @@ async fn v42_stage4_asymmetric_sigma_phys_blind_judge_throttling_and_tier1_pendi
         appends_to: None,
         instances: Vec::new(),
         base_severity_candidate: None,
+        claim_kind: None,
+        attempt_id: None,
+        claim: None,
     };
 
     // Part A: Positive (`Verified`) representative reuse requires Tier-1 physical pass on every sibling!

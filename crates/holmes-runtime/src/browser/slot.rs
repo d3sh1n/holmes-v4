@@ -13,7 +13,9 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::browser::cdp::CdpClient;
-use crate::browser::network::{NetworkCaptureRing, ReplayOverrides, ResolvedReplaySpec};
+use crate::browser::network::{
+    CapturedNetworkExchange, NetworkCaptureRing, ReplayOverrides, ResolvedReplaySpec,
+};
 use crate::browser_bundle::{
     HOOK_CRYPTO_LOG_JS, HOOK_FETCH_LOG_JS, HOOK_XHR_LOG_JS, JEV_SNAPSHOT_JS,
 };
@@ -113,11 +115,14 @@ pub struct BrowserSlot {
     current_title: Arc<RwLock<String>>,
     /// Map of `normalized_origin` -> headers injected ONLY when request URL's Web Origin matches (`#89`).
     origin_pinned_headers: Arc<RwLock<BTreeMap<String, BTreeMap<String, String>>>>,
+    active_auth_profile: Arc<RwLock<Option<String>>>,
     network_ring: Arc<Mutex<NetworkCaptureRing>>,
     dialog_log: Arc<Mutex<Vec<CapturedJsDialog>>>,
     last_blocked: Arc<Mutex<Option<(DenialKind, String)>>>,
     jev_actions: Mutex<Vec<CachedJevAction>>,
     listener_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    fetch_interception_active: Arc<std::sync::atomic::AtomicBool>,
+    ephemeral_poc: Arc<RwLock<Option<Arc<crate::broker::EphemeralPocRegistry>>>>,
     closed: std::sync::atomic::AtomicBool,
 }
 
@@ -309,6 +314,9 @@ impl BrowserSlot {
         let network_ring = Arc::new(Mutex::new(NetworkCaptureRing::default()));
         let dialog_log = Arc::new(Mutex::new(Vec::new()));
         let last_blocked = Arc::new(Mutex::new(None));
+        let fetch_interception_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ephemeral_poc: Arc<RwLock<Option<Arc<crate::broker::EphemeralPocRegistry>>>> =
+            Arc::new(RwLock::new(None));
 
         // Subscribe BEFORE enabling CDP domains so zero initial events are missed.
         let mut events_rx = cdp.subscribe_events();
@@ -320,6 +328,8 @@ impl BrowserSlot {
         let ring_state = Arc::clone(&network_ring);
         let dialog_state = Arc::clone(&dialog_log);
         let blocked_state = Arc::clone(&last_blocked);
+        let fetch_active_loop = Arc::clone(&fetch_interception_active);
+        let ephemeral_poc_loop = Arc::clone(&ephemeral_poc);
 
         let listener_handle = tokio::spawn(async move {
             loop {
@@ -342,6 +352,8 @@ impl BrowserSlot {
                             &pinned_hdrs,
                             &ring_state,
                             &blocked_state,
+                            &fetch_active_loop,
+                            &ephemeral_poc_loop,
                             &params,
                         );
                     }
@@ -523,6 +535,7 @@ impl BrowserSlot {
             sid,
         )
         .await?;
+        fetch_interception_active.store(true, std::sync::atomic::Ordering::Release);
 
         // Pre-inject stealth shim + reverse-engineering hooks (`crypto_log`, `xhr_log`, `fetch_log`).
         for script in [
@@ -551,13 +564,29 @@ impl BrowserSlot {
             current_url,
             current_title,
             origin_pinned_headers,
+            active_auth_profile: Arc::new(RwLock::new(None)),
             network_ring,
             dialog_log,
             last_blocked,
             jev_actions: Mutex::new(Vec::new()),
             listener_task: Mutex::new(Some(listener_handle)),
+            fetch_interception_active,
+            ephemeral_poc,
             closed: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    pub fn bind_ephemeral_poc_registry(&self, reg: Arc<crate::broker::EphemeralPocRegistry>) {
+        if let Ok(mut g) = self.ephemeral_poc.write() {
+            *g = Some(reg);
+        }
+    }
+
+    pub fn has_fetch_interception_active(&self) -> bool {
+        self.is_alive()
+            && self
+                .fetch_interception_active
+                .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn name(&self) -> &str {
@@ -616,7 +645,43 @@ impl BrowserSlot {
         profile_allows_target_origin(prof, target_url, &state).map_err(RuntimeError::Denied)?;
         let hdrs = extract_profile_headers(prof);
         self.pin_headers_for_origin(target_url, hdrs);
+        if let Ok(mut guard) = self.active_auth_profile.write() {
+            *guard = Some(role.to_string());
+        }
         Ok(())
+    }
+
+    pub fn active_auth_profile(&self) -> Option<String> {
+        self.active_auth_profile.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn has_inflight_ledger_bodies(&self, now_ms: u64) -> bool {
+        self.network_ring
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .has_inflight_ledger_bodies(now_ms)
+    }
+
+    pub fn drain_ready_for_wire_ledger(
+        &self,
+        now_ms: u64,
+        force_flush: bool,
+    ) -> Vec<(CapturedNetworkExchange, bool)> {
+        self.network_ring
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain_ready_for_wire_ledger(now_ms, force_flush)
+    }
+
+    pub fn drain_ready_for_body_harvest(
+        &self,
+        now_ms: u64,
+        force_flush: bool,
+    ) -> Vec<CapturedNetworkExchange> {
+        self.network_ring
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain_ready_for_body_harvest(now_ms, force_flush)
     }
 
     pub fn dialogs(&self) -> Vec<CapturedJsDialog> {
@@ -1607,137 +1672,20 @@ impl BrowserSlot {
             return Ok(None);
         }
 
-        let clean_slot: String = self
-            .name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
-                    c.to_ascii_lowercase()
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let clean_slot = if clean_slot.is_empty() {
-            "operator".to_string()
-        } else {
-            clean_slot
-        };
-
-        let mut all_origins: BTreeSet<String> = cookies_by_origin.keys().cloned().collect();
-        all_origins.extend(bearer_by_origin.keys().cloned());
-        let primary_origin = page_origin
-            .as_ref()
-            .filter(|po| all_origins.contains(*po))
-            .cloned()
-            .or_else(|| all_origins.iter().next().cloned())
-            .unwrap();
-
-        let primary_profile_id = format!("browser_{clean_slot}");
-        let mut vault_entries = Vec::new();
-
-        for orig in &all_origins {
-            let is_primary = orig == &primary_origin;
-            let slug: String = orig
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() {
-                        c.to_ascii_lowercase()
-                    } else {
-                        '_'
-                    }
-                })
-                .collect();
-            let prof_id = if is_primary {
-                primary_profile_id.clone()
-            } else {
-                format!("browser_{clean_slot}_{slug}")
-            };
-
-            let mut hdr_map = serde_json::Map::new();
-            let cookie_str = cookies_by_origin.get(orig).map(|v| v.join("; "));
-            if let Some(ref cs) = cookie_str
-                && !cs.is_empty()
-            {
-                hdr_map.insert("Cookie".into(), json!(cs));
-            }
-            let bearer_raw = bearer_by_origin.get(orig).cloned();
-            if let Some(ref tok) = bearer_raw {
-                let auth_val = if tok.starts_with("Bearer ") || tok.starts_with("bearer ") {
-                    tok.clone()
-                } else {
-                    format!("Bearer {tok}")
-                };
-                hdr_map.insert("Authorization".into(), json!(auth_val));
-            }
-
-            vault_entries.push(json!({
-                "id": prof_id,
-                "role": prof_id,
-                "allowed_origins": [orig],
-                "cookies": cookie_str,
-                "bearer": bearer_raw,
-                "headers": hdr_map,
-                "status": "active",
-                "verified": has_auth_signal,
-                "notes": format!("Synced from native CDP browser slot '{}'", self.name),
-            }));
-        }
-
-        let raw_json = serde_json::to_string(&Value::Array(vault_entries))?;
-        persist_case_vault_and_projection(&self.store, &raw_json, false)?;
-
-        // Mint `verified: true` `auth_session` primitive ONLY when genuine session/JWT material exists (#35.2).
-        if has_auth_signal {
-            let mut hashes = evidence_hashes.clone();
-            if hashes.is_empty()
-                && let Ok(meta) = self.store.store_artifact(
-                    ActorRole::Runtime,
-                    "browser-vault-sync",
-                    "application/json",
-                    format!("browser_session_sync:{}", self.name),
-                    serde_json::to_vec_pretty(&json!({
-                        "slot": self.name,
-                        "profile": primary_profile_id,
-                        "origin": primary_origin,
-                        "synced_at_ms": now_ms(),
-                    }))?
-                    .as_slice(),
-                )
-            {
-                hashes.insert(meta.hash);
-            }
-
-            if !hashes.is_empty() {
-                let prim_id = format!("prim-browser-session-{clean_slot}");
-                let prim_target = if all_origins.len() > 1 {
-                    "*".to_string()
-                } else {
-                    primary_origin.clone()
-                };
-                let _ = self.store.record_primitive(
-                    actor,
-                    actor_id,
-                    Primitive {
-                        id: prim_id,
-                        kind: "auth_session".into(),
-                        target: prim_target,
-                        summary: format!(
-                            "Verified browser session synced from slot `{}` into Vault role `{primary_profile_id}` pinned to `{primary_origin}`.",
-                            self.name
-                        ),
-                        conditions: Vec::new(),
-                        artifact_hashes: hashes,
-                        reusable_tool_id: None,
-                        verified: true,
-                        recorded_at_revision: 0,
-                        ..Primitive::default()
-                    },
-                );
-            }
-        }
-
-        Ok(Some(primary_profile_id))
+        let pinned_role = self.active_auth_profile();
+        sync_browser_captures_to_case_vault(
+            &self.store,
+            &self.name,
+            actor,
+            actor_id,
+            pinned_role.as_deref(),
+            &page_url,
+            page_origin.as_deref(),
+            &cookies_by_origin,
+            &bearer_by_origin,
+            has_auth_signal,
+            evidence_hashes,
+        )
     }
 
     pub async fn close(&self) -> Result<()> {
@@ -1784,6 +1732,8 @@ fn handle_fetch_paused(
     origin_pinned_headers: &RwLock<BTreeMap<String, BTreeMap<String, String>>>,
     network_ring: &Mutex<NetworkCaptureRing>,
     last_blocked: &Mutex<Option<(DenialKind, String)>>,
+    fetch_interception_active: &std::sync::atomic::AtomicBool,
+    ephemeral_poc: &RwLock<Option<Arc<crate::broker::EphemeralPocRegistry>>>,
     params: &Value,
 ) {
     let Some(request_id) = params.get("requestId").and_then(Value::as_str) else {
@@ -1848,6 +1798,11 @@ fn handle_fetch_paused(
         return;
     };
     let port = parsed.port_or_known_default();
+    let eff_port = port.unwrap_or(if scheme == "https" { 443 } else { 80 });
+    if let Err(err) = crate::oob_daemon::check_not_self_oob_target(host, eff_port, &[]) {
+        fail_req(DenialKind::RiskGateDenied, err.to_string());
+        return;
+    }
 
     let Ok(state) = store.read_arc() else {
         fail_req(
@@ -1872,11 +1827,20 @@ fn handle_fetch_paused(
         return;
     }
     if !state.is_network_in_scope(host, port) {
-        fail_req(
-            DenialKind::OutOfScope,
-            format!("host '{host}' is outside authorized Case Scope"),
-        );
-        return;
+        let fetch_on = fetch_interception_active.load(std::sync::atomic::Ordering::Acquire);
+        let allowed_ephemeral = fetch_on
+            && ephemeral_poc
+                .read()
+                .ok()
+                .and_then(|g| g.clone())
+                .is_some_and(|reg| reg.allows_browser_url(&parsed, true));
+        if !allowed_ephemeral {
+            fail_req(
+                DenialKind::OutOfScope,
+                format!("host '{host}' is outside authorized Case Scope"),
+            );
+            return;
+        }
     }
 
     // Record outgoing request in ring even when the browser doesn't emit a separate Network event.
@@ -2124,4 +2088,463 @@ fn build_jev_node_click_js(node_id: u64) -> String {
   return {{ ok: true, clicked_dom: true, x: r.x + r.width / 2, y: r.y + r.height / 2 }};
 }})()"#
     )
+}
+
+fn origin_to_deterministic_slug(origin: &str) -> String {
+    let mut out = String::with_capacity(origin.len());
+    let mut last_underscore = true;
+    for c in origin.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+            last_underscore = false;
+        } else if !last_underscore {
+            out.push('_');
+            last_underscore = true;
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        "origin".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn is_tracking_noise_cookie_name(name: &str) -> bool {
+    let lc = name.trim().to_ascii_lowercase();
+    lc.starts_with("_ga")
+        || lc.starts_with("_gid")
+        || lc.starts_with("_gat")
+        || lc == "_fbp"
+        || lc.starts_with("_gcl")
+        || lc.starts_with("utm_")
+        || lc.starts_with("_hj")
+}
+
+fn normalize_auth_material_fingerprint(
+    cookie_str: Option<&str>,
+    bearer_raw: Option<&str>,
+    page_url: &str,
+) -> (Option<String>, BTreeSet<String>) {
+    let norm_bearer = bearer_raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.strip_prefix("Bearer ")
+                .or_else(|| s.strip_prefix("bearer "))
+                .unwrap_or(s)
+                .trim()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty());
+
+    let mut auth_like = BTreeSet::new();
+    let mut non_tracking = BTreeSet::new();
+    if let Some(raw) = cookie_str {
+        for part in raw.split(';') {
+            let trimmed = part.trim();
+            let Some((k, v)) = trimmed.split_once('=') else {
+                continue;
+            };
+            let ck = k.trim();
+            let cv = v.trim();
+            if ck.is_empty() || cv.is_empty() {
+                continue;
+            }
+            let pair = format!("{ck}={cv}");
+            if is_auth_like_cookie(ck, cv, page_url) {
+                auth_like.insert(pair.clone());
+            }
+            if !is_tracking_noise_cookie_name(ck) {
+                non_tracking.insert(pair);
+            }
+        }
+    }
+    let chosen_cookies = if !auth_like.is_empty() {
+        auth_like
+    } else if norm_bearer.is_none() {
+        non_tracking
+    } else {
+        BTreeSet::new()
+    };
+    (norm_bearer, chosen_cookies)
+}
+
+fn is_default_worker_browser_slot(clean_slot: &str) -> bool {
+    !clean_slot.ends_with("-b")
+        && !clean_slot.ends_with("_b")
+        && (clean_slot == "worker"
+            || clean_slot.starts_with("worker_")
+            || clean_slot.starts_with("worker-"))
+}
+
+/// Deterministic 3-layer browser-to-Vault synchronization (`D0` / `Wave 0 C2`):
+/// 1. When `pinned_role` references an existing Case Vault profile, refreshes its credentials
+///    in-place while preserving 100% of existing metadata (`id`, `role`, `role_tier`,
+///    `tenant_hint`, `allowed_origins`, `notes`) — minting ZERO `browser_worker-*` clones and
+///    ZERO new `auth_session` primitives (`credential_epoch` stays invariant).
+/// 2. When `pinned_role` is `None`, deduplicates against existing active profiles on
+///    `primary_origin` by normalized auth material (`Authorization` / auth-significant cookies).
+/// 3. For genuinely new browser-captured sessions, unifies default `worker-*` slots into
+///    `browser_auto_<primary_origin_slug>` (`prim-browser-session-auto-<primary_origin_slug>`),
+///    while preserving explicit non-worker slot names (`browser_<slot>`).
+#[allow(clippy::too_many_arguments)]
+pub fn sync_browser_captures_to_case_vault(
+    store: &CaseStore,
+    slot_name: &str,
+    actor: ActorRole,
+    actor_id: &str,
+    pinned_role: Option<&str>,
+    page_url: &str,
+    page_origin: Option<&str>,
+    cookies_by_origin: &BTreeMap<String, Vec<String>>,
+    bearer_by_origin: &BTreeMap<String, String>,
+    has_auth_signal: bool,
+    evidence_hashes: &BTreeSet<String>,
+) -> Result<Option<String>> {
+    if cookies_by_origin.is_empty() && bearer_by_origin.is_empty() {
+        return Ok(None);
+    }
+    let state = store.read_arc()?;
+
+    let clean_slot: String = slot_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let clean_slot = if clean_slot.is_empty() {
+        "operator".to_string()
+    } else {
+        clean_slot
+    };
+
+    let mut all_origins: BTreeSet<String> = cookies_by_origin.keys().cloned().collect();
+    all_origins.extend(bearer_by_origin.keys().cloned());
+
+    // `N-D` + `N-3`: Prefer `page_origin` deterministically whenever it belongs to `all_origins`
+    // or matches an in-focus registered `WebOrigin` target; otherwise fall back to the first
+    // in-focus origin in `all_origins` (then BTree-first), so leaving a tab on a 3rd-party IdP/logout
+    // page never misnames `browser_auto_<slug>`.
+    let page_origin_is_owned = page_origin.is_some_and(|po| {
+        all_origins.contains(po)
+            || (!state.is_target_str_out_of_focus(po)
+                && state.targets.values().any(|t| {
+                    matches!(
+                        t,
+                        holmes_kernel::TargetSpec::WebOrigin { origin, .. }
+                            if normalize_origin_entry(origin).as_deref() == Some(po)
+                    )
+                }))
+    });
+    let primary_origin = if page_origin_is_owned {
+        page_origin.unwrap().to_string()
+    } else {
+        all_origins
+            .iter()
+            .find(|orig| !state.is_target_str_out_of_focus(orig))
+            .or_else(|| all_origins.iter().next())
+            .cloned()
+            .unwrap()
+    };
+
+    let existing_entries = ensure_case_vault_synced(store)?;
+
+    // Layer 1 (`N-B`, `N-C`): Pinned existing Vault role -> full-entry in-place refresh, zero new primitive!
+    if let Some(pinned) = pinned_role
+        .map(str::trim)
+        .filter(|r| !r.is_empty() && !matches!(r.to_ascii_lowercase().as_str(), "none" | "anon"))
+        && let Some(prev_val) = find_vault_profile_by_name(&existing_entries, pinned)
+        && let Some(prev_obj) = prev_val.as_object()
+    {
+        let mut updated_obj = prev_obj.clone();
+        let existing_id = updated_obj
+            .get("id")
+            .and_then(Value::as_str)
+            .or_else(|| updated_obj.get("role").and_then(Value::as_str))
+            .unwrap_or(pinned)
+            .to_string();
+        let prev_allowed: Vec<String> = updated_obj
+            .get("allowed_origins")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .filter_map(normalize_origin_entry)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let refresh_origin = if prev_allowed.is_empty() || prev_allowed.contains(&primary_origin) {
+            Some(primary_origin.clone())
+        } else {
+            prev_allowed
+                .iter()
+                .find(|ao| all_origins.contains(*ao))
+                .cloned()
+        };
+        let Some(ref_orig) = refresh_origin else {
+            return Ok(Some(existing_id));
+        };
+
+        let cookie_str = cookies_by_origin.get(&ref_orig).map(|v| v.join("; "));
+        let bearer_raw = bearer_by_origin.get(&ref_orig).cloned();
+        if cookie_str.is_none() && bearer_raw.is_none() {
+            return Ok(Some(existing_id));
+        }
+
+        let mut hdr_map = updated_obj
+            .get("headers")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(ref cs) = cookie_str
+            && !cs.is_empty()
+        {
+            updated_obj.insert("cookies".into(), json!(cs));
+            hdr_map.insert("Cookie".into(), json!(cs));
+            if updated_obj
+                .get("header_name")
+                .and_then(Value::as_str)
+                .is_some_and(|hn| hn.eq_ignore_ascii_case("cookie"))
+            {
+                updated_obj.insert("header_value".into(), json!(cs));
+            }
+        }
+        if let Some(ref tok) = bearer_raw {
+            let auth_val = if tok.starts_with("Bearer ") || tok.starts_with("bearer ") {
+                tok.clone()
+            } else {
+                format!("Bearer {tok}")
+            };
+            updated_obj.insert("bearer".into(), json!(tok));
+            hdr_map.insert("Authorization".into(), json!(auth_val.clone()));
+            if updated_obj
+                .get("header_name")
+                .and_then(Value::as_str)
+                .is_some_and(|hn| hn.eq_ignore_ascii_case("authorization"))
+            {
+                updated_obj.insert("header_value".into(), json!(auth_val));
+            }
+        }
+        if !hdr_map.is_empty() {
+            updated_obj.insert("headers".into(), Value::Object(hdr_map));
+        }
+        updated_obj.insert("status".into(), json!("active"));
+        if has_auth_signal {
+            updated_obj.insert("verified".into(), json!(true));
+        }
+
+        let raw_json = serde_json::to_string(&Value::Array(vec![Value::Object(updated_obj)]))?;
+        persist_case_vault_and_projection(store, &raw_json, false)?;
+        return Ok(Some(existing_id));
+    }
+
+    // Layer 2: Unpinned slot -> deduplicate against existing active profiles on `primary_origin`.
+    let primary_cookie_str = cookies_by_origin.get(&primary_origin).map(|v| v.join("; "));
+    let primary_bearer_raw = bearer_by_origin.get(&primary_origin).cloned();
+    let (inc_bearer, inc_cookies) = normalize_auth_material_fingerprint(
+        primary_cookie_str.as_deref(),
+        primary_bearer_raw.as_deref(),
+        page_url,
+    );
+    if inc_bearer.is_some() || !inc_cookies.is_empty() {
+        let already_in_vault = existing_entries.iter().any(|entry| {
+            let Some(obj) = entry.as_object() else {
+                return false;
+            };
+            if obj
+                .get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|st| st.eq_ignore_ascii_case("expired"))
+            {
+                return false;
+            }
+            let allowed: Vec<String> = obj
+                .get("allowed_origins")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .filter_map(normalize_origin_entry)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !allowed.is_empty() && !allowed.contains(&primary_origin) {
+                return false;
+            }
+            let hdrs = extract_profile_headers(entry);
+            let ex_cookie = hdrs
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+                .map(|(_, v)| v.as_str())
+                .or_else(|| obj.get("cookies").and_then(Value::as_str));
+            let ex_auth = hdrs
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                .map(|(_, v)| v.as_str())
+                .or_else(|| obj.get("bearer").and_then(Value::as_str));
+            let (ex_bearer, ex_cookies) =
+                normalize_auth_material_fingerprint(ex_cookie, ex_auth, page_url);
+            match (&inc_bearer, &ex_bearer) {
+                (Some(ib), Some(eb)) => {
+                    ib == eb && (inc_cookies.is_empty() || inc_cookies == ex_cookies)
+                }
+                (None, None) => !inc_cookies.is_empty() && inc_cookies == ex_cookies,
+                _ => false,
+            }
+        });
+        if already_in_vault {
+            return Ok(None);
+        }
+    }
+
+    // Layer 3: Genuinely new browser session -> deterministic origin-scoped naming for `worker-*` slots.
+    let is_worker_slot = is_default_worker_browser_slot(&clean_slot);
+    let primary_origin_slug = origin_to_deterministic_slug(&primary_origin);
+    let primary_profile_id = if is_worker_slot {
+        format!("browser_auto_{primary_origin_slug}")
+    } else {
+        format!("browser_{clean_slot}")
+    };
+
+    let mut vault_entries = Vec::new();
+    let origins_to_emit: BTreeSet<String> = if all_origins.contains(&primary_origin) {
+        all_origins.clone()
+    } else {
+        let mut s = all_origins.clone();
+        s.insert(primary_origin.clone());
+        s
+    };
+
+    for orig in &origins_to_emit {
+        let cookie_str = cookies_by_origin.get(orig).map(|v| v.join("; "));
+        let bearer_raw = bearer_by_origin.get(orig).cloned();
+        if cookie_str.is_none() && bearer_raw.is_none() {
+            continue;
+        }
+        let is_primary = orig == &primary_origin;
+        let slug = origin_to_deterministic_slug(orig);
+        let prof_id = if is_primary {
+            primary_profile_id.clone()
+        } else if is_worker_slot {
+            format!("browser_auto_{slug}")
+        } else {
+            format!("browser_{clean_slot}_{slug}")
+        };
+
+        let mut hdr_map = serde_json::Map::new();
+        if let Some(ref cs) = cookie_str
+            && !cs.is_empty()
+        {
+            hdr_map.insert("Cookie".into(), json!(cs));
+        }
+        if let Some(ref tok) = bearer_raw {
+            let auth_val = if tok.starts_with("Bearer ") || tok.starts_with("bearer ") {
+                tok.clone()
+            } else {
+                format!("Bearer {tok}")
+            };
+            hdr_map.insert("Authorization".into(), json!(auth_val));
+        }
+
+        vault_entries.push(json!({
+            "id": prof_id,
+            "role": prof_id,
+            "allowed_origins": [orig],
+            "cookies": cookie_str,
+            "bearer": bearer_raw,
+            "headers": hdr_map,
+            "status": "active",
+            "verified": has_auth_signal,
+            "notes": format!("Synced from native CDP browser slot '{slot_name}'"),
+        }));
+    }
+
+    if vault_entries.is_empty() {
+        return Ok(None);
+    }
+
+    let raw_json = serde_json::to_string(&Value::Array(vault_entries))?;
+    persist_case_vault_and_projection(store, &raw_json, false)?;
+
+    // Mint `verified: true` `auth_session` primitive ONLY when genuine session/JWT material exists (#35.2).
+    if has_auth_signal {
+        let mut hashes = evidence_hashes.clone();
+        if hashes.is_empty()
+            && let Ok(meta) = store.store_artifact(
+                ActorRole::Runtime,
+                "browser-vault-sync",
+                "application/json",
+                format!("browser_session_sync:{slot_name}"),
+                serde_json::to_vec_pretty(&json!({
+                    "slot": slot_name,
+                    "profile": primary_profile_id,
+                    "origin": primary_origin,
+                    "synced_at_ms": now_ms(),
+                }))?
+                .as_slice(),
+            )
+        {
+            hashes.insert(meta.hash);
+        }
+
+        if !hashes.is_empty() {
+            let auth_fp_12hex = {
+                let mut fp_hasher = blake3::Hasher::new();
+                fp_hasher.update(b"holmes-browser-auth-fp:v1:");
+                if let Some(ref b) = inc_bearer {
+                    fp_hasher.update(b"bearer:");
+                    fp_hasher.update(b.as_bytes());
+                }
+                fp_hasher.update(b"|cookies:");
+                for kv in &inc_cookies {
+                    fp_hasher.update(kv.as_bytes());
+                    fp_hasher.update(b";");
+                }
+                fp_hasher.finalize().to_hex()[..12].to_string()
+            };
+            let fp_cond = format!("auth_fp:{auth_fp_12hex}");
+            // `M2`: Identity follows the Vault profile! An unpinned default `worker-*` slot
+            // refreshes `browser_auto_<primary_origin_slug>` in place, so its corresponding
+            // `prim-browser-session-auto-<primary_origin_slug>` primitive updates `auth_fp:<12hex>`
+            // in place on cookie/JWT/CSRF rotation rather than minting `-fp-*` clones that would
+            // falsely trigger `origin_has_multi_role_capability` on a single-account target.
+            let prim_id = if is_worker_slot {
+                format!("prim-browser-session-auto-{primary_origin_slug}")
+            } else {
+                format!("prim-browser-session-{clean_slot}")
+            };
+            let prim_target = if is_worker_slot {
+                primary_origin.clone()
+            } else if all_origins.len() > 1 {
+                "*".to_string()
+            } else {
+                primary_origin.clone()
+            };
+            let _ = store.record_primitive(
+                actor,
+                actor_id,
+                Primitive {
+                    id: prim_id,
+                    kind: "auth_session".into(),
+                    target: prim_target,
+                    summary: format!(
+                        "Verified browser session synced from slot `{slot_name}` into Vault role `{primary_profile_id}` pinned to `{primary_origin}`."
+                    ),
+                    conditions: vec![fp_cond],
+                    artifact_hashes: hashes,
+                    reusable_tool_id: None,
+                    verified: true,
+                    recorded_at_revision: 0,
+                    ..Primitive::default()
+                },
+            );
+        }
+    }
+
+    Ok(Some(primary_profile_id))
 }

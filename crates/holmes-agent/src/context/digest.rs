@@ -90,6 +90,9 @@ pub fn strategist_cognitive_signature(state: &CaseState) -> u64 {
         k.hash(&mut h);
     }
     for (id, note) in &state.notes {
+        if holmes_kernel::is_adhoc_takeaway_note_id(id) {
+            continue;
+        }
         id.hash(&mut h);
         std::mem::discriminant(&note.kind).hash(&mut h);
         note.target.hash(&mut h);
@@ -238,7 +241,7 @@ pub fn build_worker_switch_tools_note(switches: AblationSwitches) -> String {
     }
     if switches.risk_coverage_ledger {
         parts.push(
-            "- `record_anomaly_lead` & `complete_intent(verified_surface_coverages=[...], satisfied_axes=[...])`: `ParamErrorOracle` folds on handler reach while tested risk areas and axes are declared explicitly; declare Stage-2 escalation leads via `record_anomaly_lead` and pair tested `(surface_key, risk_area)` closures via `verified_surface_coverages` (or `verified_risk_areas` on single-surface intents).",
+            "- `record_anomaly_lead` & flat `complete_intent(disposition, summary)`: physical wire reach, `ParamErrorOracle`, and concrete-object-ID symmetric `AuthzCrossRole` pairs fold automatically from on-wire exchanges (pass `not_applicable_axes=[\"authz_cross_role\"]` for public/single-principal surfaces, and queue Stage-2 escalation leads via `record_anomaly_lead`).",
         );
     }
     if parts.is_empty() {
@@ -246,6 +249,35 @@ pub fn build_worker_switch_tools_note(switches: AblationSwitches) -> String {
     } else {
         format!("[2D RISK LEDGER & TRAFFIC INDEX]\n{}", parts.join("\n"))
     }
+}
+
+/// Build compact zero-secret `active_vault_roles` summary for Strategist `Compact Case Digest` (`v4.2.2` `P1.2`).
+pub(crate) fn build_active_vault_roles_summary(
+    vault_entries: &[serde_json::Value],
+) -> Vec<serde_json::Value> {
+    let projected = holmes_runtime::build_redacted_projection_array(vault_entries);
+    let Some(arr) = projected.as_array() else {
+        return Vec::new();
+    };
+    arr.iter()
+        .take(12)
+        .filter_map(|item| {
+            let obj = item.as_object()?;
+            if obj.get("status").and_then(serde_json::Value::as_str) == Some("expired") {
+                return None;
+            }
+            Some(json!({
+                "role": obj.get("role").cloned().unwrap_or_else(|| json!("unknown")),
+                "role_tier": obj.get("role_tier").cloned().unwrap_or_else(|| json!("unknown")),
+                "auth_kind": obj.get("auth_kind").cloned().unwrap_or_else(|| json!("none")),
+                "allowed_origins": obj.get("allowed_origins").cloned().unwrap_or_else(|| json!([])),
+                "token_structure": obj.get("token_structure").cloned().unwrap_or_else(|| json!("none")),
+                "source_artifact_hash": obj.get("source_artifact_hash").cloned().unwrap_or(serde_json::Value::Null),
+                "self_issuable": obj.get("self_issuable").cloned().unwrap_or(serde_json::Value::Null),
+                "verified": obj.get("verified").cloned().unwrap_or(serde_json::Value::Bool(false)),
+            }))
+        })
+        .collect()
 }
 
 pub fn build_worker_origin_baseline_artifacts_block(state: &CaseState, intent: &Intent) -> String {
@@ -369,6 +401,21 @@ pub fn build_worker_tactical_playbook_and_context_with_evolution(
     evo: &EvolutionSnapshot,
     max_mounted_playbooks: usize,
 ) -> String {
+    build_worker_tactical_playbook_and_context_with_evolution_meta(
+        state,
+        intent,
+        evo,
+        max_mounted_playbooks,
+    )
+    .0
+}
+
+pub fn build_worker_tactical_playbook_and_context_with_evolution_meta(
+    state: &CaseState,
+    intent: &Intent,
+    evo: &EvolutionSnapshot,
+    max_mounted_playbooks: usize,
+) -> (String, Vec<(String, String)>) {
     let mut blocks = Vec::new();
     let (op_directives, op_bans) = crate::tools::extract_operator_directives_and_bans(state);
     if !op_directives.is_empty() || !op_bans.is_empty() {
@@ -413,9 +460,15 @@ pub fn build_worker_tactical_playbook_and_context_with_evolution(
     )
     .to_ascii_lowercase();
 
-    for card_content in
-        holmes_kernel::select_playbooks_for_haystack(&evo.playbooks, &hay, max_mounted_playbooks)
+    let mut mounted_meta = Vec::new();
+    for (card_id, card_digest, card_content) in
+        holmes_kernel::select_playbooks_for_haystack_with_meta(
+            &evo.playbooks,
+            &hay,
+            max_mounted_playbooks,
+        )
     {
+        mounted_meta.push((card_id, card_digest));
         blocks.push(card_content);
     }
 
@@ -423,7 +476,7 @@ pub fn build_worker_tactical_playbook_and_context_with_evolution(
     if !baseline_artifacts.is_empty() {
         blocks.push(baseline_artifacts);
     }
-    blocks.join("\n\n")
+    (blocks.join("\n\n"), mounted_meta)
 }
 
 pub fn build_strategist_compact_digest(
@@ -582,9 +635,10 @@ pub fn build_strategist_compact_digest(
                 HypothesisStatus::Supported => 0,
                 HypothesisStatus::Active => 1,
                 HypothesisStatus::Open => 2,
-                HypothesisStatus::Parked => 3,
-                HypothesisStatus::Refuted => 4,
-                HypothesisStatus::DeadEnd => 5,
+                HypothesisStatus::Inconclusive => 3,
+                HypothesisStatus::Parked => 4,
+                HypothesisStatus::Refuted => 5,
+                HypothesisStatus::DeadEnd => 6,
             }
         };
         active_hyps.sort_by(|a, b| {
@@ -611,7 +665,11 @@ pub fn build_strategist_compact_digest(
             digest["active_hypotheses"] = json!(active_hypotheses);
         }
 
-        let mut sorted_notes: Vec<&CognitionNote> = state.notes.values().collect();
+        let mut sorted_notes: Vec<&CognitionNote> = state
+            .notes
+            .values()
+            .filter(|n| !holmes_kernel::is_a7_structured_recon_note_id(&n.id))
+            .collect();
         sorted_notes.sort_by(|a, b| {
             b.recorded_at_revision
                 .cmp(&a.recorded_at_revision)
@@ -631,6 +689,11 @@ pub fn build_strategist_compact_digest(
             .collect();
         if !recent_cognition_notes.is_empty() {
             digest["recent_cognition_notes"] = json!(recent_cognition_notes);
+        }
+
+        let settled_surface_idx = build_strategist_settled_surface_index(state);
+        if !settled_surface_idx.is_empty() {
+            digest["settled_surface_index"] = json!(settled_surface_idx);
         }
 
         let invariants: Vec<serde_json::Value> = state
@@ -764,4 +827,131 @@ pub fn operator_chat_cursor(state: &CaseState) -> usize {
         .iter()
         .filter(|m| m.role == ChatRole::Operator)
         .count()
+}
+
+/// Global settled surface summary (`v4.4` `A7` `B5`, `<= 28` groups, `<= 3,200` chars) giving
+/// Strategist O(1) visibility into historical tested surfaces even after 500 settled Intents.
+pub(crate) fn build_strategist_settled_surface_index(state: &CaseState) -> Vec<serde_json::Value> {
+    #[derive(Default)]
+    struct SurfaceGroupAcc {
+        settled_intents: usize,
+        risk_closed: Vec<String>,
+        dead_ends: usize,
+        takeaway_count: usize,
+        latest_rev: u64,
+        latest_takeaway: String,
+    }
+
+    let mut groups: std::collections::BTreeMap<(String, String), SurfaceGroupAcc> =
+        std::collections::BTreeMap::new();
+    let default_orig = state
+        .targets
+        .values()
+        .find_map(holmes_kernel::canonical_origin_dedup_key)
+        .unwrap_or_else(|| "*".to_string());
+
+    let extract_group_key =
+        |raw_target: Option<&str>, domain_cell: Option<&str>| -> (String, String) {
+            let orig = raw_target
+                .and_then(|t| {
+                    holmes_kernel::normalize_web_origin_url(t).or_else(|| {
+                        holmes_kernel::extract_target_web_origins(t)
+                            .into_iter()
+                            .next()
+                    })
+                })
+                .unwrap_or_else(|| default_orig.clone());
+            let mod_slug = holmes_kernel::extract_module_slug_hint(domain_cell)
+                .or_else(|| holmes_kernel::extract_module_slug_hint(raw_target))
+                .unwrap_or_else(|| "root".to_string());
+            (orig, mod_slug)
+        };
+
+    for intent in state.intents.values() {
+        if !matches!(
+            intent.status,
+            IntentStatus::Completed | IntentStatus::Exhausted
+        ) {
+            continue;
+        }
+        let key = extract_group_key(intent.target.as_deref(), intent.domain_cell.as_deref());
+        let acc = groups.entry(key).or_default();
+        acc.settled_intents += 1;
+        if intent.updated_at_revision >= acc.latest_rev {
+            acc.latest_rev = intent.updated_at_revision;
+            if acc.latest_takeaway.is_empty()
+                && let Some(ref sum) = intent.outcome_summary
+            {
+                acc.latest_takeaway = holmes_kernel::clip_unicode_chars(sum.trim(), 110);
+            }
+        }
+    }
+
+    for note in state.notes.values() {
+        if !holmes_kernel::is_settled_takeaway_note_id(&note.id) || note.taint_carrying {
+            continue;
+        }
+        let linked_intent = note
+            .id
+            .strip_prefix("note-takeaway-")
+            .and_then(|iid| state.intents.get(iid));
+        let key = match linked_intent {
+            Some(it) => extract_group_key(
+                it.target.as_deref().or(note.target.as_deref()),
+                it.domain_cell.as_deref(),
+            ),
+            None => extract_group_key(note.target.as_deref(), note.target.as_deref()),
+        };
+        let acc = groups.entry(key).or_default();
+        acc.takeaway_count += 1;
+        if note.recorded_at_revision >= acc.latest_rev {
+            acc.latest_rev = note.recorded_at_revision;
+            acc.latest_takeaway = holmes_kernel::clip_unicode_chars(note.content.trim(), 110);
+        }
+    }
+
+    for rc in state.risk_coverage.values() {
+        let key = extract_group_key(Some(&rc.surface_key), Some(&rc.surface_key));
+        let acc = groups.entry(key).or_default();
+        let tag = format!("{}:{:?}", rc.risk_area, rc.outcome);
+        if acc.risk_closed.len() < 6 && !acc.risk_closed.contains(&tag) {
+            acc.risk_closed.push(tag);
+        }
+        acc.latest_rev = acc.latest_rev.max(rc.updated_at_revision);
+    }
+
+    for de in state.dead_ends.values() {
+        let key = extract_group_key(Some(&de.target), Some(&de.fingerprint));
+        let acc = groups.entry(key).or_default();
+        acc.dead_ends += 1;
+        acc.latest_rev = acc.latest_rev.max(de.recorded_at_revision);
+    }
+
+    let mut ordered: Vec<((String, String), SurfaceGroupAcc)> = groups.into_iter().collect();
+    ordered.sort_by(|a, b| {
+        b.1.latest_rev
+            .cmp(&a.1.latest_rev)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut out = Vec::new();
+    let mut used_chars = 0usize;
+    for ((orig, module), acc) in ordered.into_iter().take(28) {
+        let entry = json!({
+            "origin": orig,
+            "surface_group": module,
+            "settled_intents": acc.settled_intents,
+            "takeaways": acc.takeaway_count,
+            "dead_ends": acc.dead_ends,
+            "risk_coverage": acc.risk_closed,
+            "latest_takeaway": acc.latest_takeaway,
+        });
+        let entry_chars = entry.to_string().chars().count();
+        if !out.is_empty() && used_chars + entry_chars > 3_200 {
+            break;
+        }
+        used_chars += entry_chars;
+        out.push(entry);
+    }
+    out
 }

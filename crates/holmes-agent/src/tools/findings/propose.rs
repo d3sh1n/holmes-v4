@@ -3,8 +3,8 @@ use super::dedup::{
     instance_location_for_finding, normalize_agent_root_cause_key,
 };
 use super::normalize_spec::{
-    dedup_only_probe, normalize_verification_spec_json, validate_http_replay_truth_gate_precheck,
-    validate_verification_target_binding,
+    dedup_only_probe, normalize_verification_spec_json, sanitize_finding_target_input,
+    validate_http_replay_truth_gate_precheck, validate_verification_target_binding,
 };
 use super::synthesize_seq::{
     auto_synthesize_verification_from_artifacts, dry_check_verification_body_against_artifacts,
@@ -328,7 +328,7 @@ impl ToolExecutor {
     ) -> std::result::Result<(Value, Option<String>), String> {
         if args.get("is_security_defect").and_then(Value::as_bool) == Some(false) {
             return Err(
-                "Rejected by Negative-Result Gate: `is_security_defect=false` — non-vulnerabilities / enforced security controls MUST NOT be filed via `propose_finding`. Record negative test results via `record_dead_end`, `complete_intent(verified_surface_coverages=...)`, or `[OBSERVED]` notes in `RECON_STATE.md` instead!"
+                "Rejected by Negative-Result Gate: `is_security_defect=false` — non-vulnerabilities / enforced security controls MUST NOT be filed via `propose_finding`. Record negative test results via `record_dead_end`, `complete_intent(disposition=\"defended\", ...)`, or `[OBSERVED]` notes in `RECON_STATE.md` instead!"
                     .into(),
             );
         }
@@ -339,20 +339,59 @@ impl ToolExecutor {
                 .unwrap_or_else(|| json!("custom")),
         )
         .map_err(|e| format!("invalid finding class: {e}"))?;
+        let claim_kind: Option<holmes_kernel::FindingClaimKind> = match args.get("claim_kind") {
+            Some(v) if !v.is_null() => Some(
+                serde_json::from_value::<holmes_kernel::FindingClaimKind>(v.clone()).map_err(
+                    |e| {
+                        format!(
+                            "invalid `claim_kind` (expected \"read\", \"mutate\", or \"config\"): {e}"
+                        )
+                    },
+                )?,
+            ),
+            _ => {
+                return Err(
+                    "missing required field `claim_kind` in `propose_finding`: explicitly declare `\"read\"` (unauthorized data disclosure/read/enumeration), `\"mutate\"` (unauthorized state write/update/delete/privilege change), or `\"config\"` (origin/protocol/crypto configuration defect)."
+                        .into(),
+                );
+            }
+        };
         let severity: SeverityCandidate = serde_json::from_value(
             args.get("severity_candidate")
                 .cloned()
                 .unwrap_or_else(|| json!("medium")),
         )
         .map_err(|e| format!("invalid severity_candidate: {e}"))?;
-        let target_input = req_str(&args, "target")?;
+        let target_input = sanitize_finding_target_input(&req_str(&args, "target")?);
         let brace_expansion = expand_brace_url_target(&target_input);
         let target_raw = brace_expansion
             .as_ref()
-            .map(|(primary, _, _)| primary.clone())
+            .map(|(primary, _, _)| sanitize_finding_target_input(primary))
             .unwrap_or(target_input);
         let cur_state = store.read_arc().map_err(|e| e.to_string())?;
-        let raw_hashes = opt_str_set(&args, "artifact_hashes");
+        let mut raw_hashes = opt_str_set(&args, "artifact_hashes");
+        let resolved_wpe_id: Option<String> = opt_str(&args, "from_wire_plan_execution_id")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let dexp_id = opt_str(&args, "from_differential_experiment_id")?;
+                cur_state
+                    .differential_experiments
+                    .get(dexp_id.trim())
+                    .map(|d| d.wire_plan_execution_id.clone())
+            });
+        let source_wire_plan_exec = match resolved_wpe_id.as_deref() {
+            Some(wpe_id) => {
+                let wpe = cur_state.wire_plan_executions.get(wpe_id).ok_or_else(|| {
+                    format!(
+                        "`from_wire_plan_execution_id` '{wpe_id}' not found in `CaseState.wire_plan_executions`"
+                    )
+                })?;
+                raw_hashes.extend(wpe.all_artifact_hashes());
+                Some(wpe.clone())
+            }
+            None => None,
+        };
         let resolved_hashes = resolve_artifact_hashes(&cur_state, raw_hashes);
         let finding_id = sanitize_slug_id(&req_str(&args, "id")?, "finding");
         let finding_title = clip_utf8_bytes(&req_str(&args, "title")?, 240);
@@ -388,20 +427,23 @@ impl ToolExecutor {
                     normalize_verification_spec_json(&self.broker, &cur_state, v, &target_raw)
                         .and_then(|spec| {
                             validate_verification_target_binding(&cur_state, &target_raw, &spec)?;
-                            validate_http_replay_truth_gate_precheck(class, &spec)?;
+                            validate_http_replay_truth_gate_precheck(class, claim_kind, &spec)?;
                             Ok(spec)
                         });
                 match explicit_res {
                     Ok(spec) => Some(spec),
                     Err(explicit_err) => {
-                        if let Some(synth) = auto_synthesize_verification_from_artifacts(
-                            store,
-                            &cur_state,
-                            class,
-                            &target_raw,
-                            &resolved_hashes,
-                            &active_setup_chain,
-                        ) {
+                        if !explicit_err.contains("Rejected by Truth Gate #2")
+                            && let Some(synth) = auto_synthesize_verification_from_artifacts(
+                                store,
+                                &cur_state,
+                                class,
+                                claim_kind,
+                                &target_raw,
+                                &resolved_hashes,
+                                &active_setup_chain,
+                            )
+                        {
                             was_auto_synthesized = true;
                             Some(synth)
                         } else {
@@ -411,21 +453,85 @@ impl ToolExecutor {
                 }
             }
             _ => {
-                let synth = auto_synthesize_verification_from_artifacts(
-                    store,
-                    &cur_state,
-                    class,
-                    &target_raw,
-                    &resolved_hashes,
-                    &active_setup_chain,
-                );
-                if synth.is_some() {
+                if let Some(ref wpe) = source_wire_plan_exec {
+                    let spec = wpe
+                        .compile_frozen_verification_spec()
+                        .map_err(|e| e.to_string())?;
+                    validate_verification_target_binding(&cur_state, &target_raw, &spec)?;
+                    validate_http_replay_truth_gate_precheck(class, claim_kind, &spec)?;
                     was_auto_synthesized = true;
+                    Some(spec)
+                } else {
+                    let synth = auto_synthesize_verification_from_artifacts(
+                        store,
+                        &cur_state,
+                        class,
+                        claim_kind,
+                        &target_raw,
+                        &resolved_hashes,
+                        &active_setup_chain,
+                    );
+                    if synth.is_some() {
+                        was_auto_synthesized = true;
+                    }
+                    synth
                 }
-                synth
             }
         };
         let has_replayable_spec = derived_verification.is_some();
+        let sensitivity_rationale = opt_str(&args, "sensitivity_rationale")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        // Pillar 5 (`v4.3` §二.支柱五): Purely structural zero-keyword static-asset finding gate.
+        // Blocks routine public `.js` / `.css` / `.map` bundle padding while preserving genuine
+        // `config.js` / hardcoded-secret / sensitive SourceMap leaks backed by a real 200 wire witness.
+        if matches!(
+            class,
+            FindingClass::SensitiveDataExposure
+                | FindingClass::AuthenticationBypass
+                | FindingClass::CloudInfraMisconfig
+        ) && let Some(ref spec) = derived_verification
+            && let Some((static_url, opt_needle)) =
+                extract_single_readonly_static_asset_target(spec)
+        {
+            let Some(needle) = opt_needle.map(str::trim).filter(|s| s.len() >= 6) else {
+                return Err(format!(
+                    "Static asset finding gate rejected `{static_url}`: proposing `{class:?}` on a static asset path requires a concrete `verification.expect_body_contains` (`>= 6` chars) witnessing the exposed non-public secret/credential/config in the response body. Public `.js`/`.css`/`.map` bundles without sensitive content are NOT vulnerabilities — extract their routes and domain entities via `upsert_product_model` instead."
+                ));
+            };
+            let witnessed_in_200_wire_artifact = resolved_hashes.iter().any(|h| {
+                let is_200_wire = cur_state
+                    .resolve_observation_by_artifact(h)
+                    .is_some_and(|obs| obs.on_wire && obs.status == Some(200));
+                if !is_200_wire {
+                    return false;
+                }
+                let Ok(bytes) = store.read_artifact(h) else {
+                    return false;
+                };
+                let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+                    return false;
+                };
+                val.get("response")
+                    .and_then(|r| r.get("body"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|body| body.contains(needle))
+            });
+            if !witnessed_in_200_wire_artifact {
+                return Err(format!(
+                    "Static asset finding gate rejected `{static_url}`: `verification.expect_body_contains` ('{needle}') was not found inside any cited `HTTP 200` on-wire target artifact in `artifact_hashes`. Cite the real 200 wire artifact hash containing the secret literal."
+                ));
+            }
+            let has_valid_rationale = sensitivity_rationale
+                .as_ref()
+                .is_some_and(|r| r.chars().count() >= 20);
+            if !has_valid_rationale {
+                return Err(format!(
+                    "Static asset finding gate rejected `{static_url}`: pass `\"sensitivity_rationale\"` (`>= 20` characters) explaining the specific non-public credential, cryptographic key, private backend endpoint, or debug control plane exposed in this static asset. Routine public UI/CSS/SourceMap files must be modeled via `upsert_product_model` rather than submitted as findings."
+                ));
+            }
+        }
 
         // Local 0-Token Dry-Run Precheck (`v4.1`): when an explicit `HttpReplay` / `HttpSequence`
         // declares `expect_body_contains`, verify it against the cited on-wire response artifact
@@ -490,6 +596,13 @@ impl ToolExecutor {
             (None, _) => holmes_kernel::FindingGranularity::EndpointLogic,
         };
         let mut raw_summary = req_str(&args, "summary")?;
+        if let Some(ref sr) = sensitivity_rationale {
+            let sr_line = format!("\n\n[Static Asset Sensitivity Rationale]: {sr}");
+            if !raw_summary.contains("[Static Asset Sensitivity Rationale]:") {
+                let max_base = 4000usize.saturating_sub(sr_line.len());
+                raw_summary = format!("{}{sr_line}", clip_utf8_bytes(&raw_summary, max_base));
+            }
+        }
         if let Some((_, ref all_routes, ref ns_prefix)) = brace_expansion {
             let routes_line = format!(
                 "\n\n[Brace-expanded routes{}: {}]",
@@ -504,6 +617,15 @@ impl ToolExecutor {
                 raw_summary = format!("{}{routes_line}", clip_utf8_bytes(&raw_summary, max_base));
             }
         }
+        let active_attempt_id = holmes_runtime::current_active_attempt_id().or_else(|| {
+            ctx.active_intent_id
+                .as_deref()
+                .and_then(|iid| cur_state.intents.get(iid))
+                .and_then(|i| i.active_attempt_id.clone())
+        });
+        let explicit_claim = opt_str(&args, "claim")
+            .map(|s| clip_utf8_bytes(s.trim(), 512))
+            .filter(|s| !s.is_empty());
         let mut finding = Finding {
             id: finding_id.clone(),
             title: finding_title,
@@ -528,6 +650,9 @@ impl ToolExecutor {
             appends_to: None,
             instances: Vec::new(),
             base_severity_candidate: Some(severity),
+            claim_kind,
+            attempt_id: active_attempt_id,
+            claim: explicit_claim,
         };
         if let Some(ref raw_k) = raw_root_cause_key {
             let mut single_orig = holmes_kernel::extract_single_finding_origin(&finding);
@@ -558,6 +683,18 @@ impl ToolExecutor {
             let canonical_key =
                 normalize_agent_root_cause_key(raw_k, finding.granularity, single_orig.as_deref())?;
             finding.root_cause_key = Some(canonical_key);
+        }
+
+        let cors_equiv_key = if distinct_root_cause_rationale.is_none() {
+            super::dedup::canonical_origin_cors_equivalence_key(&finding)
+        } else {
+            None
+        };
+        if let Some(ref cors_key) = cors_equiv_key {
+            finding.granularity = holmes_kernel::FindingGranularity::OriginConfig;
+            if finding.root_cause_key.is_none() {
+                finding.root_cause_key = Some(cors_key.clone());
+            }
         }
 
         // Case 1 — Exact same `finding.id` already exists on ledger (`exact.status != Rejected`):
@@ -617,6 +754,38 @@ impl ToolExecutor {
         }
 
         // Case 3 — `append_to_finding_id` OMITTED:
+        // 3(0). Same-Origin semantic CORS equivalence immediate consolidation (`v4.2.3` `P1.7` / `R4`):
+        if let Some(ref cors_key) = cors_equiv_key {
+            let mut cors_primaries: Vec<&Finding> = cur_state
+                .findings
+                .values()
+                .filter(|ex| {
+                    ex.status != FindingStatus::Rejected
+                        && ex.id != finding.id
+                        && ex.appends_to.is_none()
+                        && super::dedup::canonical_origin_cors_equivalence_key(ex).as_deref()
+                            == Some(cors_key.as_str())
+                })
+                .collect();
+            cors_primaries.sort_by(|a, b| {
+                finding_primary_rank(b)
+                    .cmp(&finding_primary_rank(a))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            if let Some(primary) = cors_primaries.into_iter().next() {
+                return self
+                    .consolidate_finding_onto_primary(
+                        ctx,
+                        store,
+                        &cur_state,
+                        primary,
+                        finding,
+                        has_replayable_spec,
+                    )
+                    .await;
+            }
+        }
+
         // 3(a). Byte-exact identical replay clone guard:
         if distinct_root_cause_rationale.is_none() {
             let cand_loc = instance_location_for_finding(&finding);
@@ -746,17 +915,118 @@ impl ToolExecutor {
             }
         }
 
-        let state = store
+        let persisted_for_preflight = finding.clone();
+        let mut state = store
             .propose_finding(ctx.actor, &ctx.actor_id, finding)
             .map_err(|e| e.to_string())?;
-        Ok((
-            json!({
-                "finding_id": finding_id,
-                "status": "candidate",
-                "revision": state.revision,
-                "note": "Submitted to Truth Gate #2 for independent verification."
-            }),
-            Some(finding_id),
-        ))
+        let mut preflight_json: Option<Value> = None;
+        if let Some(ref wpe) = source_wire_plan_exec {
+            let ok = wpe.status == holmes_kernel::WirePlanExecutionStatus::Succeeded;
+            preflight_json = Some(json!({
+                "stage": if ok { "wire_plan_preflight_verified" } else { "tier1_preflight_needs_repair" },
+                "ok": ok,
+                "wire_plan_execution_id": wpe.id,
+                "summary": format!(
+                    "Grounded from WirePlanExecution `{}` (status={:?}, {} step receipts); skipped duplicate mutating preflight.",
+                    wpe.id,
+                    wpe.status,
+                    wpe.step_receipts.len()
+                ),
+            }));
+        } else if let Some(pf) = self
+            .broker
+            .run_side_effect_safe_tier1_preflight(&ctx.actor_id, &persisted_for_preflight)
+            .await
+        {
+            let stage = pf
+                .get("stage")
+                .and_then(Value::as_str)
+                .unwrap_or("tier1_preflight");
+            let pf_summary = pf
+                .get("summary")
+                .and_then(Value::as_str)
+                .unwrap_or("Hot Tier-1 preflight executed");
+            let mut pf_hashes = BTreeSet::new();
+            if let Some(ah) = pf.get("artifact_hash").and_then(Value::as_str)
+                && ah.len() == 64
+            {
+                pf_hashes.insert(ah.to_string());
+            }
+            // Record stage-tagged diagnostic preflight receipt on `CaseState.finding_preflight_receipts`
+            // (NEVER polluting Truth Gate #2 `Finding.verifications` or `E3 -> E4 -> E3` retry counters,
+            // while preserving `NeedsRepair` drafts on the ledger — `v4.5` Review §4.3).
+            let pf_receipt = holmes_kernel::VerificationReceipt {
+                id: format!("ver-pf-{}", &Uuid::new_v4().simple().to_string()[..10]),
+                finding_id: finding_id.clone(),
+                verifier_id: "tier1-preflight".into(),
+                verifier_model: None,
+                verification_hash: Some(persisted_for_preflight.verification.canonical_hash()),
+                claim_hash: Some(persisted_for_preflight.canonical_claim_hash()),
+                outcome: holmes_kernel::VerificationOutcome::Inconclusive,
+                expired: false,
+                summary: format!("[{stage}] {pf_summary}"),
+                repair_hint: (!pf.get("ok").and_then(Value::as_bool).unwrap_or(false))
+                    .then(|| pf_summary.to_string()),
+                max_severity: None,
+                artifact_hashes: pf_hashes,
+                verified_at_ms: holmes_kernel::unix_millis(),
+            };
+            if let Ok(st2) =
+                store.record_finding_preflight(ctx.actor, &ctx.actor_id, &finding_id, pf_receipt)
+            {
+                state = st2;
+            }
+            preflight_json = Some(pf);
+        }
+        let mut resp_json = json!({
+            "finding_id": finding_id,
+            "status": "candidate",
+            "revision": state.revision,
+            "note": "Submitted to Truth Gate #2 for independent verification."
+        });
+        if let Some(pf) = preflight_json {
+            resp_json["tier1_preflight"] = pf;
+        }
+        Ok((resp_json, Some(finding_id)))
     }
+}
+
+fn extract_single_readonly_static_asset_target(
+    spec: &VerificationSpec,
+) -> Option<(&str, Option<&str>)> {
+    let (method, raw_url, opt_body) = match spec {
+        VerificationSpec::HttpReplay {
+            method,
+            url,
+            expect_body_contains,
+            ..
+        } => (
+            method.as_str(),
+            url.as_str(),
+            expect_body_contains.as_deref(),
+        ),
+        VerificationSpec::HttpSequence { steps, .. } if steps.len() == 1 => (
+            steps[0].method.as_str(),
+            steps[0].url.as_str(),
+            steps[0].expect_body_contains.as_deref(),
+        ),
+        _ => return None,
+    };
+    if !matches!(method.trim().to_ascii_uppercase().as_str(), "GET" | "HEAD") {
+        return None;
+    }
+    let url_lc = raw_url.to_ascii_lowercase();
+    if raw_url.contains("..")
+        || url_lc.contains("%2e%2e")
+        || url_lc.contains("%2e.")
+        || url_lc.contains(".%2e")
+    {
+        return None;
+    }
+    let parsed = url::Url::parse(raw_url).ok()?;
+    let path = parsed.path();
+    if path.contains("..") || !holmes_kernel::is_static_asset_path(path) {
+        return None;
+    }
+    Some((raw_url, opt_body))
 }

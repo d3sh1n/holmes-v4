@@ -1,8 +1,8 @@
 use super::MAX_MANUAL_LEADS_PER_MODULE_MAP;
 use super::coverage_view::{normalize_risk_area, resolve_or_canonicalize_risk_surface_key};
 use super::hygiene::{
-    auto_prune_open_intents_for_dead_end, extract_concrete_dead_end_paths,
-    is_prohibited_captcha_solver_text, structured_dead_end_signature,
+    auto_prune_open_intents_for_dead_end, contains_hard_captcha_solver_library,
+    extract_concrete_dead_end_paths, structured_dead_end_signature,
 };
 use crate::tools::{
     ToolContext, ToolExecutor, clip_utf8_bytes, intent_should_settle_as_hold_deferred, now_ms,
@@ -10,8 +10,9 @@ use crate::tools::{
     resolve_single_artifact_hash, sanitize_slug_id, target_or_active_intent_under_pending_hold,
 };
 use holmes_kernel::{
-    ActorRole, AnomalyLead, AnomalyLeadKind, BlockedEdge, CaseState, CaseStore, DeadEnd,
-    EndpointSignal, Event, FindingStatus, FiveDimOperationKey, Gap, GapStatus, IntentKind,
+    ActorRole, AnomalyLead, AnomalyLeadKind, AttemptOutcome, AttemptSettlementCommit, BlockedEdge,
+    CaseState, CaseStore, DeadEnd, EndpointSignal, Event, EvidenceLink, EvidenceRelation,
+    EvidenceSubject, FindingStatus, FiveDimOperationKey, Gap, GapStatus, Intent, IntentKind,
     IntentStatus, OpaqueBlockerKind, PenetrationDepth, RequiredAxis, RiskCoverageEntry,
     RiskCoverageOutcome, SurfaceProfile, endpoint_path_template,
 };
@@ -19,6 +20,229 @@ use holmes_runtime::RuntimeEvent;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
+
+#[derive(Default, Clone)]
+pub(super) struct SettlementStagedEffects {
+    pub risk_coverage: Vec<RiskCoverageEntry>,
+    pub axes_evaluated: Vec<(
+        FiveDimOperationKey,
+        BTreeSet<RequiredAxis>,
+        BTreeSet<String>,
+    )>,
+    pub dead_ends: Vec<DeadEnd>,
+    pub gaps: Vec<Gap>,
+    pub deferred_directions: Vec<holmes_kernel::DeferredDirection>,
+    pub blocked_edges: Vec<BlockedEdge>,
+    pub anomaly_leads: Vec<AnomalyLead>,
+    pub recon_notes: Vec<holmes_kernel::CognitionNote>,
+    pub recon_archive_lines: Vec<String>,
+    pub recon_is_tainted: bool,
+    pub warnings: Vec<String>,
+}
+
+impl SettlementStagedEffects {
+    pub fn push_axes(
+        &mut self,
+        op_key: FiveDimOperationKey,
+        axes: BTreeSet<RequiredAxis>,
+        ev_hashes: BTreeSet<String>,
+    ) {
+        if axes.is_empty() || ev_hashes.is_empty() {
+            return;
+        }
+        if let Some(existing) = self
+            .axes_evaluated
+            .iter_mut()
+            .find(|(k, _, _)| *k == op_key)
+        {
+            existing.1.extend(axes);
+            for h in ev_hashes {
+                if existing.2.len() < holmes_kernel::MAX_ARTIFACT_REFS {
+                    existing.2.insert(h);
+                }
+            }
+        } else if self.axes_evaluated.len() < 128 {
+            self.axes_evaluated.push((
+                op_key,
+                axes,
+                ev_hashes
+                    .into_iter()
+                    .take(holmes_kernel::MAX_ARTIFACT_REFS)
+                    .collect(),
+            ));
+        }
+    }
+
+    pub fn staged_axes_for(&self, op_key: &FiveDimOperationKey) -> BTreeSet<RequiredAxis> {
+        self.axes_evaluated
+            .iter()
+            .find(|(k, _, _)| k == op_key)
+            .map(|(_, axes, _)| axes.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn push_risk_coverage(&mut self, entry: RiskCoverageEntry) {
+        let key = entry.canonical_key();
+        if let Some(slot) = self
+            .risk_coverage
+            .iter_mut()
+            .find(|e| e.canonical_key() == key)
+        {
+            *slot = entry;
+        } else if self.risk_coverage.len() < 128 {
+            self.risk_coverage.push(entry);
+        }
+    }
+}
+
+fn collect_footprint_satisfied_axes(
+    state: &CaseState,
+    footprint: &holmes_runtime::SessionWireFootprint,
+    staged: &mut SettlementStagedEffects,
+) {
+    for (op_key, axes) in &footprint.satisfied_required_axes {
+        if axes.is_empty() || !state.is_business_operation_eligible_for_axes(op_key) {
+            continue;
+        }
+        let already_evaluated = state
+            .penetration_ledger
+            .get(op_key)
+            .is_some_and(|rec| axes.is_subset(&rec.evaluated_axes));
+        if already_evaluated {
+            continue;
+        }
+        let op_hashes: BTreeSet<String> = footprint
+            .wire_artifact_hashes
+            .iter()
+            .filter(|h| {
+                state.artifacts.contains_key(*h)
+                    && state.resolve_observation_by_artifact(h).is_some_and(|obs| {
+                        obs.on_wire
+                            && !state.is_obs_default_outer_gate_block(&obs)
+                            && FiveDimOperationKey::from_observation(&obs, state.credential_epoch)
+                                == *op_key
+                    })
+            })
+            .take(8)
+            .cloned()
+            .collect();
+        if !op_hashes.is_empty() {
+            staged.push_axes(op_key.clone(), axes.clone(), op_hashes);
+        }
+    }
+}
+
+fn resolve_execution_id_for_artifact(state: &CaseState, artifact_hash: &str) -> String {
+    if let Some(obs) = state.resolve_observation_by_artifact(artifact_hash)
+        && let Some(eid) = obs.execution_id
+        && !eid.trim().is_empty()
+    {
+        return eid;
+    }
+    if let Some(ex) = state
+        .executions
+        .values()
+        .rev()
+        .find(|ex| ex.artifact_hashes.contains(artifact_hash))
+    {
+        return ex.id.clone();
+    }
+    "exec-settlement".to_string()
+}
+
+pub(crate) fn derive_settlement_evidence_links(
+    state: &CaseState,
+    attempt_id: &str,
+    verdict: Option<&holmes_kernel::SettlementVerdict>,
+    risk_coverage: &[RiskCoverageEntry],
+    fallback_surface: &str,
+    fallback_risk_area: Option<&str>,
+) -> Vec<EvidenceLink> {
+    let mut links: Vec<EvidenceLink> = Vec::new();
+    let mut seen: BTreeSet<(String, EvidenceRelation, EvidenceSubject)> = BTreeSet::new();
+    let mut push_link = |hash: &str, relation: EvidenceRelation, subject: EvidenceSubject| {
+        if links.len() >= 128 || hash.len() != 64 || !state.artifacts.contains_key(hash) {
+            return;
+        }
+        if !seen.insert((hash.to_string(), relation, subject.clone())) {
+            return;
+        }
+        let link = EvidenceLink {
+            attempt_id: attempt_id.to_string(),
+            execution_id: resolve_execution_id_for_artifact(state, hash),
+            artifact_hash: hash.to_string(),
+            relation,
+            subject,
+            note: None,
+        };
+        if link.validate().is_ok() {
+            links.push(link);
+        }
+    };
+
+    for cov in risk_coverage {
+        let cell_key = clip_utf8_bytes(&cov.canonical_key(), 380);
+        let subj = EvidenceSubject::CoverageCell { key: cell_key };
+        if let Some(ref oh) = cov.owner_control_artifact_hash {
+            push_link(oh, EvidenceRelation::OwnerBaseline, subj.clone());
+        }
+        if let Some(ref rh) = cov.readback_artifact_hash {
+            push_link(rh, EvidenceRelation::Readback, subj);
+        }
+    }
+
+    match verdict {
+        Some(holmes_kernel::SettlementVerdict::Broken {
+            finding_ids,
+            evidence_hashes,
+        }) => {
+            for fid in finding_ids.iter().take(16) {
+                let subj = EvidenceSubject::Finding { id: fid.clone() };
+                for eh in evidence_hashes.iter().take(16) {
+                    push_link(eh, EvidenceRelation::Supporting, subj.clone());
+                }
+            }
+        }
+        Some(holmes_kernel::SettlementVerdict::Narrowed {
+            guard_evidence_hashes,
+            owner_control_artifact_hash,
+            readback_artifact_hash,
+            ..
+        }) => {
+            let cell_keys: Vec<String> = if !risk_coverage.is_empty() {
+                risk_coverage
+                    .iter()
+                    .take(8)
+                    .map(|c| clip_utf8_bytes(&c.canonical_key(), 380))
+                    .collect()
+            } else {
+                vec![clip_utf8_bytes(
+                    &format!(
+                        "{}::{}",
+                        clip_utf8_bytes(fallback_surface, 240),
+                        fallback_risk_area.unwrap_or("general")
+                    ),
+                    380,
+                )]
+            };
+            for ck in cell_keys {
+                let subj = EvidenceSubject::CoverageCell { key: ck };
+                for gh in guard_evidence_hashes.iter().take(16) {
+                    push_link(gh, EvidenceRelation::NegativeControl, subj.clone());
+                }
+                if let Some(oh) = owner_control_artifact_hash {
+                    push_link(oh, EvidenceRelation::OwnerBaseline, subj.clone());
+                }
+                if let Some(rh) = readback_artifact_hash {
+                    push_link(rh, EvidenceRelation::Readback, subj);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    links
+}
 
 fn infer_opaque_blocker_from_state(
     state: &CaseState,
@@ -99,13 +323,57 @@ fn blocker_looks_like_capability_tag(raw: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':'))
 }
 
+struct DeferredPostSettlement {
+    parent_intent: holmes_kernel::Intent,
+    active_attempt_id: Option<String>,
+    verdict: Option<holmes_kernel::SettlementVerdict>,
+    args: Value,
+}
+
 impl ToolExecutor {
-    pub(super) fn execute_settlement_cognition_tool(
+    pub(super) async fn execute_settlement_cognition_tool(
         &self,
         ctx: &ToolContext,
         store: &CaseStore,
         tool_name: &str,
         args: Value,
+    ) -> std::result::Result<(Value, Option<String>), String> {
+        let mut deferred_post = None;
+        let (mut res_obj, finding_id) = self.execute_settlement_cognition_tool_sync(
+            ctx,
+            store,
+            tool_name,
+            args,
+            &mut deferred_post,
+        )?;
+        if let Some(post) = deferred_post {
+            let (spawned_seams, mc_summary) =
+                Box::pin(self.post_settlement_materialize_seams_and_e25_micro_critic(
+                    ctx,
+                    store,
+                    &post.parent_intent,
+                    post.active_attempt_id.as_deref(),
+                    post.verdict.as_ref(),
+                    &post.args,
+                ))
+                .await;
+            if !spawned_seams.is_empty() {
+                res_obj["spawned_seam_intent_ids"] = json!(spawned_seams);
+            }
+            if let Some(mc) = mc_summary {
+                res_obj["e2_5_micro_critic"] = mc;
+            }
+        }
+        Ok((res_obj, finding_id))
+    }
+
+    fn execute_settlement_cognition_tool_sync(
+        &self,
+        ctx: &ToolContext,
+        store: &CaseStore,
+        tool_name: &str,
+        args: Value,
+        deferred_post: &mut Option<DeferredPostSettlement>,
     ) -> std::result::Result<(Value, Option<String>), String> {
         match tool_name {
             "record_anomaly_lead" => {
@@ -117,7 +385,7 @@ impl ToolExecutor {
                         "missing string argument 'surface_key' (or 'target')".to_string()
                     })?;
                 let summary = req_str(&args, "summary")?;
-                if is_prohibited_captcha_solver_text(&format!("{raw_surface} {summary}")) {
+                if contains_hard_captcha_solver_library(&format!("{raw_surface} {summary}")) {
                     return Err(self.reject_prohibited_captcha_solver(
                         ctx,
                         Some(&raw_surface),
@@ -247,6 +515,7 @@ impl ToolExecutor {
                     }),
                     resolved: false,
                     recorded_at_revision: 0,
+                    spawned_intent_id: None,
                 };
                 let state = store
                     .record_anomaly_lead(ctx.actor, &ctx.actor_id, lead)
@@ -259,6 +528,51 @@ impl ToolExecutor {
                         "suggested_profile": suggested_profile,
                         "setup_chain": setup_chain,
                         "active_role": active_role,
+                        "revision": state.revision,
+                    }),
+                    None,
+                ))
+            }
+
+            "dismiss_anomaly_lead" => {
+                let lead_id = opt_str(&args, "lead_id")
+                    .or_else(|| opt_str(&args, "id"))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing string argument 'lead_id'".to_string())?;
+                let reason = req_str(&args, "reason")?;
+                let clean_reason = clip_utf8_bytes(reason.trim(), 240);
+                if clean_reason.is_empty() {
+                    return Err("`dismiss_anomaly_lead` requires a non-empty `reason`".into());
+                }
+                let cur_state = store.read_arc().map_err(|e| e.to_string())?;
+                let Some(mut lead) = cur_state.anomaly_leads.get(&lead_id).cloned() else {
+                    return Err(format!(
+                        "AnomalyLead '{lead_id}' does not exist on this Case's blackboard"
+                    ));
+                };
+                let mut raw_hashes = opt_str_set(&args, "evidence_hashes");
+                raw_hashes.extend(opt_str_set(&args, "artifact_hashes"));
+                for h in resolve_artifact_hashes(&cur_state, raw_hashes) {
+                    if h.len() == 64
+                        && cur_state.artifacts.contains_key(&h)
+                        && lead.evidence_artifact_hashes.len() < holmes_kernel::MAX_ARTIFACT_REFS
+                    {
+                        lead.evidence_artifact_hashes.insert(h);
+                    }
+                }
+                lead.resolved = true;
+                let suffix = format!(" [DISMISSED: {clean_reason}]");
+                let max_prefix = holmes_kernel::MAX_SUMMARY_BYTES.saturating_sub(suffix.len());
+                lead.summary = format!("{}{suffix}", clip_utf8_bytes(&lead.summary, max_prefix));
+                let state = store
+                    .record_anomaly_lead(ctx.actor, &ctx.actor_id, lead)
+                    .map_err(|e| e.to_string())?;
+                Ok((
+                    json!({
+                        "lead_id": lead_id,
+                        "resolved": true,
+                        "dismiss_reason": clean_reason,
                         "revision": state.revision,
                     }),
                     None,
@@ -358,11 +672,56 @@ impl ToolExecutor {
                 let mut art_hashes = opt_str_set(&args, "artifact_hashes");
                 art_hashes.extend(opt_str_set(&args, "evidence_hashes"));
 
-                let mut cur_state = store.read_arc().map_err(|e| e.to_string())?;
+                let cur_state = store.read_arc().map_err(|e| e.to_string())?;
                 let Some(cur_intent_init) = cur_state.intents.get(&intent_id).cloned() else {
                     return Err(format!("unknown intent '{intent_id}'"));
                 };
+                let caller_active_aid = holmes_runtime::current_active_attempt_id();
                 if ctx.actor == ActorRole::Worker {
+                    if cur_intent_init.status == IntentStatus::Claimed
+                        && cur_intent_init.claimed_by.as_deref() != Some(ctx.actor_id.as_str())
+                    {
+                        return Err(format!(
+                            "intent '{intent_id}' is claimed by '{}' — fenced out before settlement",
+                            cur_intent_init.claimed_by.as_deref().unwrap_or("worker")
+                        ));
+                    }
+                    if let Some(ref live_aid) = cur_intent_init.active_attempt_id {
+                        if let Some(ref caid) = caller_active_aid
+                            && caid != live_aid
+                        {
+                            return Err(format!(
+                                "fenced out: intent '{intent_id}' active_attempt_id '{live_aid}' supersedes attempt '{caid}'"
+                            ));
+                        }
+                        if caller_active_aid.is_none()
+                            && cur_state
+                                .attempts
+                                .get(live_aid)
+                                .is_some_and(|a| a.worker_id != ctx.actor_id)
+                        {
+                            return Err(format!(
+                                "fenced out: intent '{intent_id}' active_attempt_id '{live_aid}' belongs to another worker"
+                            ));
+                        }
+                    }
+                    if cur_intent_init.status != IntentStatus::Claimed
+                        && (caller_active_aid.is_some()
+                            || cur_state.attempts_by_intent.contains_key(&intent_id)
+                            || cur_intent_init.attempt_count > 0
+                            || matches!(
+                                cur_intent_init.status,
+                                IntentStatus::Completed
+                                    | IntentStatus::Exhausted
+                                    | IntentStatus::Pruned
+                                    | IntentStatus::Merged
+                            ))
+                    {
+                        return Err(format!(
+                            "fenced out: intent '{intent_id}' (status={:?}) is no longer claimed by '{}'",
+                            cur_intent_init.status, ctx.actor_id
+                        ));
+                    }
                     let is_active_self =
                         ctx.active_intent_id.as_deref() == Some(intent_id.as_str());
                     let holds_live_lease = cur_intent_init.status == IntentStatus::Claimed
@@ -374,8 +733,7 @@ impl ToolExecutor {
                             ctx.actor_id
                         ));
                     }
-                }
-                if cur_intent_init.status == IntentStatus::Claimed
+                } else if cur_intent_init.status == IntentStatus::Claimed
                     && cur_intent_init.claimed_by.as_deref() != Some(ctx.actor_id.as_str())
                     && cur_intent_init.lease_expires_at_ms.unwrap_or(0) > now_ms()
                 {
@@ -390,6 +748,11 @@ impl ToolExecutor {
                     .or_else(|| cur_state.targets.keys().next().cloned())
                     .unwrap_or_else(|| "unknown".into());
                 let resolved_art_hashes = resolve_artifact_hashes(&cur_state, art_hashes);
+                let active_attempt_id: Option<String> = (ctx.actor == ActorRole::Worker)
+                    .then(|| {
+                        caller_active_aid.or_else(|| cur_intent_init.active_attempt_id.clone())
+                    })
+                    .flatten();
 
                 // Transient PendingChatHold override: if this intent experienced typed
                 // `DenialKind::PendingChatHold` with 0 non-denied on-wire Succeeded HTTP probes
@@ -404,84 +767,35 @@ impl ToolExecutor {
                 ) {
                     let hold_msg =
                         "Deferred by transient PendingChatHold; auto-reopens if hold is released";
-                    let mut settled_rev = 0u64;
-                    let mut settled = false;
-                    for _ in 0..8 {
-                        let latest = store.read_arc().map_err(|e| e.to_string())?;
-                        let Some(mut cur_intent) = latest.intents.get(&intent_id).cloned() else {
-                            return Err(format!("unknown intent '{intent_id}'"));
-                        };
-                        if cur_intent.status == IntentStatus::Claimed
-                            && cur_intent.claimed_by.as_deref() != Some(ctx.actor_id.as_str())
-                            && cur_intent.lease_expires_at_ms.unwrap_or(0) > now_ms()
-                        {
-                            return Err(format!(
-                                "intent '{intent_id}' was reclaimed by '{}' before settlement",
-                                cur_intent.claimed_by.as_deref().unwrap_or("worker")
-                            ));
-                        }
-                        let was_claimed_by_self = cur_intent.status == IntentStatus::Claimed
-                            && cur_intent.claimed_by.as_deref() == Some(ctx.actor_id.as_str());
-                        cur_intent.status = IntentStatus::HoldDeferred;
-                        cur_intent.deferred_by_focus = false;
-                        cur_intent.hold_reason = Some(hold_msg.into());
-                        cur_intent.parked_by_guard = false;
-                        cur_intent.fast_settlement_only = false;
-                        cur_intent.claimed_by = None;
-                        cur_intent.lease_expires_at_ms = None;
-                        if let Some(ref sum) = top_summary {
-                            cur_intent.outcome_summary = Some(clip_utf8_bytes(sum, 480));
-                        }
-                        for h in &resolved_art_hashes {
-                            if latest.artifacts.contains_key(h) {
-                                cur_intent.evidence_artifact_hashes.insert(h.clone());
+                    let (settled_rev, _, _, _) = self.commit_or_fallback_settlement(
+                        ctx,
+                        store,
+                        &intent_id,
+                        &cur_intent_init,
+                        active_attempt_id.as_deref(),
+                        None,
+                        &target_str,
+                        None,
+                        SettlementStagedEffects::default(),
+                        |latest, cur_intent| {
+                            cur_intent.status = IntentStatus::HoldDeferred;
+                            cur_intent.deferred_by_focus = false;
+                            cur_intent.hold_reason = Some(hold_msg.into());
+                            cur_intent.parked_by_guard = false;
+                            cur_intent.fast_settlement_only = false;
+                            cur_intent.claimed_by = None;
+                            cur_intent.lease_expires_at_ms = None;
+                            if let Some(ref sum) = top_summary {
+                                cur_intent.outcome_summary = Some(clip_utf8_bytes(sum, 480));
                             }
-                        }
-                        if was_claimed_by_self {
-                            let target_next = cur_intent.clone();
-                            match store.settle_claimed_intent_cas(
-                                &ctx.actor_id,
-                                &intent_id,
-                                |next| {
-                                    *next = target_next.clone();
-                                },
-                            ) {
-                                Ok(Some(st)) => {
-                                    settled_rev = st.revision;
-                                    settled = true;
-                                    break;
+                            for h in &resolved_art_hashes {
+                                if latest.artifacts.contains_key(h) {
+                                    cur_intent.evidence_artifact_hashes.insert(h.clone());
                                 }
-                                Ok(None) => {
-                                    return Err(format!(
-                                        "intent '{intent_id}' is no longer claimed by '{}'",
-                                        ctx.actor_id
-                                    ));
-                                }
-                                Err(holmes_kernel::Error::Conflict { .. }) => continue,
-                                Err(e) => return Err(e.to_string()),
                             }
-                        } else {
-                            match store.append_event(
-                                latest.revision,
-                                ctx.actor,
-                                &ctx.actor_id,
-                                Event::IntentUpserted { intent: cur_intent },
-                            ) {
-                                Ok(st) => {
-                                    settled_rev = st.revision;
-                                    settled = true;
-                                    break;
-                                }
-                                Err(holmes_kernel::Error::Conflict { .. }) => continue,
-                                Err(e) => return Err(e.to_string()),
-                            }
-                        }
-                    }
-                    if !settled {
-                        return Err(format!(
-                            "failed to settle intent '{intent_id}' due to concurrent ledger contention"
-                        ));
-                    }
+                            AttemptOutcome::Parked
+                        },
+                    )?;
                     return Ok((
                         json!({
                             "intent_id": intent_id,
@@ -541,6 +855,7 @@ impl ToolExecutor {
                     validation_intent.tactical_phase =
                         cur_state.derive_tactical_phase(&validation_intent);
 
+                    let mut staged = SettlementStagedEffects::default();
                     let (
                         verdict,
                         resolved_surfaces,
@@ -569,9 +884,9 @@ impl ToolExecutor {
                             .map_err(|e| e.to_string())?;
                         let footprint = self
                             .broker
-                            .apply_session_wire_footprint(ctx.actor, &ctx.actor_id, &intent_id)
+                            .extract_session_wire_footprint(&intent_id)
                             .unwrap_or_default();
-                        cur_state = store.read_arc().map_err(|e| e.to_string())?;
+                        collect_footprint_satisfied_axes(&cur_state, &footprint, &mut staged);
 
                         let verdict_hashes = collect_verdict_artifact_hashes(&v);
                         let mut all_valid_hashes: BTreeSet<String> = resolved_art_hashes
@@ -607,9 +922,10 @@ impl ToolExecutor {
                                 }
                             }
                         }
-                        self.apply_explicit_intent_closures(
+                        self.stage_explicit_intent_closures(
                             ctx,
                             store,
+                            &cur_state,
                             &args,
                             &intent_id,
                             &target_str,
@@ -617,8 +933,8 @@ impl ToolExecutor {
                             &footprint,
                             &all_valid_hashes,
                             &effective_touched_ops,
+                            &mut staged,
                         )?;
-                        cur_state = store.read_arc().map_err(|e| e.to_string())?;
                         (
                             v,
                             surfaces,
@@ -632,9 +948,9 @@ impl ToolExecutor {
                         // Mode 2: Flat `disposition` (or legacy top-level `outcome` without `verdict`).
                         let footprint = self
                             .broker
-                            .apply_session_wire_footprint(ctx.actor, &ctx.actor_id, &intent_id)
+                            .extract_session_wire_footprint(&intent_id)
                             .unwrap_or_default();
-                        cur_state = store.read_arc().map_err(|e| e.to_string())?;
+                        collect_footprint_satisfied_axes(&cur_state, &footprint, &mut staged);
 
                         let mut all_valid_hashes: BTreeSet<String> = resolved_art_hashes
                             .iter()
@@ -686,9 +1002,10 @@ impl ToolExecutor {
                         validation_intent.tactical_phase =
                             cur_state.derive_tactical_phase(&validation_intent);
 
-                        self.apply_explicit_intent_closures(
+                        self.stage_explicit_intent_closures(
                             ctx,
                             store,
+                            &cur_state,
                             &args,
                             &intent_id,
                             &target_str,
@@ -696,8 +1013,8 @@ impl ToolExecutor {
                             &footprint,
                             &all_valid_hashes,
                             &effective_touched_ops,
+                            &mut staged,
                         )?;
-                        cur_state = store.read_arc().map_err(|e| e.to_string())?;
 
                         let raw_disp = opt_str(&args, "disposition")
                             .map(|s| s.trim().to_ascii_lowercase())
@@ -791,26 +1108,24 @@ impl ToolExecutor {
                                     )
                                 });
                             if has_non_opaque && !under_hold {
-                                let _ = store.record_dead_end(
-                                    ctx.actor,
-                                    &ctx.actor_id,
-                                    DeadEnd {
-                                        fingerprint: format!("intent:{intent_id}"),
-                                        target: target_str.clone(),
-                                        reason: clip_utf8_bytes(
-                                            top_summary.as_deref().unwrap_or("Dead end"),
-                                            240,
-                                        ),
-                                        artifact_hashes: all_valid_hashes
-                                            .iter()
-                                            .filter(|h| cur_state.artifacts.contains_key(*h))
-                                            .take(holmes_kernel::MAX_ARTIFACT_REFS)
-                                            .cloned()
-                                            .collect(),
-                                        recorded_at_revision: 0,
-                                    },
-                                );
-                                cur_state = store.read_arc().map_err(|e| e.to_string())?;
+                                let de = DeadEnd {
+                                    fingerprint: format!("intent:{intent_id}"),
+                                    target: target_str.clone(),
+                                    reason: clip_utf8_bytes(
+                                        top_summary.as_deref().unwrap_or("Dead end"),
+                                        240,
+                                    ),
+                                    artifact_hashes: all_valid_hashes
+                                        .iter()
+                                        .filter(|h| cur_state.artifacts.contains_key(*h))
+                                        .take(holmes_kernel::MAX_ARTIFACT_REFS)
+                                        .cloned()
+                                        .collect(),
+                                    recorded_at_revision: 0,
+                                };
+                                if de.validate().is_ok() && staged.dead_ends.len() < 64 {
+                                    staged.dead_ends.push(de);
+                                }
                             }
                         }
 
@@ -1145,18 +1460,18 @@ impl ToolExecutor {
                                         && !target_str.is_empty()
                                         && target_str != "unknown"
                                     {
-                                        let _ = store.upsert_blocked_edge(
-                                            ctx.actor,
-                                            &ctx.actor_id,
-                                            BlockedEdge {
-                                                surface_key: clip_utf8_bytes(&target_str, 512),
-                                                required_capability: cap.clone(),
-                                                reason: clip_utf8_bytes(&summary_text, 500),
-                                                credential_epoch: cur_state.credential_epoch,
-                                                waived: false,
-                                            },
-                                        );
-                                        cur_state = store.read_arc().map_err(|e| e.to_string())?;
+                                        let edge = BlockedEdge {
+                                            surface_key: clip_utf8_bytes(&target_str, 512),
+                                            required_capability: cap.clone(),
+                                            reason: clip_utf8_bytes(&summary_text, 500),
+                                            credential_epoch: cur_state.credential_epoch,
+                                            waived: false,
+                                        };
+                                        if edge.validate().is_ok()
+                                            && staged.blocked_edges.len() < 64
+                                        {
+                                            staged.blocked_edges.push(edge);
+                                        }
                                     }
                                     holmes_kernel::SettlementVerdict::GateBlocked {
                                         blocker_capability: cap_clean,
@@ -1226,20 +1541,19 @@ impl ToolExecutor {
                                     .collect::<String>()
                                     .to_ascii_lowercase()
                             );
-                            let _ = store.upsert_gap(
-                                ctx.actor,
-                                &ctx.actor_id,
-                                Gap {
-                                    id: gap_id,
-                                    target: target_str.clone(),
-                                    target_invariant_id: None,
-                                    description: clip_utf8_bytes(reason, 4000),
-                                    required_capability: cap.clone(),
-                                    status: GapStatus::Open,
-                                    bridged_by_primitive_ids: BTreeSet::new(),
-                                    updated_at_revision: 0,
-                                },
-                            );
+                            let gap = Gap {
+                                id: gap_id,
+                                target: target_str.clone(),
+                                target_invariant_id: None,
+                                description: clip_utf8_bytes(reason, 4000),
+                                required_capability: cap.clone(),
+                                status: GapStatus::Open,
+                                bridged_by_primitive_ids: BTreeSet::new(),
+                                updated_at_revision: 0,
+                            };
+                            if gap.validate().is_ok() && staged.gaps.len() < 64 {
+                                staged.gaps.push(gap);
+                            }
                         }
                     }
 
@@ -1247,7 +1561,20 @@ impl ToolExecutor {
                         .clone()
                         .or_else(|| cur_intent_init.risk_area.clone());
 
-                    // 1-Shot Mandatory Physical Axis Reminder (`B1`):
+                    // Auto-derive pure physical wire facts (`ParamErrorOracle` & exact same-object
+                    // `AuthzCrossRole` denial pairs) BEFORE evaluating the 1-shot axis reminder (`v4.2.2` `P2.1`).
+                    for (op_k, axes, hashes) in self.collect_auto_derived_physical_axes_for_intent(
+                        store,
+                        &cur_state,
+                        &intent_id,
+                        &footprint,
+                        &all_valid_hashes,
+                        &effective_touched_ops,
+                    ) {
+                        staged.push_axes(op_k, axes, hashes);
+                    }
+
+                    // 1-Shot Mandatory Physical Axis Reminder (`B1` / `P2.1`):
                     if !ctx.in_settlement_phase
                         && !matches!(
                             verdict,
@@ -1294,27 +1621,36 @@ impl ToolExecutor {
                                     narrowed_idor_closed_surfaces.insert(rc.surface_key);
                                 }
                             }
+                            let paired_write_readback_surfaces: BTreeSet<String> =
+                                collect_registered_write_readback_pair_surfaces(
+                                    &latest_check,
+                                    &all_valid_hashes,
+                                )
+                                .map(|(w_sk, r_sk, _)| [w_sk, r_sk].into_iter().collect())
+                                .unwrap_or_default();
                             let mut unclosed_summary: Vec<String> = Vec::new();
                             for op_key in &effective_touched_ops {
                                 if let Some(rec) = latest_check.penetration_ledger.get(op_key)
                                     && rec.depth == PenetrationDepth::HandlerReached
                                 {
+                                    let mut evaluated_union = rec.evaluated_axes.clone();
+                                    evaluated_union.extend(staged.staged_axes_for(op_key));
+                                    let op_lbl = op_key.surface_label();
                                     let missing: Vec<RequiredAxis> = rec
                                         .required_axes
-                                        .difference(&rec.evaluated_axes)
+                                        .difference(&evaluated_union)
                                         .copied()
                                         .filter(|ax| {
                                             !(*ax == RequiredAxis::AuthzCrossRole
-                                                && narrowed_idor_closed_surfaces
-                                                    .contains(&op_key.surface_label()))
+                                                && (narrowed_idor_closed_surfaces
+                                                    .contains(&op_lbl)
+                                                    || paired_write_readback_surfaces
+                                                        .contains(&op_lbl)))
                                         })
                                         .collect();
                                     if !missing.is_empty() {
-                                        unclosed_summary.push(format!(
-                                            "{} (missing {:?})",
-                                            op_key.surface_label(),
-                                            missing
-                                        ));
+                                        unclosed_summary
+                                            .push(format!("{} (missing {:?})", op_lbl, missing));
                                     }
                                 }
                             }
@@ -1326,226 +1662,22 @@ impl ToolExecutor {
                                     .insert(intent_id.clone())
                             {
                                 return Err(format!(
-                                    "Mandatory physical axis reminder (1-shot): touched operation(s) {:?} reached handler but still have unclosed mandatory physical axes. Run the cross-role probe and pass `verified_surface_coverages` / `satisfied_axes`, or pass `not_applicable_axes` with rationale in `summary` if structurally single-principal/public.",
+                                    "Mandatory physical axis reminder (1-shot): touched operation(s) {:?} reached handler but still have unclosed mandatory physical axes. Execute a symmetric cross-role probe on the exact same concrete resource ID (paired wire evidence closes `authz_cross_role` automatically), or pass `not_applicable_axes: [\"authz_cross_role\"]` with rationale in `summary` if structurally public/single-principal.",
                                     unclosed_summary
                                 ));
                             }
                         }
                     }
 
-                    let mut settled_rev = 0u64;
-                    let mut settled = false;
-                    let mut outcome_label = "completed";
-                    for _ in 0..8 {
-                        let latest = store.read_arc().map_err(|e| e.to_string())?;
-                        let Some(mut cur_intent) = latest.intents.get(&intent_id).cloned() else {
-                            return Err(format!("unknown intent '{intent_id}'"));
-                        };
-                        if cur_intent.status == IntentStatus::Claimed
-                            && cur_intent.claimed_by.as_deref() != Some(ctx.actor_id.as_str())
-                            && cur_intent.lease_expires_at_ms.unwrap_or(0) > now_ms()
-                        {
-                            return Err(format!(
-                                "intent '{intent_id}' was reclaimed by '{}' before settlement",
-                                cur_intent.claimed_by.as_deref().unwrap_or("worker")
-                            ));
-                        }
-                        let was_claimed_by_self = cur_intent.status == IntentStatus::Claimed
-                            && cur_intent.claimed_by.as_deref() == Some(ctx.actor_id.as_str());
-                        if let Some(ref dc) = merge_domain_cell {
-                            cur_intent.domain_cell = Some(dc.clone());
-                        }
-                        if let Some(ref ra) = merge_risk_area {
-                            cur_intent.risk_area = Some(ra.clone());
-                        }
-                        cur_intent.parked_by_guard = false;
-                        cur_intent.fast_settlement_only = false;
-                        for h in &resolved_art_hashes {
-                            if latest.artifacts.contains_key(h) {
-                                cur_intent.evidence_artifact_hashes.insert(h.clone());
-                            }
-                        }
-                        cur_intent.claimed_by = None;
-                        cur_intent.lease_expires_at_ms = None;
-
-                        match verdict {
-                            holmes_kernel::SettlementVerdict::ReconMapped {
-                                ref summary, ..
-                            } => {
-                                outcome_label = "recon_mapped";
-                                cur_intent.status = IntentStatus::Completed;
-                                let eff_sum = top_summary
-                                    .as_deref()
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or(summary.as_str());
-                                cur_intent.outcome_summary = Some(clip_utf8_bytes(eff_sum, 480));
-                            }
-                            holmes_kernel::SettlementVerdict::Broken {
-                                ref finding_ids, ..
-                            } => {
-                                outcome_label = "broken";
-                                cur_intent.status = IntentStatus::Completed;
-                                let joined = finding_ids
-                                    .iter()
-                                    .map(String::as_str)
-                                    .collect::<Vec<_>>()
-                                    .join(", ");
-                                let eff_sum = top_summary.clone().unwrap_or_else(|| {
-                                    format!("Confirmed broken invariant(s): {joined}")
-                                });
-                                cur_intent.outcome_summary = Some(clip_utf8_bytes(&eff_sum, 480));
-                            }
-                            holmes_kernel::SettlementVerdict::Narrowed {
-                                ref inferred_guard_mechanism,
-                                ref open_seams,
-                                ref guard_evidence_hashes,
-                                ref owner_control_artifact_hash,
-                                ref readback_artifact_hash,
-                                ..
-                            } => {
-                                outcome_label = "narrowed";
-                                cur_intent.status = IntentStatus::Completed;
-                                for h in guard_evidence_hashes.iter() {
-                                    if latest.artifacts.contains_key(h) {
-                                        cur_intent.evidence_artifact_hashes.insert(h.clone());
-                                    }
-                                }
-                                if let Some(h) = owner_control_artifact_hash.as_ref()
-                                    && latest.artifacts.contains_key(h)
-                                {
-                                    cur_intent.evidence_artifact_hashes.insert(h.clone());
-                                }
-                                if let Some(h) = readback_artifact_hash.as_ref()
-                                    && latest.artifacts.contains_key(h)
-                                {
-                                    cur_intent.evidence_artifact_hashes.insert(h.clone());
-                                }
-                                let seams_vec: Vec<&str> =
-                                    open_seams.iter().map(String::as_str).collect();
-                                let eff_sum = top_summary.clone().unwrap_or_else(|| {
-                                    if seams_vec.is_empty() {
-                                        inferred_guard_mechanism.clone()
-                                    } else {
-                                        format!(
-                                            "{inferred_guard_mechanism} (open_seams: {})",
-                                            seams_vec.join("; ")
-                                        )
-                                    }
-                                });
-                                cur_intent.outcome_summary = Some(clip_utf8_bytes(&eff_sum, 480));
-                            }
-                            holmes_kernel::SettlementVerdict::Opaque {
-                                ref blocker,
-                                ref pivot_plan,
-                                ref raw_hashes,
-                                ..
-                            } => {
-                                outcome_label = "opaque";
-                                for h in raw_hashes.iter() {
-                                    if latest.artifacts.contains_key(h) {
-                                        cur_intent.evidence_artifact_hashes.insert(h.clone());
-                                    }
-                                }
-                                if blocker.is_transient() && cur_intent.attempt_count < 2 {
-                                    cur_intent.status = IntentStatus::Open;
-                                    cur_intent.attempt_count =
-                                        cur_intent.attempt_count.saturating_add(1);
-                                    cur_intent.escalation_tier = cur_intent.escalation_tier.max(1);
-                                    cur_intent.outcome_summary = Some(clip_utf8_bytes(
-                                        &format!("[TRANSIENT OPAQUE {:?}] {}", blocker, pivot_plan),
-                                        480,
-                                    ));
-                                } else {
-                                    cur_intent.status = IntentStatus::Exhausted;
-                                    cur_intent.attempt_count =
-                                        cur_intent.attempt_count.saturating_add(1);
-                                    cur_intent.outcome_summary = Some(clip_utf8_bytes(
-                                        &format!("[OPAQUE {:?}] {}", blocker, pivot_plan),
-                                        480,
-                                    ));
-                                }
-                            }
-                            holmes_kernel::SettlementVerdict::GateBlocked {
-                                ref blocker_capability,
-                                ref reason,
-                                ..
-                            } => {
-                                outcome_label = "gate_blocked";
-                                cur_intent.status = IntentStatus::Parked;
-                                cur_intent.outcome_summary = Some(clip_utf8_bytes(reason, 480));
-                                let eff_cap = blocker_capability
-                                    .clone()
-                                    .or_else(|| blocker_cap.clone())
-                                    .filter(|c| !c.trim().is_empty());
-                                if let Some(cap) = eff_cap {
-                                    let gap_id = format!(
-                                        "gap-{}-{}",
-                                        intent_id
-                                            .chars()
-                                            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-                                            .take(18)
-                                            .collect::<String>(),
-                                        cap.chars()
-                                            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-                                            .take(14)
-                                            .collect::<String>()
-                                            .to_ascii_lowercase()
-                                    );
-                                    cur_intent.required_capabilities.insert(cap);
-                                    cur_intent.fills_gap_ids.insert(gap_id);
-                                }
-                            }
-                        }
-                        cur_intent.settlement_verdict = Some(verdict.clone());
-                        cur_intent.tactical_phase = latest.derive_tactical_phase(&cur_intent);
-
-                        if was_claimed_by_self {
-                            let target_next = cur_intent.clone();
-                            match store.settle_claimed_intent_cas(
-                                &ctx.actor_id,
-                                &intent_id,
-                                |next| {
-                                    *next = target_next.clone();
-                                },
-                            ) {
-                                Ok(Some(st)) => {
-                                    settled_rev = st.revision;
-                                    settled = true;
-                                    break;
-                                }
-                                Ok(None) => {
-                                    return Err(format!(
-                                        "intent '{intent_id}' is no longer claimed by '{}'",
-                                        ctx.actor_id
-                                    ));
-                                }
-                                Err(holmes_kernel::Error::Conflict { .. }) => continue,
-                                Err(e) => return Err(e.to_string()),
-                            }
-                        } else {
-                            match store.append_event(
-                                latest.revision,
-                                ctx.actor,
-                                &ctx.actor_id,
-                                Event::IntentUpserted { intent: cur_intent },
-                            ) {
-                                Ok(st) => {
-                                    settled_rev = st.revision;
-                                    settled = true;
-                                    break;
-                                }
-                                Err(holmes_kernel::Error::Conflict { .. }) => continue,
-                                Err(e) => return Err(e.to_string()),
-                            }
-                        }
-                    }
-                    if !settled {
-                        return Err(format!(
-                            "failed to settle intent '{intent_id}' due to concurrent ledger contention"
-                        ));
-                    }
-
-                    // Post-settlement ledger projections (`Narrowed` RiskCoverageEntry & `Opaque` DeferredDirection).
+                    // Stage inline `anomaly_leads`, `Narrowed` risk coverage, `Opaque` deferrals, and Step 4 recon notes.
+                    self.stage_step2_settlement_anomaly_leads(
+                        &cur_state,
+                        &args,
+                        &intent_id,
+                        &footprint,
+                        &all_valid_hashes,
+                        &mut staged,
+                    );
                     if let holmes_kernel::SettlementVerdict::Narrowed {
                         ref inferred_guard_mechanism,
                         ref guard_evidence_hashes,
@@ -1554,27 +1686,21 @@ impl ToolExecutor {
                         ..
                     } = verdict
                         && self.ablation.risk_coverage_ledger
-                        && let Some(ra) = eff_risk_area
+                        && let Some(ref ra) = eff_risk_area
                     {
-                        let latest_state = store.read_arc().map_err(|e| e.to_string())?;
                         for rc_entry in build_validated_narrowed_risk_entries(
-                            &latest_state,
+                            &cur_state,
                             &ctx.actor_id,
-                            &ra,
+                            ra,
                             inferred_guard_mechanism,
                             guard_evidence_hashes,
                             owner_control_artifact_hash,
                             readback_artifact_hash,
                             &footprint.owner_control_by_op,
                         ) {
-                            if let Ok(st_rc) =
-                                store.record_risk_coverage(ctx.actor, &ctx.actor_id, rc_entry)
-                            {
-                                settled_rev = st_rc.revision;
-                            }
+                            staged.push_risk_coverage(rc_entry);
                         }
                     }
-
                     if let holmes_kernel::SettlementVerdict::Opaque {
                         ref blocker,
                         ref pivot_plan,
@@ -1622,32 +1748,272 @@ impl ToolExecutor {
                                     updated_at_ms: now,
                                     resolved: false,
                                 };
-                                if let Ok(st_def) = store.record_deferred_direction(
-                                    ActorRole::Runtime,
-                                    "opaque-blocker-guard",
-                                    deferral,
-                                ) {
-                                    settled_rev = st_def.revision;
+                                if deferral.validate().is_ok()
+                                    && staged.deferred_directions.len() < 32
+                                {
+                                    staged.deferred_directions.push(deferral);
                                 }
                                 break;
                             }
                         }
                     }
 
+                    let outcome_label = match verdict {
+                        holmes_kernel::SettlementVerdict::ReconMapped { .. } => "recon_mapped",
+                        holmes_kernel::SettlementVerdict::Broken { .. } => "broken",
+                        holmes_kernel::SettlementVerdict::Narrowed { .. } => "narrowed",
+                        holmes_kernel::SettlementVerdict::Opaque { .. } => "opaque",
+                        holmes_kernel::SettlementVerdict::GateBlocked { .. } => "gate_blocked",
+                    };
+                    let planned_summary_fallback = top_summary.clone().or_else(|| match &verdict {
+                        holmes_kernel::SettlementVerdict::ReconMapped { summary, .. } => {
+                            Some(summary.clone())
+                        }
+                        holmes_kernel::SettlementVerdict::Broken { finding_ids, .. } => {
+                            let joined = finding_ids
+                                .iter()
+                                .map(String::as_str)
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            Some(format!("Confirmed broken invariant(s): {joined}"))
+                        }
+                        holmes_kernel::SettlementVerdict::Narrowed {
+                            inferred_guard_mechanism,
+                            ..
+                        } => Some(inferred_guard_mechanism.clone()),
+                        holmes_kernel::SettlementVerdict::Opaque { pivot_plan, .. } => {
+                            Some(pivot_plan.clone())
+                        }
+                        holmes_kernel::SettlementVerdict::GateBlocked { reason, .. } => {
+                            Some(reason.clone())
+                        }
+                    });
+                    self.stage_step4_settlement_recon_memory(
+                        ctx,
+                        &cur_state,
+                        &args,
+                        &intent_id,
+                        &target_str,
+                        merge_domain_cell
+                            .as_deref()
+                            .or(cur_intent_init.domain_cell.as_deref()),
+                        planned_summary_fallback.as_deref(),
+                        &all_valid_hashes,
+                        &mut staged,
+                    );
+
+                    let verdict_for_commit = verdict.clone();
+                    let (settled_rev, inline_lead_ids, persisted_note_ids, settlement_warnings) =
+                        self.commit_or_fallback_settlement(
+                            ctx,
+                            store,
+                            &intent_id,
+                            &cur_intent_init,
+                            active_attempt_id.as_deref(),
+                            Some(&verdict_for_commit),
+                            &target_str,
+                            eff_risk_area.as_deref(),
+                            staged,
+                            |latest, cur_intent| {
+                                if let Some(ref dc) = merge_domain_cell {
+                                    cur_intent.domain_cell = Some(dc.clone());
+                                }
+                                if let Some(ref ra) = merge_risk_area {
+                                    cur_intent.risk_area = Some(ra.clone());
+                                }
+                                cur_intent.parked_by_guard = false;
+                                cur_intent.fast_settlement_only = false;
+                                for h in &resolved_art_hashes {
+                                    if latest.artifacts.contains_key(h) {
+                                        cur_intent.evidence_artifact_hashes.insert(h.clone());
+                                    }
+                                }
+                                cur_intent.claimed_by = None;
+                                cur_intent.lease_expires_at_ms = None;
+
+                                let att_outcome = match verdict {
+                                    holmes_kernel::SettlementVerdict::ReconMapped {
+                                        ref summary,
+                                        ..
+                                    } => {
+                                        cur_intent.status = IntentStatus::Completed;
+                                        let eff_sum = top_summary
+                                            .as_deref()
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or(summary.as_str());
+                                        cur_intent.outcome_summary =
+                                            Some(clip_utf8_bytes(eff_sum, 480));
+                                        AttemptOutcome::Completed
+                                    }
+                                    holmes_kernel::SettlementVerdict::Broken {
+                                        ref finding_ids,
+                                        ..
+                                    } => {
+                                        cur_intent.status = IntentStatus::Completed;
+                                        let joined = finding_ids
+                                            .iter()
+                                            .map(String::as_str)
+                                            .collect::<Vec<_>>()
+                                            .join(", ");
+                                        let eff_sum = top_summary.clone().unwrap_or_else(|| {
+                                            format!("Confirmed broken invariant(s): {joined}")
+                                        });
+                                        cur_intent.outcome_summary =
+                                            Some(clip_utf8_bytes(&eff_sum, 480));
+                                        AttemptOutcome::Completed
+                                    }
+                                    holmes_kernel::SettlementVerdict::Narrowed {
+                                        ref inferred_guard_mechanism,
+                                        ref open_seams,
+                                        ref guard_evidence_hashes,
+                                        ref owner_control_artifact_hash,
+                                        ref readback_artifact_hash,
+                                        ..
+                                    } => {
+                                        cur_intent.status = IntentStatus::Completed;
+                                        for h in guard_evidence_hashes.iter() {
+                                            if latest.artifacts.contains_key(h) {
+                                                cur_intent
+                                                    .evidence_artifact_hashes
+                                                    .insert(h.clone());
+                                            }
+                                        }
+                                        if let Some(h) = owner_control_artifact_hash.as_ref()
+                                            && latest.artifacts.contains_key(h)
+                                        {
+                                            cur_intent.evidence_artifact_hashes.insert(h.clone());
+                                        }
+                                        if let Some(h) = readback_artifact_hash.as_ref()
+                                            && latest.artifacts.contains_key(h)
+                                        {
+                                            cur_intent.evidence_artifact_hashes.insert(h.clone());
+                                        }
+                                        let seams_vec: Vec<&str> =
+                                            open_seams.iter().map(String::as_str).collect();
+                                        let eff_sum = top_summary.clone().unwrap_or_else(|| {
+                                            if seams_vec.is_empty() {
+                                                inferred_guard_mechanism.clone()
+                                            } else {
+                                                format!(
+                                                    "{inferred_guard_mechanism} (open_seams: {})",
+                                                    seams_vec.join("; ")
+                                                )
+                                            }
+                                        });
+                                        cur_intent.outcome_summary =
+                                            Some(clip_utf8_bytes(&eff_sum, 480));
+                                        AttemptOutcome::Completed
+                                    }
+                                    holmes_kernel::SettlementVerdict::Opaque {
+                                        ref blocker,
+                                        ref pivot_plan,
+                                        ref raw_hashes,
+                                        ..
+                                    } => {
+                                        for h in raw_hashes.iter() {
+                                            if latest.artifacts.contains_key(h) {
+                                                cur_intent
+                                                    .evidence_artifact_hashes
+                                                    .insert(h.clone());
+                                            }
+                                        }
+                                        if blocker.is_transient() && cur_intent.attempt_count < 2 {
+                                            cur_intent.status = IntentStatus::Open;
+                                            cur_intent.attempt_count =
+                                                cur_intent.attempt_count.saturating_add(1);
+                                            cur_intent.escalation_tier =
+                                                cur_intent.escalation_tier.max(1);
+                                            cur_intent.outcome_summary = Some(clip_utf8_bytes(
+                                                &format!(
+                                                    "[TRANSIENT OPAQUE {:?}] {}",
+                                                    blocker, pivot_plan
+                                                ),
+                                                480,
+                                            ));
+                                            AttemptOutcome::Escalated
+                                        } else {
+                                            cur_intent.status = IntentStatus::Exhausted;
+                                            cur_intent.attempt_count =
+                                                cur_intent.attempt_count.saturating_add(1);
+                                            cur_intent.outcome_summary = Some(clip_utf8_bytes(
+                                                &format!("[OPAQUE {:?}] {}", blocker, pivot_plan),
+                                                480,
+                                            ));
+                                            AttemptOutcome::Exhausted
+                                        }
+                                    }
+                                    holmes_kernel::SettlementVerdict::GateBlocked {
+                                        ref blocker_capability,
+                                        ref reason,
+                                        ..
+                                    } => {
+                                        cur_intent.status = IntentStatus::Parked;
+                                        cur_intent.outcome_summary =
+                                            Some(clip_utf8_bytes(reason, 480));
+                                        let eff_cap = blocker_capability
+                                            .clone()
+                                            .or_else(|| blocker_cap.clone())
+                                            .filter(|c| !c.trim().is_empty());
+                                        if let Some(cap) = eff_cap {
+                                            let gap_id =
+                                                format!(
+                                                    "gap-{}-{}",
+                                                    intent_id
+                                                        .chars()
+                                                        .filter(|c| c.is_ascii_alphanumeric()
+                                                            || *c == '-')
+                                                        .take(18)
+                                                        .collect::<String>(),
+                                                    cap.chars()
+                                                        .filter(|c| c.is_ascii_alphanumeric()
+                                                            || *c == '-')
+                                                        .take(14)
+                                                        .collect::<String>()
+                                                        .to_ascii_lowercase()
+                                                );
+                                            cur_intent.required_capabilities.insert(cap);
+                                            cur_intent.fills_gap_ids.insert(gap_id);
+                                        }
+                                        AttemptOutcome::Parked
+                                    }
+                                };
+                                cur_intent.settlement_verdict = Some(verdict.clone());
+                                cur_intent.tactical_phase =
+                                    latest.derive_tactical_phase(cur_intent);
+                                att_outcome
+                            },
+                        )?;
+
                     let mut res_obj = json!({
                         "intent_id": intent_id,
                         "outcome": outcome_label,
                         "revision": settled_rev,
                     });
+                    if !inline_lead_ids.is_empty() {
+                        res_obj["recorded_anomaly_lead_ids"] = json!(inline_lead_ids);
+                    }
+                    if !persisted_note_ids.is_empty() {
+                        res_obj["recorded_recon_note_ids"] = json!(persisted_note_ids);
+                    }
+                    if !settlement_warnings.is_empty() {
+                        res_obj["warnings"] = json!(settlement_warnings);
+                    }
                     if let Some(disp) = mode2_disposition {
                         res_obj["disposition"] = Value::String(disp);
                         res_obj["auto_downgraded"] = Value::Bool(auto_downgraded);
                     }
+                    *deferred_post = Some(DeferredPostSettlement {
+                        parent_intent: cur_intent_init,
+                        active_attempt_id,
+                        verdict: Some(verdict),
+                        args,
+                    });
                     return Ok((res_obj, None));
                 }
 
                 let outcome = req_str(&args, "outcome")?;
                 let summary = req_str(&args, "summary")?;
+                let mut staged = SettlementStagedEffects::default();
 
                 match outcome.as_str() {
                     "parked" => {
@@ -1667,20 +2033,19 @@ impl ToolExecutor {
                                     .collect::<String>()
                                     .to_ascii_lowercase()
                             );
-                            let _ = store.upsert_gap(
-                                ctx.actor,
-                                &ctx.actor_id,
-                                Gap {
-                                    id: gap_id,
-                                    target: target_str.clone(),
-                                    target_invariant_id: None,
-                                    description: summary.clone(),
-                                    required_capability: cap.clone(),
-                                    status: GapStatus::Open,
-                                    bridged_by_primitive_ids: BTreeSet::new(),
-                                    updated_at_revision: 0,
-                                },
-                            );
+                            let gap = Gap {
+                                id: gap_id,
+                                target: target_str.clone(),
+                                target_invariant_id: None,
+                                description: summary.clone(),
+                                required_capability: cap.clone(),
+                                status: GapStatus::Open,
+                                bridged_by_primitive_ids: BTreeSet::new(),
+                                updated_at_revision: 0,
+                            };
+                            if gap.validate().is_ok() {
+                                staged.gaps.push(gap);
+                            }
                         }
                     }
                     "dead_end" => {
@@ -1695,144 +2060,143 @@ impl ToolExecutor {
                             &summary,
                             &resolved_art_hashes,
                         ) {
-                            let _ = store.record_dead_end(
-                                ctx.actor,
-                                &ctx.actor_id,
-                                DeadEnd {
-                                    fingerprint: format!("intent:{intent_id}"),
-                                    target: target_str.clone(),
-                                    reason: summary.chars().take(240).collect(),
-                                    artifact_hashes: resolved_art_hashes.clone(),
-                                    recorded_at_revision: 0,
-                                },
-                            );
+                            let de = DeadEnd {
+                                fingerprint: format!("intent:{intent_id}"),
+                                target: target_str.clone(),
+                                reason: summary.chars().take(240).collect(),
+                                artifact_hashes: resolved_art_hashes
+                                    .iter()
+                                    .filter(|h| cur_state.artifacts.contains_key(*h))
+                                    .take(holmes_kernel::MAX_ARTIFACT_REFS)
+                                    .cloned()
+                                    .collect(),
+                                recorded_at_revision: 0,
+                            };
+                            if de.validate().is_ok() {
+                                staged.dead_ends.push(de);
+                            }
                         }
                     }
                     _ => {}
                 }
 
-                // Settle with CAS retry so concurrent non-conflicting events don't fail,
-                // while a reclaimed lease by another worker is NEVER clobbered (#55.8).
-                let mut settled_rev = 0u64;
-                let mut settled = false;
-                for _ in 0..8 {
-                    let latest = store.read_arc().map_err(|e| e.to_string())?;
-                    let Some(mut cur_intent) = latest.intents.get(&intent_id).cloned() else {
-                        return Err(format!("unknown intent '{intent_id}'"));
-                    };
-                    if cur_intent.status == IntentStatus::Claimed
-                        && cur_intent.claimed_by.as_deref() != Some(ctx.actor_id.as_str())
-                        && cur_intent.lease_expires_at_ms.unwrap_or(0) > now_ms()
-                    {
-                        return Err(format!(
-                            "intent '{intent_id}' was reclaimed by '{}' before settlement",
-                            cur_intent.claimed_by.as_deref().unwrap_or("worker")
-                        ));
-                    }
-                    let was_claimed_by_self = cur_intent.status == IntentStatus::Claimed
-                        && cur_intent.claimed_by.as_deref() == Some(ctx.actor_id.as_str());
-                    cur_intent.outcome_summary = Some(summary.chars().take(480).collect());
-                    cur_intent.parked_by_guard = false;
-                    for h in &resolved_art_hashes {
-                        if latest.artifacts.contains_key(h) {
-                            cur_intent.evidence_artifact_hashes.insert(h.clone());
-                        }
-                    }
-                    cur_intent.claimed_by = None;
-                    cur_intent.lease_expires_at_ms = None;
-                    match outcome.as_str() {
-                        "parked" => {
-                            cur_intent.status = IntentStatus::Parked;
-                            if let Some(ref cap) = blocker_cap
-                                && !cap.trim().is_empty()
-                            {
-                                cur_intent.required_capabilities.insert(cap.clone());
-                                let gap_id = format!(
-                                    "gap-{}-{}",
-                                    intent_id
-                                        .chars()
-                                        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-                                        .take(18)
-                                        .collect::<String>(),
-                                    cap.chars()
-                                        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-                                        .take(14)
-                                        .collect::<String>()
-                                        .to_ascii_lowercase()
-                                );
-                                cur_intent.fills_gap_ids.insert(gap_id);
-                            }
-                        }
-                        "escalate" => {
-                            let cp: String = summary.chars().take(420).collect();
-                            if cur_intent.escalation_tier < 2 {
-                                cur_intent.status = IntentStatus::Open;
-                                cur_intent.escalation_tier = 2;
-                                cur_intent.attempt_count =
-                                    cur_intent.attempt_count.saturating_add(1);
-                                cur_intent.outcome_summary =
-                                    Some(format!("[ESCALATED TO TIER-2] {cp}"));
-                            } else {
-                                cur_intent.status = IntentStatus::Exhausted;
-                                cur_intent.attempt_count =
-                                    cur_intent.attempt_count.saturating_add(1);
-                                cur_intent.outcome_summary =
-                                    Some(format!("[TIER-2 CHECKPOINT] {cp}"));
-                            }
-                        }
-                        _ => {
-                            cur_intent.status = IntentStatus::Completed;
-                        }
-                    }
-                    if was_claimed_by_self {
-                        let target_next = cur_intent.clone();
-                        match store.settle_claimed_intent_cas(&ctx.actor_id, &intent_id, |next| {
-                            *next = target_next.clone();
-                        }) {
-                            Ok(Some(st)) => {
-                                settled_rev = st.revision;
-                                settled = true;
-                                break;
-                            }
-                            Ok(None) => {
-                                return Err(format!(
-                                    "intent '{intent_id}' is no longer claimed by '{}'",
-                                    ctx.actor_id
-                                ));
-                            }
-                            Err(holmes_kernel::Error::Conflict { .. }) => continue,
-                            Err(e) => return Err(e.to_string()),
-                        }
-                    } else {
-                        match store.append_event(
-                            latest.revision,
-                            ctx.actor,
-                            &ctx.actor_id,
-                            Event::IntentUpserted { intent: cur_intent },
-                        ) {
-                            Ok(st) => {
-                                settled_rev = st.revision;
-                                settled = true;
-                                break;
-                            }
-                            Err(holmes_kernel::Error::Conflict { .. }) => continue,
-                            Err(e) => return Err(e.to_string()),
-                        }
-                    }
+                let empty_fp = holmes_runtime::SessionWireFootprint::default();
+                self.stage_step2_settlement_anomaly_leads(
+                    &cur_state,
+                    &args,
+                    &intent_id,
+                    &empty_fp,
+                    &resolved_art_hashes,
+                    &mut staged,
+                );
+                if outcome != "escalate" {
+                    self.stage_step4_settlement_recon_memory(
+                        ctx,
+                        &cur_state,
+                        &args,
+                        &intent_id,
+                        &target_str,
+                        cur_intent_init.domain_cell.as_deref(),
+                        Some(summary.as_str()),
+                        &resolved_art_hashes,
+                        &mut staged,
+                    );
                 }
-                if !settled {
-                    return Err(format!(
-                        "failed to settle intent '{intent_id}' due to concurrent ledger contention"
-                    ));
+
+                let (settled_rev, inline_lead_ids, persisted_note_ids, settlement_warnings) = self
+                    .commit_or_fallback_settlement(
+                        ctx,
+                        store,
+                        &intent_id,
+                        &cur_intent_init,
+                        active_attempt_id.as_deref(),
+                        None,
+                        &target_str,
+                        cur_intent_init.risk_area.as_deref(),
+                        staged,
+                        |latest, cur_intent| {
+                            cur_intent.outcome_summary = Some(summary.chars().take(480).collect());
+                            cur_intent.parked_by_guard = false;
+                            for h in &resolved_art_hashes {
+                                if latest.artifacts.contains_key(h) {
+                                    cur_intent.evidence_artifact_hashes.insert(h.clone());
+                                }
+                            }
+                            cur_intent.claimed_by = None;
+                            cur_intent.lease_expires_at_ms = None;
+                            match outcome.as_str() {
+                                "parked" => {
+                                    cur_intent.status = IntentStatus::Parked;
+                                    if let Some(ref cap) = blocker_cap
+                                        && !cap.trim().is_empty()
+                                    {
+                                        cur_intent.required_capabilities.insert(cap.clone());
+                                        let gap_id = format!(
+                                            "gap-{}-{}",
+                                            intent_id
+                                                .chars()
+                                                .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                                                .take(18)
+                                                .collect::<String>(),
+                                            cap.chars()
+                                                .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                                                .take(14)
+                                                .collect::<String>()
+                                                .to_ascii_lowercase()
+                                        );
+                                        cur_intent.fills_gap_ids.insert(gap_id);
+                                    }
+                                    AttemptOutcome::Parked
+                                }
+                                "escalate" => {
+                                    let cp: String = summary.chars().take(420).collect();
+                                    if cur_intent.escalation_tier < 2 {
+                                        cur_intent.status = IntentStatus::Open;
+                                        cur_intent.escalation_tier = 2;
+                                        cur_intent.attempt_count =
+                                            cur_intent.attempt_count.saturating_add(1);
+                                        cur_intent.outcome_summary =
+                                            Some(format!("[ESCALATED TO TIER-2] {cp}"));
+                                        AttemptOutcome::Escalated
+                                    } else {
+                                        cur_intent.status = IntentStatus::Exhausted;
+                                        cur_intent.attempt_count =
+                                            cur_intent.attempt_count.saturating_add(1);
+                                        cur_intent.outcome_summary =
+                                            Some(format!("[TIER-2 CHECKPOINT] {cp}"));
+                                        AttemptOutcome::Exhausted
+                                    }
+                                }
+                                _ => {
+                                    cur_intent.status = IntentStatus::Completed;
+                                    AttemptOutcome::Completed
+                                }
+                            }
+                        },
+                    )?;
+                let mut res_obj = json!({
+                    "intent_id": intent_id,
+                    "outcome": outcome,
+                    "revision": settled_rev,
+                });
+                if !inline_lead_ids.is_empty() {
+                    res_obj["recorded_anomaly_lead_ids"] = json!(inline_lead_ids);
                 }
-                Ok((
-                    json!({
-                        "intent_id": intent_id,
-                        "outcome": outcome,
-                        "revision": settled_rev,
-                    }),
-                    None,
-                ))
+                if !persisted_note_ids.is_empty() {
+                    res_obj["recorded_recon_note_ids"] = json!(persisted_note_ids);
+                }
+                if !settlement_warnings.is_empty() {
+                    res_obj["warnings"] = json!(settlement_warnings);
+                }
+                if outcome != "escalate" {
+                    *deferred_post = Some(DeferredPostSettlement {
+                        parent_intent: cur_intent_init,
+                        active_attempt_id,
+                        verdict: None,
+                        args,
+                    });
+                }
+                Ok((res_obj, None))
             }
 
             "record_dead_end" => {
@@ -1933,11 +2297,786 @@ impl ToolExecutor {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn apply_explicit_intent_closures(
+    /// Commit staged `complete_intent` side effects either:
+    /// 1. Atomically in ONE single `Event::AttemptSettlementCommitted` ledger commit via
+    ///    `store.commit_attempt_settlement_cas` when `ctx.actor == ActorRole::Worker` and an
+    ///    active `attempt_id` exists (`WP4`), guaranteeing ZERO partial mutations on a lost lease; or
+    /// 2. Via the lease-fenced fallback path (standalone unit tests without `AttemptStarted` or
+    ///    `Lead`/`Operator`), executing the lease-fenced `Intent` CAS transition FIRST before
+    ///    flushing staged side effects so a lost lease still writes ZERO partial coverage/leads/notes!
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn commit_or_fallback_settlement<F>(
         &self,
         ctx: &ToolContext,
         store: &CaseStore,
+        intent_id: &str,
+        cur_intent_init: &Intent,
+        active_attempt_id: Option<&str>,
+        verdict: Option<&holmes_kernel::SettlementVerdict>,
+        fallback_surface: &str,
+        fallback_risk_area: Option<&str>,
+        mut staged: SettlementStagedEffects,
+        mut mutate_intent: F,
+    ) -> std::result::Result<(u64, Vec<String>, Vec<String>, Vec<String>), String>
+    where
+        F: FnMut(&CaseState, &mut Intent) -> AttemptOutcome,
+    {
+        if ctx.actor == ActorRole::Worker
+            && let Some(aid) = active_attempt_id
+        {
+            let mut recorded_lead_ids = Vec::new();
+            let mut recorded_note_ids = Vec::new();
+            let cas_res =
+                store.commit_attempt_settlement_cas(ctx.actor, &ctx.actor_id, |live_state| {
+                    let mut cur_intent = live_state.intents.get(intent_id)?.clone();
+                    if cur_intent.status != IntentStatus::Claimed
+                        || cur_intent.claimed_by.as_deref() != Some(ctx.actor_id.as_str())
+                    {
+                        return None;
+                    }
+                    if let Some(ref live_aid) = cur_intent.active_attempt_id
+                        && live_aid != aid
+                    {
+                        return None;
+                    }
+                    let attempt_outcome = mutate_intent(live_state, &mut cur_intent);
+                    let risk_coverage: Vec<RiskCoverageEntry> = staged
+                        .risk_coverage
+                        .iter()
+                        .filter(|rc| {
+                            rc.validate().is_ok()
+                                && live_state.validate_risk_coverage_wire_evidence(rc).is_ok()
+                                && !(matches!(
+                                    rc.outcome,
+                                    RiskCoverageOutcome::NoIssueObserved
+                                        | RiskCoverageOutcome::RuledOut
+                                ) && live_state.has_active_finding_covering_risk_surface(
+                                    &rc.surface_key,
+                                    &rc.risk_area,
+                                ))
+                        })
+                        .cloned()
+                        .collect();
+                    let axes_evaluated: Vec<(
+                        FiveDimOperationKey,
+                        BTreeSet<RequiredAxis>,
+                        BTreeSet<String>,
+                    )> = staged
+                        .axes_evaluated
+                        .iter()
+                        .filter_map(|(op_k, axes, ev_set)| {
+                            if axes.is_empty()
+                                || !live_state.is_business_operation_eligible_for_axes(op_k)
+                            {
+                                return None;
+                            }
+                            let valid_ev: BTreeSet<String> = ev_set
+                                .iter()
+                                .filter(|h| live_state.artifacts.contains_key(*h))
+                                .cloned()
+                                .collect();
+                            (!valid_ev.is_empty()).then(|| (op_k.clone(), axes.clone(), valid_ev))
+                        })
+                        .collect();
+                    let anomaly_leads: Vec<AnomalyLead> = staged
+                        .anomaly_leads
+                        .iter()
+                        .filter(|lead| {
+                            lead.validate().is_ok()
+                                && lead.evidence_artifact_hashes.iter().all(|h| {
+                                    live_state.artifacts.contains_key(h)
+                                        || live_state.resolve_observation_by_artifact(h).is_some()
+                                })
+                        })
+                        .cloned()
+                        .collect();
+                    let recon_notes: Vec<holmes_kernel::CognitionNote> = staged
+                        .recon_notes
+                        .iter()
+                        .filter(|n| {
+                            !n.id.trim().is_empty()
+                                && !n.content.trim().is_empty()
+                                && n.artifact_hashes
+                                    .iter()
+                                    .all(|h| live_state.artifacts.contains_key(h))
+                        })
+                        .cloned()
+                        .collect();
+                    recorded_lead_ids = anomaly_leads.iter().map(|l| l.id.clone()).collect();
+                    recorded_note_ids = recon_notes.iter().map(|n| n.id.clone()).collect();
+                    let evidence_links = derive_settlement_evidence_links(
+                        live_state,
+                        aid,
+                        verdict,
+                        &risk_coverage,
+                        fallback_surface,
+                        fallback_risk_area,
+                    );
+                    let (usage, prev_tools) =
+                        crate::lineage::current_active_attempt_metrics().unwrap_or_default();
+                    let tool_call_count = prev_tools.max(1);
+                    Some(AttemptSettlementCommit {
+                        attempt_id: aid.to_string(),
+                        intent_id: intent_id.to_string(),
+                        lease_owner: ctx.actor_id.clone(),
+                        intent_after: cur_intent,
+                        attempt_outcome,
+                        usage,
+                        tool_call_count,
+                        capsule_hash: None,
+                        risk_coverage,
+                        axes_evaluated,
+                        dead_ends: staged.dead_ends.clone(),
+                        gaps: staged.gaps.clone(),
+                        deferred_directions: staged.deferred_directions.clone(),
+                        blocked_edges: staged.blocked_edges.clone(),
+                        anomaly_leads,
+                        recon_notes,
+                        evidence_links,
+                    })
+                });
+            let updated_state = match cas_res {
+                Ok(Some(st)) => st,
+                Ok(None) => {
+                    return Err(format!(
+                        "intent '{intent_id}' is no longer claimed by '{}' (fenced out)",
+                        ctx.actor_id
+                    ));
+                }
+                Err(e) => return Err(e.to_string()),
+            };
+            if !staged.recon_archive_lines.is_empty() {
+                let _ = self.broker.append_recon_archive_entry(
+                    ctx.actor,
+                    &ctx.actor_id,
+                    Some(intent_id),
+                    staged.recon_is_tainted,
+                    "complete_intent",
+                    &staged.recon_archive_lines.join("\n"),
+                );
+            }
+            if !recorded_note_ids.is_empty()
+                && let Err(e) = self
+                    .broker
+                    .sync_materialized_recon_state_md(&BTreeSet::new())
+            {
+                staged
+                    .warnings
+                    .push(format!("materialized RECON_STATE.md refresh warning: {e}"));
+            }
+            return Ok((
+                updated_state.revision,
+                recorded_lead_ids,
+                recorded_note_ids,
+                staged.warnings,
+            ));
+        }
+
+        // Fallback path (standalone unit tests without `AttemptStarted` or `Lead`/`Operator`):
+        // Execute the lease-fenced `Intent` CAS transition FIRST so a lost lease writes ZERO side effects!
+        let mut settled_rev = 0u64;
+        let mut settled = false;
+        for _ in 0..8 {
+            let latest = store.read_arc().map_err(|e| e.to_string())?;
+            let Some(mut cur_intent) = latest.intents.get(intent_id).cloned() else {
+                return Err(format!("unknown intent '{intent_id}'"));
+            };
+            if ctx.actor == ActorRole::Worker {
+                if cur_intent.status == IntentStatus::Claimed
+                    && cur_intent.claimed_by.as_deref() != Some(ctx.actor_id.as_str())
+                {
+                    return Err(format!(
+                        "intent '{intent_id}' was reclaimed by '{}' before settlement",
+                        cur_intent.claimed_by.as_deref().unwrap_or("worker")
+                    ));
+                }
+                if cur_intent.active_attempt_id.is_some() {
+                    return Err(format!(
+                        "fenced out: intent '{intent_id}' is owned by active_attempt_id '{}'",
+                        cur_intent.active_attempt_id.as_deref().unwrap_or("")
+                    ));
+                }
+                if cur_intent.status != IntentStatus::Claimed
+                    && (cur_intent_init.status == IntentStatus::Claimed
+                        || cur_intent.attempt_count > 0
+                        || latest.attempts_by_intent.contains_key(intent_id)
+                        || matches!(
+                            cur_intent.status,
+                            IntentStatus::Completed
+                                | IntentStatus::Exhausted
+                                | IntentStatus::Pruned
+                                | IntentStatus::Merged
+                        ))
+                {
+                    return Err(format!(
+                        "intent '{intent_id}' is no longer claimed by '{}'",
+                        ctx.actor_id
+                    ));
+                }
+            } else if cur_intent.status == IntentStatus::Claimed
+                && cur_intent.claimed_by.as_deref() != Some(ctx.actor_id.as_str())
+                && cur_intent.lease_expires_at_ms.unwrap_or(0) > now_ms()
+            {
+                return Err(format!(
+                    "intent '{intent_id}' was reclaimed by '{}' before settlement",
+                    cur_intent.claimed_by.as_deref().unwrap_or("worker")
+                ));
+            }
+            let was_claimed_by_self = cur_intent.status == IntentStatus::Claimed
+                && cur_intent.claimed_by.as_deref() == Some(ctx.actor_id.as_str());
+            let _ = mutate_intent(&latest, &mut cur_intent);
+            if was_claimed_by_self {
+                let target_next = cur_intent.clone();
+                match store.settle_claimed_intent_cas(&ctx.actor_id, intent_id, |next| {
+                    *next = target_next.clone();
+                }) {
+                    Ok(Some(st)) => {
+                        settled_rev = st.revision;
+                        settled = true;
+                        break;
+                    }
+                    Ok(None) => {
+                        return Err(format!(
+                            "intent '{intent_id}' is no longer claimed by '{}'",
+                            ctx.actor_id
+                        ));
+                    }
+                    Err(holmes_kernel::Error::Conflict { .. }) => continue,
+                    Err(e) => return Err(e.to_string()),
+                }
+            } else {
+                match store.append_event(
+                    latest.revision,
+                    ctx.actor,
+                    &ctx.actor_id,
+                    Event::IntentUpserted { intent: cur_intent },
+                ) {
+                    Ok(st) => {
+                        settled_rev = st.revision;
+                        settled = true;
+                        break;
+                    }
+                    Err(holmes_kernel::Error::Conflict { .. }) => continue,
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+        }
+        if !settled {
+            return Err(format!(
+                "failed to settle intent '{intent_id}' due to concurrent ledger contention"
+            ));
+        }
+
+        for de in staged.dead_ends {
+            if let Ok(st) = store.record_dead_end(ctx.actor, &ctx.actor_id, de) {
+                settled_rev = st.revision;
+            }
+        }
+        for edge in staged.blocked_edges {
+            if let Ok(st) = store.upsert_blocked_edge(ctx.actor, &ctx.actor_id, edge) {
+                settled_rev = st.revision;
+            }
+        }
+        for gap in staged.gaps {
+            if let Ok(st) = store.upsert_gap(ctx.actor, &ctx.actor_id, gap) {
+                settled_rev = st.revision;
+            }
+        }
+        for (op_key, axes, ev_hashes) in staged.axes_evaluated {
+            if let Ok(st) = store.record_operation_axes_evaluated(
+                ctx.actor,
+                &ctx.actor_id,
+                op_key,
+                axes,
+                ev_hashes,
+            ) {
+                settled_rev = st.revision;
+            }
+        }
+        for rc in staged.risk_coverage {
+            if let Ok(st) = store.record_risk_coverage(ctx.actor, &ctx.actor_id, rc) {
+                settled_rev = st.revision;
+            }
+        }
+        for def in staged.deferred_directions {
+            if let Ok(st) =
+                store.record_deferred_direction(ActorRole::Runtime, "opaque-blocker-guard", def)
+            {
+                settled_rev = st.revision;
+            }
+        }
+        let mut recorded_lead_ids = Vec::new();
+        for (idx, lead) in staged.anomaly_leads.into_iter().enumerate() {
+            let lid = lead.id.clone();
+            match store.record_anomaly_lead(ctx.actor, &ctx.actor_id, lead) {
+                Ok(st) => {
+                    settled_rev = st.revision;
+                    recorded_lead_ids.push(lid);
+                }
+                Err(e) => staged
+                    .warnings
+                    .push(format!("anomaly_leads[{idx}] skipped: {e}")),
+            }
+        }
+        if !staged.recon_archive_lines.is_empty() {
+            let _ = self.broker.append_recon_archive_entry(
+                ctx.actor,
+                &ctx.actor_id,
+                Some(intent_id),
+                staged.recon_is_tainted,
+                "complete_intent",
+                &staged.recon_archive_lines.join("\n"),
+            );
+        }
+        let mut recorded_note_ids = Vec::new();
+        if !staged.recon_notes.is_empty() {
+            let ids: Vec<String> = staged.recon_notes.iter().map(|n| n.id.clone()).collect();
+            match store.record_notes_batch(ctx.actor, &ctx.actor_id, staged.recon_notes) {
+                Ok(st) => {
+                    settled_rev = st.revision;
+                    recorded_note_ids = ids;
+                }
+                Err(e) => staged.warnings.push(format!(
+                    "failed to record settlement recon notes batch: {e}"
+                )),
+            }
+            if let Err(e) = self
+                .broker
+                .sync_materialized_recon_state_md(&BTreeSet::new())
+            {
+                staged
+                    .warnings
+                    .push(format!("materialized RECON_STATE.md refresh warning: {e}"));
+            }
+        }
+
+        Ok((
+            settled_rev,
+            recorded_lead_ids,
+            recorded_note_ids,
+            staged.warnings,
+        ))
+    }
+
+    /// `v4.4` `A5` Step 2: Pure staging of inline `anomaly_leads` (`<= 3`) using `lead-settle-<12hex>`.
+    fn stage_step2_settlement_anomaly_leads(
+        &self,
+        cur_state: &CaseState,
+        args: &Value,
+        intent_id: &str,
+        footprint: &holmes_runtime::SessionWireFootprint,
+        all_valid_hashes: &BTreeSet<String>,
+        staged: &mut SettlementStagedEffects,
+    ) {
+        let Some(raw_leads) = args.get("anomaly_leads").filter(|v| !v.is_null()) else {
+            return;
+        };
+        let Some(arr) = raw_leads.as_array() else {
+            staged
+                .warnings
+                .push("ignored `anomaly_leads`: expected JSON array".into());
+            return;
+        };
+        let setup_chain: Vec<String> = footprint
+            .setup_chain
+            .iter()
+            .filter(|s| !s.trim().is_empty())
+            .take(16)
+            .map(|s| clip_utf8_bytes(s, 120))
+            .collect();
+
+        for (idx, item) in arr.iter().take(3).enumerate() {
+            let Some(obj) = item.as_object() else {
+                staged
+                    .warnings
+                    .push(format!("ignored anomaly_leads[{idx}]: expected object"));
+                continue;
+            };
+            let raw_surf = obj
+                .get("surface_key")
+                .or_else(|| obj.get("surface"))
+                .or_else(|| obj.get("target"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let raw_sum = obj
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if raw_surf.is_empty() || raw_sum.is_empty() {
+                staged.warnings.push(format!(
+                    "ignored anomaly_leads[{idx}]: `surface_key` and `summary` must be non-empty"
+                ));
+                continue;
+            }
+            if contains_hard_captcha_solver_library(&format!("{raw_surf} {raw_sum}")) {
+                staged.warnings.push(format!(
+                    "ignored anomaly_leads[{idx}]: blocked by Anti-CAPTCHA gate"
+                ));
+                continue;
+            }
+            let kind: AnomalyLeadKind = obj
+                .get("kind")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or(AnomalyLeadKind::HypothesisDriven);
+            let active_role = obj
+                .get("active_role")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| clip_utf8_bytes(s, 64));
+            let mut ev_hashes: BTreeSet<String> = obj
+                .get("evidence_hashes")
+                .or_else(|| obj.get("artifact_hashes"))
+                .and_then(Value::as_array)
+                .map(|a| {
+                    let raw: BTreeSet<String> = a
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    resolve_artifact_hashes(cur_state, raw)
+                })
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|h| h.len() == 64 && cur_state.artifacts.contains_key(h))
+                .take(holmes_kernel::MAX_ARTIFACT_REFS)
+                .collect();
+            if ev_hashes.is_empty() {
+                for h in all_valid_hashes {
+                    if cur_state.artifacts.contains_key(h) {
+                        ev_hashes.insert(h.clone());
+                        if ev_hashes.len() >= 4 {
+                            break;
+                        }
+                    }
+                }
+            }
+            let norm_surface =
+                resolve_or_canonicalize_risk_surface_key(cur_state, raw_surf, &ev_hashes)
+                    .unwrap_or_else(|_| clip_utf8_bytes(raw_surf, 512));
+            let lead_id = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| sanitize_slug_id(s, "lead"))
+                .unwrap_or_else(|| {
+                    let seed = format!(
+                        "{intent_id}|{kind:?}|{}|{}",
+                        norm_surface.to_ascii_lowercase(),
+                        active_role.as_deref().unwrap_or("").to_ascii_lowercase()
+                    );
+                    let h = blake3::hash(seed.as_bytes()).to_hex();
+                    format!("lead-settle-{}", &h[..12])
+                });
+            let risk_area = obj
+                .get("risk_area")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|ra| {
+                    holmes_kernel::normalize_risk_area(ra)
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| clip_utf8_bytes(ra, 64))
+                });
+            let rcp = format!(
+                "{}#{}",
+                clip_utf8_bytes(&norm_surface, 180),
+                risk_area.as_deref().unwrap_or("hypothesis")
+            );
+            let lead = AnomalyLead {
+                id: lead_id,
+                kind,
+                surface_key: clip_utf8_bytes(&norm_surface, 512),
+                summary: clip_utf8_bytes(raw_sum, holmes_kernel::MAX_TEXT_BYTES),
+                setup_chain: setup_chain.clone(),
+                active_role,
+                evidence_artifact_hashes: ev_hashes,
+                response_skeleton_hash: String::new(),
+                root_cause_prefix: clip_utf8_bytes(&rcp, 256),
+                suggested_profile: SurfaceProfile::HttpCore,
+                observed_status: None,
+                risk_area,
+                spawned_intent_id: None,
+                resolved: false,
+                recorded_at_revision: 0,
+            };
+            if let Err(e) = lead.validate() {
+                staged
+                    .warnings
+                    .push(format!("anomaly_leads[{idx}] skipped: {e}"));
+            } else if let Some(slot) = staged.anomaly_leads.iter_mut().find(|l| l.id == lead.id) {
+                *slot = lead;
+            } else if staged.anomaly_leads.len() < 64 {
+                staged.anomaly_leads.push(lead);
+            }
+        }
+    }
+
+    /// `v4.4` `A5 + A7` Step 4: Pure staging of settlement recon notes (`note-takeaway-<intent_id>`,
+    /// optional `note-contract-*`, optional `note-env-*`) and cold WAL archive lines.
+    #[allow(clippy::too_many_arguments)]
+    fn stage_step4_settlement_recon_memory(
+        &self,
+        ctx: &ToolContext,
+        cur_state: &CaseState,
+        args: &Value,
+        intent_id: &str,
+        target_str: &str,
+        domain_cell_hint: Option<&str>,
+        summary_fallback: Option<&str>,
+        evidence_hashes: &BTreeSet<String>,
+        staged: &mut SettlementStagedEffects,
+    ) {
+        let is_tainted = cur_state.intel_tainted_actors.contains(&ctx.actor_id)
+            || cur_state.intel_tainted_intents.contains(intent_id);
+        staged.recon_is_tainted = is_tainted;
+        let settled_intent = cur_state.intents.get(intent_id);
+        let eff_target = settled_intent
+            .and_then(|i| i.target.as_deref())
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or(target_str);
+        let origin_for_keys = holmes_kernel::normalize_web_origin_url(eff_target)
+            .or_else(|| {
+                holmes_kernel::extract_target_web_origins(eff_target)
+                    .into_iter()
+                    .next()
+            })
+            .or_else(|| {
+                cur_state
+                    .targets
+                    .values()
+                    .find_map(holmes_kernel::canonical_origin_dedup_key)
+            })
+            .unwrap_or_else(|| eff_target.trim().to_string());
+        let module_hint = domain_cell_hint.or(Some(eff_target));
+        let art_refs: BTreeSet<String> = evidence_hashes
+            .iter()
+            .filter(|h| h.len() == 64 && cur_state.artifacts.contains_key(*h))
+            .take(8)
+            .cloned()
+            .collect();
+
+        // 1. Settled takeaway (`note-takeaway-<intent_id>`, `<= 360` Unicode chars).
+        let raw_takeaway = opt_str(args, "takeaway")
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                summary_fallback
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+            .or_else(|| {
+                settled_intent
+                    .and_then(|i| i.outcome_summary.as_deref())
+                    .map(ToOwned::to_owned)
+            });
+        if let Some(tk) = raw_takeaway {
+            let scrubbed = self.broker.scrub_recon_text(&tk);
+            let body = holmes_kernel::collapse_single_line_recon(
+                &scrubbed,
+                holmes_kernel::MAX_WORKER_TAKEAWAY_CHARS,
+            );
+            if !body.is_empty() {
+                let nid = holmes_kernel::build_settled_takeaway_note_id(intent_id);
+                let labeled = if eff_target.trim().is_empty() || body.contains(eff_target.trim()) {
+                    format!("[{intent_id}] {body}")
+                } else {
+                    format!("[{intent_id} @ {}] {body}", eff_target.trim())
+                };
+                let clipped = holmes_kernel::clip_unicode_chars(
+                    &labeled,
+                    holmes_kernel::MAX_WORKER_TAKEAWAY_CHARS,
+                );
+                staged
+                    .recon_archive_lines
+                    .push(format!("[TAKEAWAY] {clipped}"));
+                staged.recon_notes.push(holmes_kernel::CognitionNote {
+                    id: nid,
+                    kind: holmes_kernel::NoteKind::Modeling,
+                    target: (!eff_target.trim().is_empty()).then(|| eff_target.trim().to_string()),
+                    content: clipped,
+                    artifact_hashes: art_refs.clone(),
+                    calibrated_confirmed: None,
+                    taint_carrying: is_tainted,
+                    recorded_at_revision: 0,
+                });
+            }
+        }
+
+        // 2. Architectural contracts (`note-contract-<origin>-<facet>[-<mod>]`, `<= 4` items, `<= 320` chars).
+        if let Some(rc_val) = args.get("recon_contracts").filter(|v| !v.is_null()) {
+            let items: Vec<&Value> = match rc_val {
+                Value::Array(arr) => arr.iter().take(4).collect(),
+                obj @ Value::Object(_) => vec![obj],
+                _ => {
+                    staged
+                        .warnings
+                        .push("ignored `recon_contracts`: expected array or object".into());
+                    Vec::new()
+                }
+            };
+            for item in items {
+                let Some(obj) = item.as_object() else {
+                    continue;
+                };
+                let raw_facet = obj
+                    .get("facet")
+                    .or_else(|| obj.get("kind"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("api_routing");
+                let raw_sum = obj
+                    .get("summary")
+                    .or_else(|| obj.get("content"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if raw_sum.trim().is_empty() {
+                    continue;
+                }
+                let facet = holmes_kernel::ReconContractFacet::parse_lenient(raw_facet);
+                let scrubbed = self.broker.scrub_recon_text(raw_sum);
+                let body = holmes_kernel::collapse_single_line_recon(
+                    &format!("[{}] {}", facet.as_slug(), scrubbed),
+                    holmes_kernel::MAX_WORKER_CONTRACT_CHARS,
+                );
+                if body.is_empty() {
+                    continue;
+                }
+                let cid = holmes_kernel::build_recon_contract_note_id(
+                    &origin_for_keys,
+                    facet,
+                    module_hint,
+                );
+                staged
+                    .recon_archive_lines
+                    .push(format!("[CONTRACT:{cid}] {body}"));
+                if let Some(existing_slot) = staged.recon_notes.iter_mut().find(|n| n.id == cid) {
+                    existing_slot.content = body;
+                } else {
+                    staged.recon_notes.push(holmes_kernel::CognitionNote {
+                        id: cid,
+                        kind: holmes_kernel::NoteKind::Modeling,
+                        target: Some(origin_for_keys.clone()),
+                        content: body,
+                        artifact_hashes: art_refs.clone(),
+                        calibrated_confirmed: None,
+                        taint_carrying: is_tainted,
+                        recorded_at_revision: 0,
+                    });
+                }
+            }
+        }
+
+        // 3. Live environment / session status (`note-env-<origin>[-role-<role>]`, `<= 200` chars; lenient `S4`).
+        if let Some(env_val) = args.get("env_status").filter(|v| !v.is_null()) {
+            let (raw_env_text, role_hint) = match env_val {
+                Value::String(s) => (s.as_str(), opt_str(args, "env_role")),
+                Value::Object(map) => (
+                    map.get("summary")
+                        .or_else(|| map.get("status"))
+                        .or_else(|| map.get("content"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                    map.get("role")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                ),
+                _ => {
+                    staged
+                        .warnings
+                        .push("ignored `env_status`: expected string or object".into());
+                    ("", None)
+                }
+            };
+            if !raw_env_text.trim().is_empty() {
+                let verified_role = role_hint
+                    .as_deref()
+                    .and_then(|rh| self.resolve_verified_case_vault_role(cur_state, rh));
+                let scrubbed = self.broker.scrub_recon_text(raw_env_text);
+                let body = holmes_kernel::collapse_single_line_recon(
+                    &scrubbed,
+                    holmes_kernel::MAX_WORKER_ENV_CHARS,
+                );
+                if !body.is_empty() {
+                    let eid = holmes_kernel::build_recon_env_note_id(
+                        &origin_for_keys,
+                        verified_role.as_deref(),
+                    );
+                    staged
+                        .recon_archive_lines
+                        .push(format!("[ENV:{eid}] {body}"));
+                    if let Some(existing_slot) = staged.recon_notes.iter_mut().find(|n| n.id == eid)
+                    {
+                        existing_slot.content = body;
+                    } else {
+                        staged.recon_notes.push(holmes_kernel::CognitionNote {
+                            id: eid,
+                            kind: holmes_kernel::NoteKind::Modeling,
+                            target: Some(origin_for_keys.clone()),
+                            content: body,
+                            artifact_hashes: art_refs,
+                            calibrated_confirmed: None,
+                            taint_carrying: is_tainted,
+                            recorded_at_revision: 0,
+                        });
+                    }
+                }
+            }
+        }
+        if staged.recon_notes.len() > holmes_kernel::MAX_RECON_NOTES_BATCH_LEN {
+            staged
+                .recon_notes
+                .truncate(holmes_kernel::MAX_RECON_NOTES_BATCH_LEN);
+        }
+    }
+
+    fn resolve_verified_case_vault_role(
+        &self,
+        state: &CaseState,
+        candidate_role: &str,
+    ) -> Option<String> {
+        let trimmed = candidate_role.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(raw_vault) = self.broker.read_vault_auth_profiles_raw()
+            && let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw_vault)
+        {
+            for item in arr {
+                if let Some(r) = item
+                    .get("role")
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                    && r.trim().eq_ignore_ascii_case(trimmed)
+                {
+                    return Some(r.trim().to_string());
+                }
+            }
+        }
+        for node in state.endpoints.values() {
+            for mc in node.methods.values() {
+                for vc in mc.vectors.values() {
+                    for r in vc.roles.keys() {
+                        if r.eq_ignore_ascii_case(trimmed) {
+                            return Some(r.clone());
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_explicit_intent_closures(
+        &self,
+        ctx: &ToolContext,
+        store: &CaseStore,
+        cur_state: &CaseState,
         args: &Value,
         intent_id: &str,
         target_str: &str,
@@ -1945,8 +3084,8 @@ impl ToolExecutor {
         footprint: &holmes_runtime::SessionWireFootprint,
         all_valid_hashes: &BTreeSet<String>,
         effective_touched_ops: &BTreeSet<FiveDimOperationKey>,
+        staged: &mut SettlementStagedEffects,
     ) -> std::result::Result<(), String> {
-        let mut cur_state = store.read_arc().map_err(|e| e.to_string())?;
         let reason_txt = clip_utf8_bytes(
             top_summary.unwrap_or("Verified risk area during complete_intent"),
             500,
@@ -2011,7 +3150,7 @@ impl ToolExecutor {
                 let mut raw_item_hashes = opt_str_set(item, "evidence_hashes");
                 raw_item_hashes.extend(opt_str_set(item, "artifact_hashes"));
                 let mut item_hashes: BTreeSet<String> =
-                    resolve_artifact_hashes(&cur_state, raw_item_hashes)
+                    resolve_artifact_hashes(cur_state, raw_item_hashes)
                         .into_iter()
                         .filter(|h| cur_state.artifacts.contains_key(h))
                         .collect();
@@ -2020,14 +3159,14 @@ impl ToolExecutor {
                         if cur_state.artifacts.contains_key(h)
                             && let Some(obs) = cur_state.resolve_observation_by_artifact(h)
                             && obs.on_wire
-                            && observation_matches_surface_key(&cur_state, &obs, &raw_sk)
+                            && observation_matches_surface_key(cur_state, &obs, &raw_sk)
                         {
                             item_hashes.insert(h.clone());
                         }
                     }
                 }
                 let sk = match resolve_or_canonicalize_risk_surface_key(
-                    &cur_state,
+                    cur_state,
                     &raw_sk,
                     &item_hashes,
                 ) {
@@ -2044,7 +3183,7 @@ impl ToolExecutor {
                         if cur_state.artifacts.contains_key(h)
                             && let Some(obs) = cur_state.resolve_observation_by_artifact(h)
                             && obs.on_wire
-                            && observation_matches_surface_key(&cur_state, &obs, &sk)
+                            && observation_matches_surface_key(cur_state, &obs, &sk)
                         {
                             item_hashes.insert(h.clone());
                         }
@@ -2052,7 +3191,7 @@ impl ToolExecutor {
                 }
                 let owner_ctrl = if norm_ra == "idor_bac" {
                     opt_str(item, "owner_control_artifact_hash")
-                        .map(|r| resolve_single_artifact_hash(&cur_state, &r))
+                        .map(|r| resolve_single_artifact_hash(cur_state, &r))
                         .filter(|h| cur_state.artifacts.contains_key(h))
                         .or_else(|| footprint.owner_control_by_op.get(&sk).cloned())
                         .or_else(|| footprint.owner_control_by_op.get(&raw_sk).cloned())
@@ -2072,12 +3211,24 @@ impl ToolExecutor {
                     None
                 };
                 let readback_h = opt_str(item, "readback_artifact_hash")
-                    .map(|r| resolve_single_artifact_hash(&cur_state, &r))
+                    .map(|r| resolve_single_artifact_hash(cur_state, &r))
                     .filter(|h| cur_state.artifacts.contains_key(h));
+                let item_outcome = item
+                    .get("outcome")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value::<RiskCoverageOutcome>(v).ok())
+                    .unwrap_or(RiskCoverageOutcome::NoIssueObserved);
+                if matches!(
+                    item_outcome,
+                    RiskCoverageOutcome::NoIssueObserved | RiskCoverageOutcome::RuledOut
+                ) && cur_state.has_active_finding_covering_risk_surface(&sk, &norm_ra)
+                {
+                    continue;
+                }
                 let entry = RiskCoverageEntry {
                     surface_key: sk,
                     risk_area: norm_ra,
-                    outcome: RiskCoverageOutcome::NoIssueObserved,
+                    outcome: item_outcome,
                     reason: reason_txt.clone(),
                     artifact_hashes: item_hashes
                         .into_iter()
@@ -2102,11 +3253,7 @@ impl ToolExecutor {
                     }
                     continue;
                 }
-                match store.record_risk_coverage(ctx.actor, &ctx.actor_id, entry) {
-                    Ok(st) => cur_state = st,
-                    Err(e) if !ctx.in_settlement_phase => return Err(e.to_string()),
-                    Err(_) => {}
-                }
+                staged.push_risk_coverage(entry);
             }
         }
 
@@ -2134,14 +3281,25 @@ impl ToolExecutor {
             if cand_surfaces.is_empty()
                 && !all_valid_hashes.is_empty()
                 && let Ok(sk) = resolve_or_canonicalize_risk_surface_key(
-                    &cur_state,
+                    cur_state,
                     target_str,
                     all_valid_hashes,
                 )
             {
                 cand_surfaces.insert(sk);
             }
-            if cand_surfaces.len() > 1 {
+            let registered_pair = if cand_surfaces.len() > 1 {
+                collect_registered_write_readback_pair_surfaces(cur_state, all_valid_hashes).filter(
+                    |(w_sk, r_sk, _)| {
+                        cand_surfaces
+                            .iter()
+                            .all(|s| s.eq_ignore_ascii_case(w_sk) || s.eq_ignore_ascii_case(r_sk))
+                    },
+                )
+            } else {
+                None
+            };
+            if cand_surfaces.len() > 1 && registered_pair.is_none() {
                 if !ctx.in_settlement_phase {
                     return Err(format!(
                         "complete_intent touched {} distinct operation surfaces ({:?}); flat `verified_risk_areas` is forbidden across multiple surfaces to prevent Cartesian false-closure. Pass `verified_surface_coverages: [{{\"surface_key\": \"...\", \"risk_area\": \"...\", \"evidence_hashes\": [\"...\"]}}]` pairing each surface with its specific wire evidence.",
@@ -2149,13 +3307,23 @@ impl ToolExecutor {
                         cand_surfaces
                     ));
                 }
-            } else if let Some(sk) = cand_surfaces.iter().next() {
+            } else if let Some((sk, paired_readback_h)) = registered_pair
+                .map(|(w_sk, _, rb_h)| (w_sk, Some(rb_h)))
+                .or_else(|| cand_surfaces.iter().next().cloned().map(|s| (s, None)))
+            {
                 for raw_ra in verified_areas {
                     let Some(norm_ra) = holmes_kernel::normalize_risk_area(&raw_ra) else {
                         continue;
                     };
+                    if cur_state.has_active_finding_covering_risk_surface(&sk, norm_ra) {
+                        continue;
+                    }
                     let owner_ctrl = if norm_ra == "idor_bac" {
-                        footprint.owner_control_by_op.get(sk).cloned()
+                        footprint
+                            .owner_control_by_op
+                            .get(&sk)
+                            .cloned()
+                            .or_else(|| paired_readback_h.clone())
                     } else {
                         None
                     };
@@ -2172,7 +3340,7 @@ impl ToolExecutor {
                             .collect(),
                         finding_id: None,
                         owner_control_artifact_hash: owner_ctrl,
-                        readback_artifact_hash: None,
+                        readback_artifact_hash: paired_readback_h.clone(),
                         inferred_guard_mechanism: None,
                         recorded_by: ctx.actor_id.clone(),
                         updated_at_revision: 0,
@@ -2181,82 +3349,143 @@ impl ToolExecutor {
                         && cur_state
                             .validate_risk_coverage_wire_evidence(&entry)
                             .is_ok()
-                        && let Ok(st) = store.record_risk_coverage(ctx.actor, &ctx.actor_id, entry)
                     {
-                        cur_state = st;
+                        staged.push_risk_coverage(entry);
                     }
                 }
             }
         }
 
-        // Physically fold `ParamErrorOracle` for any non-outer-gate `on_wire` artifact explicitly
-        // cited in `complete_intent` (e.g. cross-intent `guard_evidence_hashes` / `evidence_hashes`
-        // captured prior to `autochain` claim) provided no unhandled error oracle fired on that op.
-        cur_state = store.read_arc().map_err(|e| e.to_string())?;
-        for op_key in effective_touched_ops {
-            let already_has_param_oracle = cur_state
-                .penetration_ledger
-                .get(op_key)
-                .is_some_and(|rec| rec.evaluated_axes.contains(&RequiredAxis::ParamErrorOracle));
-            if already_has_param_oracle {
-                continue;
-            }
-            let op_surface = op_key.surface_label();
-            if footprint
-                .error_oracles
-                .iter()
-                .any(|eo| eo.surface_key == op_surface)
-            {
-                continue;
-            }
-            let mut op_clean_hashes: BTreeSet<String> = BTreeSet::new();
-            let mut saw_inline_oracle = false;
-            for h in all_valid_hashes {
-                if !cur_state.artifacts.contains_key(h) {
+        // Stage pure physical wire facts (`ParamErrorOracle` & exact same-object
+        // `AuthzCrossRole` denial pairs) before checking `operation_axes` / `satisfied_axes`.
+        for (op_k, axes, hashes) in self.collect_auto_derived_physical_axes_for_intent(
+            store,
+            cur_state,
+            intent_id,
+            footprint,
+            all_valid_hashes,
+            effective_touched_ops,
+        ) {
+            staged.push_axes(op_k, axes, hashes);
+        }
+
+        let raw_op_axes = args
+            .get("operation_axes")
+            .and_then(Value::as_array)
+            .cloned();
+        if let Some(op_items) = raw_op_axes {
+            for (idx, item) in op_items.iter().enumerate() {
+                let Some(raw_sk) = opt_str(item, "surface_key").filter(|s| !s.trim().is_empty())
+                else {
+                    if !ctx.in_settlement_phase {
+                        return Err(format!(
+                            "operation_axes[{idx}] requires non-empty `surface_key`"
+                        ));
+                    }
                     continue;
-                }
-                if let Some(obs) = cur_state.resolve_observation_by_artifact(h)
-                    && obs.on_wire
-                    && !cur_state.is_obs_default_outer_gate_block(&obs)
-                {
-                    let obs_key =
-                        FiveDimOperationKey::from_observation(&obs, cur_state.credential_epoch);
-                    if obs_key.origin.eq_ignore_ascii_case(&op_key.origin)
-                        && obs_key.path_template == op_key.path_template
-                        && obs_key.method.eq_ignore_ascii_case(&op_key.method)
-                        && obs_key.operation == op_key.operation
-                    {
-                        if let Ok(bytes) = store.read_artifact(h)
-                            && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
-                            && let Some(rb) = val
-                                .pointer("/response/body")
-                                .and_then(Value::as_str)
-                                .or_else(|| {
-                                    val.pointer("/response/body_preview")
-                                        .and_then(Value::as_str)
-                                })
-                            && holmes_runtime::detect_error_oracle_signature(rb).is_some()
-                        {
-                            saw_inline_oracle = true;
-                            break;
+                };
+                let matched_ops: Vec<FiveDimOperationKey> = effective_touched_ops
+                    .iter()
+                    .chain(cur_state.penetration_ledger.keys())
+                    .filter(|k| {
+                        k.credential_epoch == cur_state.credential_epoch
+                            && (k.surface_label().eq_ignore_ascii_case(raw_sk.trim())
+                                || format!("{} {}{}", k.method, k.origin, k.path_template)
+                                    .eq_ignore_ascii_case(raw_sk.trim()))
+                    })
+                    .cloned()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let mut item_sat = BTreeSet::new();
+                for raw in opt_str_vec(item, "satisfied_axes") {
+                    let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+                    match serde_json::from_value::<RequiredAxis>(Value::String(norm)) {
+                        Ok(ax) => {
+                            item_sat.insert(ax);
                         }
-                        if op_clean_hashes.len() < 8 {
-                            op_clean_hashes.insert(h.clone());
+                        Err(e) if !ctx.in_settlement_phase => {
+                            return Err(format!(
+                                "invalid axis '{}' in operation_axes[{idx}].satisfied_axes: {e}",
+                                raw
+                            ));
                         }
+                        Err(_) => {}
                     }
                 }
-            }
-            if !saw_inline_oracle
-                && !op_clean_hashes.is_empty()
-                && let Ok(st) = store.record_operation_axes_evaluated(
-                    ctx.actor,
-                    &ctx.actor_id,
-                    op_key.clone(),
-                    BTreeSet::from([RequiredAxis::ParamErrorOracle]),
-                    op_clean_hashes,
-                )
-            {
-                cur_state = st;
+                let mut item_na = BTreeSet::new();
+                for raw in opt_str_vec(item, "not_applicable_axes") {
+                    let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+                    match serde_json::from_value::<RequiredAxis>(Value::String(norm)) {
+                        Ok(ax) => {
+                            item_na.insert(ax);
+                        }
+                        Err(e) if !ctx.in_settlement_phase => {
+                            return Err(format!(
+                                "invalid axis '{}' in operation_axes[{idx}].not_applicable_axes: {e}",
+                                raw
+                            ));
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if !item_na.is_empty() && top_summary.is_none() && !ctx.in_settlement_phase {
+                    return Err(
+                        "`operation_axes.not_applicable_axes` requires a non-empty rationale in `summary`."
+                            .into(),
+                    );
+                }
+                let item_ev =
+                    resolve_artifact_hashes(cur_state, opt_str_set(item, "evidence_hashes"));
+                for op_key in matched_ops {
+                    if !cur_state.is_business_operation_eligible_for_axes(&op_key) {
+                        continue;
+                    }
+                    let mut op_hashes = collect_operation_bound_hashes(
+                        cur_state,
+                        &op_key,
+                        if item_ev.is_empty() {
+                            all_valid_hashes
+                        } else {
+                            &item_ev
+                        },
+                        intent_id,
+                    );
+                    if op_hashes.is_empty() && !item_ev.is_empty() {
+                        op_hashes = collect_operation_bound_hashes(
+                            cur_state,
+                            &op_key,
+                            all_valid_hashes,
+                            intent_id,
+                        );
+                    }
+                    if op_hashes.is_empty() {
+                        continue;
+                    }
+                    let mut axes_to_mark = BTreeSet::new();
+                    for ax in &item_sat {
+                        if *ax == RequiredAxis::AuthzCrossRole
+                            && !operation_satisfies_physical_cross_role_evidence(
+                                cur_state, &op_key, &op_hashes,
+                            )
+                        {
+                            if !ctx.in_settlement_phase {
+                                return Err(format!(
+                                    "cannot mark `authz_cross_role` in `operation_axes[{idx}]` on `{}`: requires same-object cross-role denial pair on this operation (or active `idor_bac` Finding), or pass `not_applicable_axes: [\"authz_cross_role\"]` with rationale in `summary`.",
+                                    op_key.surface_label()
+                                ));
+                            }
+                            continue;
+                        }
+                        axes_to_mark.insert(*ax);
+                    }
+                    if top_summary.is_some() {
+                        axes_to_mark.extend(item_na.iter().copied());
+                    }
+                    if !axes_to_mark.is_empty() {
+                        staged.push_axes(op_key, axes_to_mark, op_hashes);
+                    }
+                }
             }
         }
 
@@ -2301,91 +3530,29 @@ impl ToolExecutor {
                         .into(),
                 );
             }
-            cur_state = store.read_arc().map_err(|e| e.to_string())?;
-            let has_cross_role_wire_axis = footprint
-                .exercised_axes
-                .iter()
-                .any(|e| matches!(e, holmes_runtime::ExercisedWireAxis::CrossRoleReplay { .. }));
             for op_key in effective_touched_ops {
-                let mut op_hashes: BTreeSet<String> = BTreeSet::new();
-                let mut obs_roles: BTreeSet<String> = BTreeSet::new();
-                for h in all_valid_hashes {
-                    if !cur_state.artifacts.contains_key(h) {
-                        continue;
-                    }
-                    if let Some(obs) = cur_state.resolve_observation_by_artifact(h)
-                        && obs.on_wire
-                        && !cur_state.is_obs_default_outer_gate_block(&obs)
-                    {
-                        let obs_key =
-                            FiveDimOperationKey::from_observation(&obs, cur_state.credential_epoch);
-                        if obs_key.origin.eq_ignore_ascii_case(&op_key.origin)
-                            && obs_key.path_template == op_key.path_template
-                            && obs_key.method.eq_ignore_ascii_case(&op_key.method)
-                            && obs_key.operation == op_key.operation
-                        {
-                            obs_roles.insert(obs.role.trim().to_ascii_lowercase());
-                            if op_hashes.len() < holmes_kernel::MAX_ARTIFACT_REFS {
-                                op_hashes.insert(h.clone());
-                            }
-                        }
-                    }
+                if !cur_state.is_business_operation_eligible_for_axes(op_key) {
+                    continue;
                 }
-                if op_hashes.is_empty() {
-                    for ex in cur_state.executions.values().rev() {
-                        if ex.intent_id.as_deref() != Some(intent_id) {
-                            continue;
-                        }
-                        let Some(ref obs) = ex.endpoint else {
-                            continue;
-                        };
-                        if !obs.on_wire || cur_state.is_obs_default_outer_gate_block(obs) {
-                            continue;
-                        }
-                        let obs_key =
-                            FiveDimOperationKey::from_observation(obs, cur_state.credential_epoch);
-                        if obs_key.origin.eq_ignore_ascii_case(&op_key.origin)
-                            && obs_key.path_template == op_key.path_template
-                            && obs_key.method.eq_ignore_ascii_case(&op_key.method)
-                            && obs_key.operation == op_key.operation
-                        {
-                            obs_roles.insert(obs.role.trim().to_ascii_lowercase());
-                            if let Some(ref ah) = obs.artifact_hash
-                                && cur_state.artifacts.contains_key(ah)
-                                && op_hashes.len() < holmes_kernel::MAX_ARTIFACT_REFS
-                            {
-                                op_hashes.insert(ah.clone());
-                            } else {
-                                for ah in &ex.artifact_hashes {
-                                    if cur_state.artifacts.contains_key(ah)
-                                        && op_hashes.len() < holmes_kernel::MAX_ARTIFACT_REFS
-                                    {
-                                        op_hashes.insert(ah.clone());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                let op_hashes =
+                    collect_operation_bound_hashes(cur_state, op_key, all_valid_hashes, intent_id);
                 if op_hashes.is_empty() {
                     continue;
                 }
                 let mut axes_to_mark: BTreeSet<RequiredAxis> = BTreeSet::new();
                 for ax in &satisfied_axes {
-                    if *ax == RequiredAxis::AuthzCrossRole {
-                        let ledger_multi_role = cur_state
-                            .penetration_ledger
-                            .get(op_key)
-                            .is_some_and(|rec| rec.roles_probed.len() >= 2);
-                        if !ledger_multi_role && obs_roles.len() < 2 && !has_cross_role_wire_axis {
-                            if !ctx.in_settlement_phase {
-                                return Err(format!(
-                                    "cannot mark `authz_cross_role` in `satisfied_axes` on `{}`: fewer than 2 distinct roles were probed on-wire for this operation. Run a cross-role probe (e.g. `auth_diff_probe` or `http_request` with a second `auth_profile` / `'none'`), or pass `not_applicable_axes: [\"authz_cross_role\"]` with rationale in `summary`.",
-                                    op_key.surface_label()
-                                ));
-                            }
-                            continue;
+                    if *ax == RequiredAxis::AuthzCrossRole
+                        && !operation_satisfies_physical_cross_role_evidence(
+                            cur_state, op_key, &op_hashes,
+                        )
+                    {
+                        if !ctx.in_settlement_phase {
+                            return Err(format!(
+                                "cannot mark `authz_cross_role` in `satisfied_axes` on `{}`: fewer than 2 distinct roles were probed on-wire for this operation (no intent-wide broadcast across unprobed sibling routes). Run a cross-role probe on this operation, or pass `not_applicable_axes: [\"authz_cross_role\"]` with rationale in `summary`.",
+                                op_key.surface_label()
+                            ));
                         }
+                        continue;
                     }
                     axes_to_mark.insert(*ax);
                 }
@@ -2395,17 +3562,7 @@ impl ToolExecutor {
                     }
                 }
                 if !axes_to_mark.is_empty() {
-                    match store.record_operation_axes_evaluated(
-                        ctx.actor,
-                        &ctx.actor_id,
-                        op_key.clone(),
-                        axes_to_mark,
-                        op_hashes,
-                    ) {
-                        Ok(st) => cur_state = st,
-                        Err(e) if !ctx.in_settlement_phase => return Err(e.to_string()),
-                        Err(_) => {}
-                    }
+                    staged.push_axes(op_key.clone(), axes_to_mark, op_hashes);
                 }
             }
         }
@@ -2452,6 +3609,96 @@ fn collect_verdict_artifact_hashes(verdict: &holmes_kernel::SettlementVerdict) -
         holmes_kernel::SettlementVerdict::GateBlocked { .. } => {}
     }
     out
+}
+
+fn collect_operation_bound_hashes(
+    cur_state: &CaseState,
+    op_key: &FiveDimOperationKey,
+    candidate_hashes: &BTreeSet<String>,
+    intent_id: &str,
+) -> BTreeSet<String> {
+    let mut op_hashes: BTreeSet<String> = BTreeSet::new();
+    for h in candidate_hashes {
+        if !cur_state.artifacts.contains_key(h) {
+            continue;
+        }
+        if let Some(obs) = cur_state.resolve_observation_by_artifact(h)
+            && obs.on_wire
+            && !cur_state.is_obs_default_outer_gate_block(&obs)
+        {
+            let obs_key = FiveDimOperationKey::from_observation(&obs, cur_state.credential_epoch);
+            if obs_key.origin.eq_ignore_ascii_case(&op_key.origin)
+                && obs_key.path_template == op_key.path_template
+                && obs_key.method.eq_ignore_ascii_case(&op_key.method)
+                && obs_key.operation == op_key.operation
+                && op_hashes.len() < holmes_kernel::MAX_ARTIFACT_REFS
+            {
+                op_hashes.insert(h.clone());
+            }
+        }
+    }
+    if op_hashes.is_empty() {
+        for ex in cur_state.executions.values().rev() {
+            if ex.intent_id.as_deref() != Some(intent_id) {
+                continue;
+            }
+            let Some(ref obs) = ex.endpoint else {
+                continue;
+            };
+            if !obs.on_wire || cur_state.is_obs_default_outer_gate_block(obs) {
+                continue;
+            }
+            let obs_key = FiveDimOperationKey::from_observation(obs, cur_state.credential_epoch);
+            if obs_key.origin.eq_ignore_ascii_case(&op_key.origin)
+                && obs_key.path_template == op_key.path_template
+                && obs_key.method.eq_ignore_ascii_case(&op_key.method)
+                && obs_key.operation == op_key.operation
+            {
+                if let Some(ref ah) = obs.artifact_hash
+                    && cur_state.artifacts.contains_key(ah)
+                    && op_hashes.len() < holmes_kernel::MAX_ARTIFACT_REFS
+                {
+                    op_hashes.insert(ah.clone());
+                } else {
+                    for ah in &ex.artifact_hashes {
+                        if cur_state.artifacts.contains_key(ah)
+                            && op_hashes.len() < holmes_kernel::MAX_ARTIFACT_REFS
+                        {
+                            op_hashes.insert(ah.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    op_hashes
+}
+
+fn operation_satisfies_physical_cross_role_evidence(
+    cur_state: &CaseState,
+    op_key: &FiveDimOperationKey,
+    op_hashes: &BTreeSet<String>,
+) -> bool {
+    if cur_state.known_auth_roles_count_for_origin(&op_key.origin) < 2 {
+        return true;
+    }
+    if cur_state.has_active_finding_covering_risk_surface(&op_key.surface_label(), "idor_bac") {
+        return true;
+    }
+    if cur_state
+        .penetration_ledger
+        .get(op_key)
+        .is_some_and(|rec| rec.roles_probed.len() >= 2)
+    {
+        return true;
+    }
+    let mut obs_roles = BTreeSet::new();
+    for h in op_hashes {
+        if let Some(obs) = cur_state.resolve_observation_by_artifact(h) {
+            obs_roles.insert(obs.role.trim().to_ascii_lowercase());
+        }
+    }
+    obs_roles.len() >= 2
 }
 
 fn observation_matches_surface_key(
@@ -2558,9 +3805,20 @@ fn build_validated_narrowed_risk_entries(
             {
                 let o_orig = holmes_kernel::normalize_web_origin_url(&o_obs.origin)
                     .unwrap_or_else(|| o_obs.origin.trim().to_string());
-                if o_orig.eq_ignore_ascii_case(s_orig)
+                if (o_orig.eq_ignore_ascii_case(s_orig)
                     && o_obs.path_template == *s_tmpl
-                    && o_obs.method.eq_ignore_ascii_case(s_meth)
+                    && o_obs.method.eq_ignore_ascii_case(s_meth))
+                    || art_set.iter().any(|gh| {
+                        state
+                            .resolve_observation_by_artifact(gh)
+                            .is_some_and(|g_obs| {
+                                state.is_registered_cross_endpoint_write_readback_pair(
+                                    &g_obs, &o_obs,
+                                ) || state.is_registered_cross_endpoint_write_readback_pair(
+                                    &o_obs, &g_obs,
+                                )
+                            })
+                    })
                 {
                     surface_owner_h = Some(oh.clone());
                 }
@@ -2576,6 +3834,9 @@ fn build_validated_narrowed_risk_entries(
             && art_set.len() < holmes_kernel::MAX_ARTIFACT_REFS
         {
             art_set.insert(oh.clone());
+        }
+        if state.has_active_finding_covering_risk_surface(&sk, risk_area) {
+            continue;
         }
         let rc_entry = RiskCoverageEntry {
             surface_key: sk,
@@ -2767,6 +4028,414 @@ pub(super) fn parse_settlement_verdict_value(
                 "invalid `verdict` payload for `complete_intent`: {first_err} (expected object with `kind` in [recon_mapped, broken, narrowed, opaque, gate_blocked])"
             ))
         }
+    }
+}
+
+fn collect_registered_write_readback_pair_surfaces(
+    state: &CaseState,
+    hashes: &BTreeSet<String>,
+) -> Option<(String, String, String)> {
+    let obs_list: Vec<(String, holmes_kernel::EndpointObservation)> = hashes
+        .iter()
+        .filter(|h| state.artifacts.contains_key(*h))
+        .filter_map(|h| {
+            let obs = state.resolve_observation_by_artifact(h)?;
+            obs.on_wire.then(|| (h.clone(), obs))
+        })
+        .collect();
+    for (w_h, w_obs) in &obs_list {
+        for (r_h, r_obs) in &obs_list {
+            if w_h == r_h {
+                continue;
+            }
+            if state.is_registered_cross_endpoint_write_readback_pair(w_obs, r_obs) {
+                let w_sk = clip_utf8_bytes(
+                    &FiveDimOperationKey::from_observation(w_obs, state.credential_epoch)
+                        .surface_label(),
+                    256,
+                );
+                let r_sk = clip_utf8_bytes(
+                    &FiveDimOperationKey::from_observation(r_obs, state.credential_epoch)
+                        .surface_label(),
+                    256,
+                );
+                if !w_sk.is_empty()
+                    && !r_sk.is_empty()
+                    && !w_sk.contains('#')
+                    && !r_sk.contains('#')
+                {
+                    return Some((w_sk, r_sk, r_h.clone()));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn sanitize_browser_actor_prefix(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string()
+}
+
+impl ToolExecutor {
+    /// `v4.5` Wave 2: Bounded pre-teardown `open_seams` follow-up `Intent` materialization
+    /// (`seam_depth < 3`, max 2 children per Attempt, deduplicated across `args["open_seams"]` and
+    /// `SettlementVerdict::Narrowed.open_seams`, carrying sticky worker affinity & warm browser-slot
+    /// handoff) AND live `PendingMicroCritic` `E2.5` pre-settlement falsification audit.
+    async fn post_settlement_materialize_seams_and_e25_micro_critic(
+        &self,
+        ctx: &ToolContext,
+        store: &holmes_kernel::CaseStore,
+        parent_intent: &holmes_kernel::Intent,
+        active_attempt_id: Option<&str>,
+        verdict_opt: Option<&holmes_kernel::SettlementVerdict>,
+        args: &Value,
+    ) -> (Vec<String>, Option<Value>) {
+        let mut spawned_seams = Vec::new();
+        // 1. Bounded `open_seams` materialization (`seam_depth < 3`, max 2 children) collected from
+        //    BOTH `args.get("open_seams")` and `SettlementVerdict::Narrowed { open_seams, .. }`.
+        if parent_intent.seam_depth < 3
+            && let Ok(cur_state) = store.read_arc()
+        {
+            let mut candidate_specs: Vec<holmes_kernel::OpenSeamSpec> = Vec::new();
+            if let Some(raw_seams) = args.get("open_seams").and_then(Value::as_array) {
+                for item in raw_seams {
+                    if let Some(spec) =
+                        serde_json::from_value::<holmes_kernel::OpenSeamSpec>(item.clone())
+                            .ok()
+                            .or_else(|| {
+                                item.as_str().map(|s| holmes_kernel::OpenSeamSpec {
+                                    title: clip_utf8_bytes(s.trim(), 160),
+                                    target: parent_intent.target.clone().unwrap_or_default(),
+                                    hypothesis_mechanism: None,
+                                    prerequisite_plan_id: parent_intent
+                                        .prerequisite_plan_id
+                                        .clone(),
+                                    priority: 60,
+                                })
+                            })
+                    {
+                        candidate_specs.push(spec);
+                    }
+                }
+            }
+            if let Some(holmes_kernel::SettlementVerdict::Narrowed { open_seams, .. }) = verdict_opt
+            {
+                for raw_s in open_seams {
+                    let trimmed = raw_s.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let parsed = serde_json::from_str::<holmes_kernel::OpenSeamSpec>(trimmed)
+                        .unwrap_or_else(|_| holmes_kernel::OpenSeamSpec {
+                            title: clip_utf8_bytes(trimmed, 160),
+                            target: parent_intent.target.clone().unwrap_or_default(),
+                            hypothesis_mechanism: None,
+                            prerequisite_plan_id: parent_intent.prerequisite_plan_id.clone(),
+                            priority: 60,
+                        });
+                    candidate_specs.push(parsed);
+                }
+            }
+            let mut seen_seam_keys: BTreeSet<(String, String)> = BTreeSet::new();
+            for spec in candidate_specs {
+                if spawned_seams.len() >= 2 {
+                    break;
+                }
+                let title = clip_utf8_bytes(spec.title.trim(), 160);
+                let raw_target = if spec.target.trim().is_empty() {
+                    parent_intent.target.clone().unwrap_or_default()
+                } else {
+                    spec.target.clone()
+                };
+                let target = clip_utf8_bytes(raw_target.trim(), 320);
+                if title.is_empty() || target.is_empty() {
+                    continue;
+                }
+                let dedup_key = (target.to_ascii_lowercase(), title.to_ascii_lowercase());
+                if !seen_seam_keys.insert(dedup_key) {
+                    continue;
+                }
+                let already_exists = cur_state.intents.values().any(|ex| {
+                    ex.status != IntentStatus::Pruned
+                        && ex.target.as_deref() == Some(target.as_str())
+                        && ex.title.eq_ignore_ascii_case(&title)
+                });
+                if already_exists {
+                    continue;
+                }
+                let hex8 = &Uuid::new_v4().simple().to_string()[..8];
+                let seam_id = format!("int-seam-d{}-{hex8}", parent_intent.seam_depth + 1);
+                let desc = match spec.hypothesis_mechanism.as_deref().map(str::trim) {
+                    Some(mech) if !mech.is_empty() => format!(
+                        "Follow-up seam spawned from `{}` (depth {}): {}",
+                        parent_intent.id,
+                        parent_intent.seam_depth + 1,
+                        clip_utf8_bytes(mech, 600)
+                    ),
+                    _ => format!(
+                        "Follow-up seam spawned from `{}` (depth {}): {title}",
+                        parent_intent.id,
+                        parent_intent.seam_depth + 1
+                    ),
+                };
+                let affinity = if ctx.actor == ActorRole::Worker && !ctx.actor_id.trim().is_empty()
+                {
+                    holmes_kernel::IntentAffinity::Sticky {
+                        worker_id: ctx.actor_id.clone(),
+                    }
+                } else {
+                    holmes_kernel::IntentAffinity::Stateless
+                };
+                let mut child = holmes_kernel::Intent {
+                    id: seam_id.clone(),
+                    title,
+                    description: desc,
+                    kind: parent_intent.kind,
+                    target: Some(target),
+                    priority: i32::from(spec.priority.clamp(10, 95)),
+                    status: IntentStatus::Open,
+                    affinity,
+                    parent_intent_id: Some(parent_intent.id.clone()),
+                    goal_id: parent_intent.goal_id.clone(),
+                    domain_cell: parent_intent.domain_cell.clone(),
+                    risk_area: parent_intent.risk_area.clone(),
+                    seam_depth: parent_intent.seam_depth + 1,
+                    surface_profile: parent_intent.surface_profile,
+                    prerequisite_plan_id: spec
+                        .prerequisite_plan_id
+                        .or_else(|| parent_intent.prerequisite_plan_id.clone()),
+                    ..holmes_kernel::Intent::default()
+                };
+                child.tactical_phase = cur_state.derive_tactical_phase(&child);
+                if store.upsert_intent(ctx.actor, &ctx.actor_id, child).is_ok() {
+                    spawned_seams.push(seam_id);
+                }
+            }
+        }
+
+        // Warm browser-slot handoff vs immediate slot release (`v4.5` Wave 2):
+        // - If `spawned_seams.is_empty()`, close actor browser slots immediately -> `browser_slot_released = true`.
+        // - If `!spawned_seams.is_empty()`, check whether the worker holds a live browser slot:
+        //   if no active slot exists, `browser_slot_released = true`; if a live slot exists, keep it
+        //   warm for sticky seam handoff without calling `close_actor_slots` (`browser_slot_released = false`).
+        let browser_slot_released =
+            if ctx.actor == ActorRole::Worker && !ctx.actor_id.trim().is_empty() {
+                if spawned_seams.is_empty() {
+                    self.broker
+                        .browser_manager()
+                        .close_actor_slots(&ctx.actor_id)
+                        .await;
+                    if let Ok(st) = store.read_arc() {
+                        self.mcp
+                            .close_actor_chrome_hook_slots(&st.case_id, &ctx.actor_id)
+                            .await;
+                    }
+                    true
+                } else {
+                    let pfx = sanitize_browser_actor_prefix(&ctx.actor_id);
+                    let live_slots = self.broker.browser_manager().list_slots().await;
+                    let has_warm_slot = live_slots
+                        .iter()
+                        .any(|s| s.slot == pfx || s.slot.starts_with(&format!("{pfx}-")));
+                    !has_warm_slot
+                }
+            } else {
+                true
+            };
+
+        // 2. Persisted `PendingMicroCritic` (`E2.5` pre-settlement semantic/wire falsification check).
+        let Some(
+            verdict @ holmes_kernel::SettlementVerdict::Narrowed {
+                guard_evidence_hashes,
+                owner_control_artifact_hash,
+                readback_artifact_hash,
+                ..
+            },
+        ) = verdict_opt
+        else {
+            return (spawned_seams, None);
+        };
+
+        let now = holmes_kernel::unix_millis();
+        let att_id = active_attempt_id.unwrap_or("att-standalone").to_string();
+        let hex8 = &Uuid::new_v4().simple().to_string()[..8];
+        let mc_id = format!("mc-{hex8}");
+        let mut ev_set = guard_evidence_hashes.clone();
+        if let Some(oh) = owner_control_artifact_hash {
+            ev_set.insert(oh.clone());
+        }
+        if let Some(rh) = readback_artifact_hash {
+            ev_set.insert(rh.clone());
+        }
+        let mut mc_rec = holmes_kernel::PendingMicroCritic {
+            id: mc_id.clone(),
+            intent_id: parent_intent.id.clone(),
+            attempt_id: att_id.clone(),
+            worker_id: ctx.actor_id.clone(),
+            proposed_verdict: verdict.clone(),
+            evidence_artifact_hashes: ev_set,
+            created_at_ms: now,
+            deadline_at_ms: now.saturating_add(15_000),
+            browser_slot_released,
+            consecutive_failure_count: 0,
+            status: holmes_kernel::MicroCriticStatus::Pending,
+            resolution_note: None,
+        };
+        let _ = store.upsert_pending_micro_critic(
+            ActorRole::Runtime,
+            "e2.5-micro-critic",
+            mc_rec.clone(),
+        );
+
+        // Deterministic E2.5 wire-consistency audit (0-token fast path):
+        // Checks whether `Narrowed` has a clean 2xx owner baseline paired with a genuine denial / non-leak guard,
+        // AND overturns when all `guard_evidence_hashes` returned HTTP 2xx without `response_envelope_deny_hint`
+        // and without `readback_artifact_hash`.
+        let mut overturned_reason: Option<String> = None;
+        if let Ok(latest) = store.read_arc() {
+            let has_denial_or_readback_guard = guard_evidence_hashes.iter().any(|h| {
+                latest
+                    .resolve_observation_by_artifact(h)
+                    .is_some_and(|obs| {
+                        obs.status.is_some_and(|s| matches!(s, 400..=499))
+                            || obs.response_envelope_deny_hint
+                            || readback_artifact_hash.is_some()
+                    })
+            });
+            let all_guard_2xx_without_deny_or_readback = !guard_evidence_hashes.is_empty()
+                && readback_artifact_hash.is_none()
+                && guard_evidence_hashes.iter().all(|h| {
+                    latest
+                        .resolve_observation_by_artifact(h)
+                        .is_some_and(|obs| {
+                            obs.status.is_some_and(|s| (200..300).contains(&s))
+                                && !obs.response_envelope_deny_hint
+                        })
+                });
+            let owner_is_2xx = owner_control_artifact_hash
+                .as_ref()
+                .and_then(|oh| latest.resolve_observation_by_artifact(oh))
+                .is_some_and(|obs| obs.status.is_some_and(|s| (200..300).contains(&s)));
+            if owner_control_artifact_hash.is_none() && !has_denial_or_readback_guard {
+                overturned_reason = Some(
+                    "E2.5 Micro-Critic: Narrowed verdict lacked both a 2xx owner baseline and a 4xx/business-deny/readback guard observation; flagged for follow-up review."
+                        .into(),
+                );
+            } else if owner_control_artifact_hash.is_some() && !owner_is_2xx {
+                overturned_reason = Some(
+                    "E2.5 Micro-Critic: cited owner_control_artifact_hash did not return HTTP 2xx; flagged for follow-up review."
+                        .into(),
+                );
+            } else if all_guard_2xx_without_deny_or_readback {
+                overturned_reason = Some(
+                    "E2.5 Micro-Critic: all guard_evidence_hashes returned HTTP 2xx without response_envelope_deny_hint or readback_artifact_hash; flagged for follow-up verification."
+                        .into(),
+                );
+            }
+        }
+        let mut reprobe_intent_id: Option<String> = None;
+        if let Some(reason) = overturned_reason {
+            mc_rec.status = holmes_kernel::MicroCriticStatus::Overturned;
+            mc_rec.resolution_note = Some(reason.clone());
+            let _ = store.upsert_pending_micro_critic(
+                ActorRole::Runtime,
+                "e2.5-micro-critic",
+                mc_rec.clone(),
+            );
+            if let Ok(latest) = store.read_arc() {
+                crate::graph::reactor::critic::record_false_narrowed_experience_telemetry_for_attempt(
+                    &self.broker,
+                    &latest,
+                    &parent_intent.id,
+                    Some(&att_id),
+                );
+                let already_has_reprobe = latest.intents.values().any(|ex| {
+                    ex.status != IntentStatus::Pruned
+                        && ex.id.starts_with("int-e25-reprobe-")
+                        && ex.parent_intent_id.as_deref() == Some(parent_intent.id.as_str())
+                });
+                if parent_intent.seam_depth < 3 && !already_has_reprobe {
+                    let rhex = &Uuid::new_v4().simple().to_string()[..8];
+                    let rid = format!("int-e25-reprobe-{rhex}");
+                    let mut reprobe = holmes_kernel::Intent {
+                        id: rid.clone(),
+                        title: clip_utf8_bytes(
+                            &format!(
+                                "E2.5 Re-Verify overturned Narrowed guard on {}",
+                                parent_intent.title
+                            ),
+                            160,
+                        ),
+                        description: clip_utf8_bytes(
+                            &format!(
+                                "E2.5 Micro-Critic (`{}`) overturned Narrowed verdict on `{}`: {reason}",
+                                mc_rec.id, parent_intent.id
+                            ),
+                            1200,
+                        ),
+                        kind: holmes_kernel::IntentKind::Verify,
+                        target: parent_intent.target.clone(),
+                        goal_id: parent_intent.goal_id.clone(),
+                        domain_cell: parent_intent.domain_cell.clone(),
+                        risk_area: parent_intent.risk_area.clone(),
+                        hypothesis_id: parent_intent.hypothesis_id.clone(),
+                        parent_intent_id: Some(parent_intent.id.clone()),
+                        seam_depth: parent_intent.seam_depth + 1,
+                        priority: 135,
+                        status: IntentStatus::Open,
+                        escalation_tier: 2,
+                        surface_profile: parent_intent.surface_profile,
+                        prerequisite_plan_id: parent_intent.prerequisite_plan_id.clone(),
+                        evidence_artifact_hashes: mc_rec.evidence_artifact_hashes.clone(),
+                        ..holmes_kernel::Intent::default()
+                    };
+                    reprobe.tactical_phase = latest.derive_tactical_phase(&reprobe);
+                    if let Ok(st_rep) =
+                        store.upsert_intent(ActorRole::Runtime, "e2.5-micro-critic", reprobe)
+                    {
+                        reprobe_intent_id = Some(rid);
+                        let _ =
+                            self.broker
+                                .events()
+                                .send(holmes_runtime::RuntimeEvent::CaseUpdated {
+                                    case_id: st_rep.case_id.clone(),
+                                    revision: st_rep.revision,
+                                });
+                    }
+                }
+            }
+        } else {
+            mc_rec.status = holmes_kernel::MicroCriticStatus::Approved;
+            mc_rec.resolution_note = Some(
+                "E2.5 Micro-Critic verified paired control/guard wire evidence prior to E8.".into(),
+            );
+            let _ = store.upsert_pending_micro_critic(
+                ActorRole::Runtime,
+                "e2.5-micro-critic",
+                mc_rec.clone(),
+            );
+        }
+        let mut summary_json = json!({
+            "micro_critic_id": mc_rec.id,
+            "status": mc_rec.status,
+            "browser_slot_released": mc_rec.browser_slot_released,
+            "note": mc_rec.resolution_note,
+        });
+        if let Some(rid) = reprobe_intent_id {
+            summary_json["reprobe_intent_id"] = Value::String(rid);
+        }
+        (spawned_seams, Some(summary_json))
     }
 }
 

@@ -19,12 +19,15 @@ use holmes_runtime::{RuntimeBroker, RuntimeEvent};
 use tokio::sync::watch;
 
 use crate::context::{
-    COMPACTION_KEEP_TAIL, COMPACTION_THRESHOLD_CHARS, COMPACTION_THRESHOLD_MESSAGES,
-    compact_history_sliding, estimate_history_chars, fold_tool_output,
+    COMPACTION_KEEP_TAIL, COMPACTION_TARGET_CHARS, COMPACTION_THRESHOLD_CHARS,
+    COMPACTION_THRESHOLD_MESSAGES, CompactionBudget, MAX_COMPACT_BLACKBOARD_CHARS,
+    MAX_SHARED_RECON_CHARS, compact_history_sliding_with_options,
+    emergency_shrink_history_in_place, estimate_history_chars, fold_tool_output,
+    neutralize_spoofed_control_markers,
 };
 use crate::loop_engine::policy::{
     LoopOutcome, LoopPhase, ModelRoute, OperationalGate, PhaseSpec, PhaseStopReason, PriorityLane,
-    RateLimitRetryPolicy, SettlementSpec, TokenEscalationPolicy,
+    RateLimitRetryPolicy, SettlementSpec, SliceExtensionGrant, TokenEscalationPolicy,
 };
 use crate::loop_engine::watchdog::{
     VipInflightGuard, complete_streaming_with_idle_watchdog_tracked,
@@ -32,7 +35,7 @@ use crate::loop_engine::watchdog::{
 };
 use crate::provider::{
     ChatRequest, DeltaCallback, LlmMessage, LlmProvider, LlmResponse, ToolCall, ToolChoicePolicy,
-    ToolDefinition,
+    ToolDefinition, is_context_length_error,
 };
 use crate::tools::ToolExecutionOutput;
 use crate::trace::{TraceRecorder, UsageTracker, emit_tool_call_started, record_and_emit_usage};
@@ -68,6 +71,7 @@ pub struct CompactionSnapshot {
     pub anchor_json: String,
     pub state_digest_json: String,
     pub shared_recon: String,
+    pub initial_mandate: Option<String>,
 }
 
 /// Control-flow decision when an LLM response contains non-empty text and zero `tool_calls`.
@@ -101,6 +105,12 @@ pub enum AfterBatchAction {
 #[async_trait]
 pub trait TurnHooks: Send {
     fn on_control_nonce(&mut self, _nonce: &str) {}
+
+    /// Optional deterministic content-addressed prompt cache key (`v4.5` Wave 1C) bound onto
+    /// outgoing OpenAI-compatible (`prompt_cache_key`) & caching gateway requests.
+    fn prompt_cache_key(&self) -> Option<String> {
+        None
+    }
 
     async fn before_turn(
         &mut self,
@@ -208,6 +218,17 @@ pub trait TurnHooks: Send {
         AfterBatchAction::Continue
     }
 
+    /// Optional `PortfolioBudgetController` slice-boundary extension hook (`v4.5` Wave 3).
+    fn maybe_extend_active_slice(
+        &mut self,
+        _turn_index: usize,
+        _current_turn_budget: usize,
+        _used_tokens: u64,
+        _current_token_budget: Option<u64>,
+    ) -> Option<SliceExtensionGrant> {
+        None
+    }
+
     async fn prepare_settlement(
         &mut self,
         _active_stop: &PhaseStopReason,
@@ -251,11 +272,13 @@ pub struct SingleShotSpec {
     pub broker: Option<RuntimeBroker>,
     pub usage: Option<Arc<UsageTracker>>,
     pub trace: Option<TraceRecorder>,
+    pub turn_index: usize,
 }
 
 struct InternalPhaseParams {
     phase: LoopPhase,
     initial_turn_budget: usize,
+    token_budget: Option<u64>,
     temperature: Option<f32>,
     token_policy: TokenEscalationPolicy,
     rate_limit_retry: Option<RateLimitRetryPolicy>,
@@ -273,6 +296,8 @@ fn is_target_facing_network_or_dom_tool(tool_name: &str) -> bool {
         tool_name,
         "http_request"
             | "http_batch"
+            | "http_workflow"
+            | "run_differential_experiment"
             | "web_surface_probe"
             | "auth_diff_probe"
             | "browser_render"
@@ -294,42 +319,27 @@ fn is_target_facing_network_or_dom_tool(tool_name: &str) -> bool {
 }
 
 /// Spotlight untrusted target-facing network/DOM tool outputs and neutralize spoofed
-/// runtime control headers before folding into `LlmMessage::ToolResult` (`#103`).
+/// runtime control headers before folding into `LlmMessage::ToolResult` (`#103` + `D4`).
 pub fn spotlight_untrusted_tool_output(
     tool_name: &str,
     raw_content: &str,
     is_error: bool,
 ) -> String {
-    if is_error || !is_target_facing_network_or_dom_tool(tool_name) {
+    if !is_target_facing_network_or_dom_tool(tool_name) {
         return raw_content.to_string();
     }
 
-    let needs_escape = raw_content.contains("[HOLMES-CTRL:")
-        || raw_content.contains("[SYSTEM WRAP-UP NOTICE")
-        || raw_content.contains("[PLANNING COMMIT TURN")
-        || raw_content.contains("[SUPERVISOR MANDATORY SETTLEMENT");
-    let neutralized = if needs_escape {
-        raw_content
-            .replace("[HOLMES-CTRL:", "[ESCAPED-CTRL:")
-            .replace(
-                "[SYSTEM WRAP-UP NOTICE",
-                "[ESCAPED-DATA: SYSTEM WRAP-UP NOTICE",
-            )
-            .replace(
-                "[PLANNING COMMIT TURN",
-                "[ESCAPED-DATA: PLANNING COMMIT TURN",
-            )
-            .replace(
-                "[SUPERVISOR MANDATORY SETTLEMENT",
-                "[ESCAPED-DATA: SUPERVISOR MANDATORY SETTLEMENT",
-            )
-    } else {
-        raw_content.to_string()
-    };
+    let neutralized = neutralize_spoofed_control_markers(raw_content);
 
-    if !matches!(tool_name, "web_search" | "web_fetch")
-        && let Ok(serde_json::Value::Object(mut map)) =
-            serde_json::from_str::<serde_json::Value>(&neutralized)
+    if matches!(tool_name, "web_search" | "web_fetch")
+        && !is_error
+        && neutralized.contains("[UNTRUSTED_EXTERNAL_INTEL")
+    {
+        return neutralized;
+    }
+
+    if let Ok(serde_json::Value::Object(mut map)) =
+        serde_json::from_str::<serde_json::Value>(&neutralized)
     {
         map.entry("_data_plane".to_string())
             .or_insert_with(|| serde_json::Value::String(UNTRUSTED_TARGET_DATA_MARKER.to_string()));
@@ -338,7 +348,51 @@ pub fn spotlight_untrusted_tool_output(
         }
     }
 
-    neutralized
+    if neutralized.starts_with(UNTRUSTED_TARGET_DATA_MARKER) {
+        neutralized
+    } else {
+        format!("{UNTRUSTED_TARGET_DATA_MARKER}\n{neutralized}")
+    }
+}
+
+/// Spotlight AND fold tool output with offset-0 untrusted marker survival even when
+/// oversized JSON carries uppercase keys (`A-Z < _`) or pre-folded `http_batch` text (`D4`).
+pub fn spotlight_and_fold_tool_output(
+    tool_name: &str,
+    raw_content: &str,
+    is_error: bool,
+    max_chars: usize,
+) -> String {
+    if !is_target_facing_network_or_dom_tool(tool_name) {
+        return fold_tool_output(raw_content, max_chars);
+    }
+
+    if raw_content
+        .chars()
+        .count()
+        .saturating_add(UNTRUSTED_TARGET_DATA_MARKER.len() + 32)
+        <= max_chars
+    {
+        let spotlit = spotlight_untrusted_tool_output(tool_name, raw_content, is_error);
+        if spotlit.chars().count() <= max_chars {
+            return spotlit;
+        }
+    }
+
+    let neutralized = neutralize_spoofed_control_markers(raw_content);
+    let marker_prefix = format!("{UNTRUSTED_TARGET_DATA_MARKER}\n");
+    let prefix_chars = marker_prefix.chars().count();
+    let inner_budget = max_chars.saturating_sub(prefix_chars).max(256);
+    let folded = fold_tool_output(&neutralized, inner_budget);
+    if folded.starts_with(UNTRUSTED_TARGET_DATA_MARKER)
+        || (!is_error
+            && matches!(tool_name, "web_search" | "web_fetch")
+            && folded.starts_with("{\"_untrusted_intel\""))
+    {
+        folded
+    } else {
+        format!("{marker_prefix}{folded}")
+    }
 }
 
 pub struct TurnRunner;
@@ -358,6 +412,7 @@ impl TurnRunner {
         let active_params = InternalPhaseParams {
             phase: LoopPhase::Active,
             initial_turn_budget: cfg.active_phase.initial_turn_budget,
+            token_budget: cfg.active_phase.token_budget,
             temperature: cfg.active_phase.temperature,
             token_policy: cfg.active_phase.token_policy.clone(),
             rate_limit_retry: cfg.active_phase.rate_limit_retry,
@@ -401,6 +456,7 @@ impl TurnRunner {
             let settle_params = InternalPhaseParams {
                 phase: LoopPhase::Settlement,
                 initial_turn_budget: settle_spec.turn_budget,
+                token_budget: None,
                 temperature: settle_spec.temperature,
                 token_policy: settle_spec.token_policy.clone(),
                 rate_limit_retry: None,
@@ -461,6 +517,7 @@ impl TurnRunner {
         if let Some(ref tracker) = spec.usage {
             tracker.record_aborted_stream_stats(&aborted);
         }
+        let turn_no = spec.turn_index.max(1);
         match res {
             Ok(resp) => {
                 if let Some(ref tracker) = spec.usage {
@@ -473,7 +530,7 @@ impl TurnRunner {
                 if let Some(ref tr) = spec.trace {
                     tr.record_llm_call_with_aborted(
                         &spec.model,
-                        1,
+                        turn_no,
                         call_started.elapsed().as_millis() as u64,
                         prompt_chars,
                         false,
@@ -487,7 +544,7 @@ impl TurnRunner {
                 if let Some(ref tr) = spec.trace {
                     tr.record_llm_call_with_aborted(
                         &spec.model,
-                        1,
+                        turn_no,
                         call_started.elapsed().as_millis() as u64,
                         prompt_chars,
                         false,
@@ -510,13 +567,58 @@ impl TurnRunner {
     ) -> (PhaseStopReason, usize, usize) {
         let mut turn_index = 0usize;
         let mut turn_budget = params.initial_turn_budget;
+        let mut current_token_budget = params.token_budget;
+        let mut used_tokens = 0u64;
+        let mut token_wrap_up_injected = false;
         let mut empty_retries = 0usize;
         let mut rate_limit_retries = 0usize;
         let mut queue_wait_retries = 0usize;
+        let mut context_overflow_retries = 0usize;
         let mut current_max_tokens = params.token_policy.initial_max_tokens;
         let mut active_tools: Vec<ToolDefinition> = frozen_tools.to_vec();
 
-        while turn_index < turn_budget {
+        loop {
+            if turn_index >= turn_budget {
+                if params.phase == LoopPhase::Active
+                    && let Some(grant) = hooks.maybe_extend_active_slice(
+                        turn_index,
+                        turn_budget,
+                        used_tokens,
+                        current_token_budget,
+                    )
+                    && grant.extra_turns > 0
+                {
+                    turn_budget = turn_budget.saturating_add(grant.extra_turns);
+                    if let Some(ref mut tb) = current_token_budget {
+                        *tb = tb.saturating_add(grant.extra_tokens);
+                    }
+                    token_wrap_up_injected = false;
+                } else {
+                    break;
+                }
+            }
+            if current_token_budget.is_some_and(|b| used_tokens >= b) {
+                if params.phase == LoopPhase::Active
+                    && let Some(grant) = hooks.maybe_extend_active_slice(
+                        turn_index,
+                        turn_budget,
+                        used_tokens,
+                        current_token_budget,
+                    )
+                    && grant.extra_tokens > 0
+                {
+                    turn_budget = turn_budget.saturating_add(grant.extra_turns);
+                    if let Some(ref mut tb) = current_token_budget {
+                        *tb = tb.saturating_add(grant.extra_tokens);
+                    }
+                    token_wrap_up_injected = false;
+                    if current_token_budget.is_some_and(|b| used_tokens >= b) {
+                        return (PhaseStopReason::BudgetExhausted, turn_index, turn_budget);
+                    }
+                } else {
+                    return (PhaseStopReason::BudgetExhausted, turn_index, turn_budget);
+                }
+            }
             if let Some(stop) =
                 Self::check_turn_preconditions(cfg, params.phase, messages, cancel_rx, hooks).await
             {
@@ -541,18 +643,25 @@ impl TurnRunner {
 
             // 3. Zero-mutation multi-turn history (`S1`): never mutate older `ToolResult` entries
             //    in-place per turn; compact only when hitting the sliding-window watermark (`140k` chars / `48` msgs).
+            let tools_chars: usize = active_tools
+                .iter()
+                .map(|t| t.name.len() + t.description.len() + t.parameters.to_string().len())
+                .sum();
+            let system_and_tools_chars = cfg.system.len().saturating_add(tools_chars);
+
             let mut compacted_this_turn = false;
             if params.enable_sliding_compaction
                 && (messages.len() >= COMPACTION_THRESHOLD_MESSAGES
                     || estimate_history_chars(messages) >= COMPACTION_THRESHOLD_CHARS)
                 && let Some(snap) = hooks.compaction_snapshot(params.phase)
             {
-                compact_history_sliding(
+                compact_history_sliding_with_options(
                     messages,
                     &snap.anchor_json,
                     &snap.state_digest_json,
                     &snap.shared_recon,
-                    COMPACTION_KEEP_TAIL,
+                    snap.initial_mandate.as_deref(),
+                    CompactionBudget::standard(COMPACTION_KEEP_TAIL, system_and_tools_chars),
                 );
                 compacted_this_turn = true;
             }
@@ -584,9 +693,9 @@ impl TurnRunner {
                 active_tools = updated_tools;
             }
             let tool_choice = hooks.prepare_turn(tctx, messages).await;
-            let prompt_chars = cfg.system.len() + estimate_history_chars(messages);
+            let mut prompt_chars = cfg.system.len() + estimate_history_chars(messages);
 
-            // 6. Priority lane + ModelRoute + Four-Budget Watchdog + History-Preserving Queue/429 Retry:
+            // 6. Priority lane + ModelRoute + Four-Budget Watchdog + History-Preserving Queue/429 Retry + D3 Overflow Self-Healing:
             let (resp, used_model) = loop {
                 let vip_priority = match cfg.priority_lane {
                     PriorityLane::VipForeground => true,
@@ -668,6 +777,71 @@ impl TurnRunner {
                                 continue;
                             }
                         }
+                        if context_overflow_retries < 2
+                            && is_context_length_error(&err_str)
+                            && !*cancel_rx.borrow()
+                        {
+                            context_overflow_retries += 1;
+                            let cur_hist_chars = estimate_history_chars(messages);
+                            if context_overflow_retries == 1 {
+                                if let Some(snap) = hooks.compaction_snapshot(params.phase) {
+                                    let overflow_target =
+                                        (cur_hist_chars / 2).clamp(12_000, COMPACTION_TARGET_CHARS);
+                                    compact_history_sliding_with_options(
+                                        messages,
+                                        &snap.anchor_json,
+                                        &snap.state_digest_json,
+                                        &snap.shared_recon,
+                                        snap.initial_mandate.as_deref(),
+                                        CompactionBudget {
+                                            keep_tail: 6,
+                                            target_chars: overflow_target,
+                                            max_blackboard_chars: (overflow_target / 3)
+                                                .clamp(3_000, MAX_COMPACT_BLACKBOARD_CHARS),
+                                            max_recon_chars: (overflow_target / 5)
+                                                .clamp(1_200, MAX_SHARED_RECON_CHARS),
+                                            system_and_tools_chars,
+                                        },
+                                    );
+                                } else {
+                                    emergency_shrink_history_in_place(messages, 1);
+                                }
+                            } else {
+                                if let Some(snap) = hooks.compaction_snapshot(params.phase) {
+                                    let tight_target = (cur_hist_chars / 3).clamp(8_000, 24_000);
+                                    compact_history_sliding_with_options(
+                                        messages,
+                                        &snap.anchor_json,
+                                        &snap.state_digest_json,
+                                        &snap.shared_recon,
+                                        snap.initial_mandate.as_deref(),
+                                        CompactionBudget {
+                                            keep_tail: 6,
+                                            target_chars: tight_target,
+                                            max_blackboard_chars: (tight_target / 3)
+                                                .clamp(2_000, 8_000),
+                                            max_recon_chars: (tight_target / 5).clamp(800, 3_600),
+                                            system_and_tools_chars,
+                                        },
+                                    );
+                                }
+                                emergency_shrink_history_in_place(messages, 2);
+                            }
+                            compacted_this_turn = true;
+                            prompt_chars = cfg.system.len() + estimate_history_chars(messages);
+                            if let Some(stop) = Self::check_turn_preconditions(
+                                cfg,
+                                params.phase,
+                                messages,
+                                cancel_rx,
+                                hooks,
+                            )
+                            .await
+                            {
+                                return (stop, turn_index, turn_budget);
+                            }
+                            continue;
+                        }
                         hooks.on_llm_error(params.phase, turn_index, &err_str);
                         return (PhaseStopReason::LlmError(err_str), turn_index, turn_budget);
                     }
@@ -675,6 +849,11 @@ impl TurnRunner {
             };
 
             hooks.on_llm_success(params.phase, turn_index, &resp, &used_model);
+            used_tokens = used_tokens.saturating_add(
+                resp.usage
+                    .input_tokens
+                    .saturating_add(resp.usage.output_tokens),
+            );
 
             // 7. Empty-response / `reasoning_exhausted` token escalation gate:
             if resp.text.trim().is_empty() && resp.tool_calls.is_empty() {
@@ -710,6 +889,20 @@ impl TurnRunner {
                         return (PhaseStopReason::CompletedNoTools, turn_index, turn_budget);
                     }
                     NoToolCallsDecision::ContinueNextTurn => {
+                        if let Some(budget) = current_token_budget
+                            && !token_wrap_up_injected
+                            && turn_index < turn_budget
+                            && budget > 0
+                            && used_tokens < budget
+                            && used_tokens.saturating_mul(100) >= budget.saturating_mul(85)
+                        {
+                            token_wrap_up_injected = true;
+                            messages.push(LlmMessage::User {
+                                content: format!(
+                                    "[TOKEN BUDGET WRAP-UP NOTICE] Active phase has consumed {used_tokens}/{budget} tokens (>=85% of Attempt token_budget). Conclude remaining high-yield verification and settle via `complete_intent` immediately."
+                                ),
+                            });
+                        }
                         continue;
                     }
                 }
@@ -748,8 +941,12 @@ impl TurnRunner {
                 let tool_started = Instant::now();
                 let out = hooks.execute_tool(params.phase, tc).await;
                 let duration_ms = tool_started.elapsed().as_millis() as u64;
-                let spotlit = spotlight_untrusted_tool_output(&tc.name, &out.content, out.is_error);
-                let folded_content = fold_tool_output(&spotlit, cfg.max_tool_output_chars);
+                let folded_content = spotlight_and_fold_tool_output(
+                    &tc.name,
+                    &out.content,
+                    out.is_error,
+                    cfg.max_tool_output_chars,
+                );
                 params.trace.record_tool_exec(
                     tc,
                     duration_ms,
@@ -796,6 +993,20 @@ impl TurnRunner {
                     turn_index,
                     turn_budget,
                 );
+            }
+            if let Some(budget) = current_token_budget
+                && !token_wrap_up_injected
+                && turn_index < turn_budget
+                && budget > 0
+                && used_tokens < budget
+                && used_tokens.saturating_mul(100) >= budget.saturating_mul(85)
+            {
+                token_wrap_up_injected = true;
+                messages.push(LlmMessage::User {
+                    content: format!(
+                        "[TOKEN BUDGET WRAP-UP NOTICE] Active phase has consumed {used_tokens}/{budget} tokens (>=85% of Attempt token_budget). Conclude remaining high-yield verification and settle via `complete_intent` immediately."
+                    ),
+                });
             }
         }
 
@@ -882,6 +1093,44 @@ impl TurnRunner {
 
     #[allow(clippy::too_many_arguments)]
     async fn invoke_routed_llm<H: TurnHooks>(
+        cfg: &TurnRunnerConfig,
+        params: &InternalPhaseParams,
+        messages: &[LlmMessage],
+        tools: Vec<ToolDefinition>,
+        tool_choice: ToolChoicePolicy,
+        max_tokens: u32,
+        vip_priority: bool,
+        turn_index: usize,
+        prompt_chars: usize,
+        compacted_this_turn: bool,
+        hooks: &mut H,
+    ) -> std::result::Result<(LlmResponse, String), String> {
+        let explicit_cache_key = hooks
+            .prompt_cache_key()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let invoke_fut = Self::invoke_routed_llm_inner(
+            cfg,
+            params,
+            messages,
+            tools,
+            tool_choice,
+            max_tokens,
+            vip_priority,
+            turn_index,
+            prompt_chars,
+            compacted_this_turn,
+            hooks,
+        );
+        if let Some(pck) = explicit_cache_key {
+            crate::provider::with_llm_session_id(pck, invoke_fut).await
+        } else {
+            invoke_fut.await
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn invoke_routed_llm_inner<H: TurnHooks>(
         cfg: &TurnRunnerConfig,
         params: &InternalPhaseParams,
         messages: &[LlmMessage],

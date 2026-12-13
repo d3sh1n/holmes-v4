@@ -15,23 +15,22 @@ use crate::Result;
 pub use crate::context::*;
 pub(crate) use crate::graph::nodes::lead::record_operator_chat_with_bans;
 pub use crate::graph::{
-    CuratorJobStatus, CuratorRunSummary, CuratorWatermark, GraphCommand, GraphCursors,
-    GraphReactor, GraphReactorInit, LlmSemanticTruthJudge, collect_urgent_micro_curator_targets,
-    ensure_origin_baseline_intents, get_curator_status, load_curator_watermark,
-    max_case_finding_or_instance_rev, run_curator_pass, run_curator_pass_tracked,
-    save_curator_watermark, should_suppress_strategist_wakeup, should_trigger_auto_curator,
-    try_claim_curator_job,
+    CuratorJobStatus, CuratorPassMode, CuratorRunSummary, CuratorWatermark, GraphCommand,
+    GraphCursors, GraphReactor, GraphReactorInit, LlmSemanticTruthJudge,
+    collect_urgent_micro_curator_targets, ensure_origin_baseline_intents, get_curator_status,
+    get_spec_repair_status, load_curator_watermark, max_case_finding_or_instance_rev,
+    run_curator_pass, run_curator_pass_tracked, save_curator_watermark,
+    should_suppress_strategist_wakeup, should_trigger_auto_curator, try_claim_curator_job,
+    try_claim_spec_repair_job,
 };
 #[cfg(test)]
 #[allow(unused_imports)]
 pub(crate) use crate::graph::{
     run_curator_pass_internal, run_tier0_seed, run_tier0_seed_with_options,
 };
-pub use crate::loop_engine::*;
 #[cfg(test)]
-pub(crate) use crate::loop_engine::{
-    set_test_stream_watchdog_overrides_ms, with_test_stream_watchdog_overrides_ms,
-};
+pub(crate) use crate::loop_engine::with_test_stream_watchdog_overrides_ms;
+pub use crate::loop_engine::*;
 use crate::mcp::McpRegistry;
 pub use crate::prompts::*;
 use crate::provider::{HolmesSystem1Engine, LlmProvider, System1StatusSnapshot};
@@ -188,7 +187,7 @@ pub struct MissionHandle {
     verifier_inflight: Arc<AtomicUsize>,
     curator_busy: Arc<AtomicBool>,
     auto_repair_counts: Arc<Mutex<BTreeMap<String, u8>>>,
-    worker_ids: Arc<Vec<String>>,
+    worker_ids: Arc<Mutex<Vec<String>>>,
     resume_pending: Arc<AtomicBool>,
     reactor_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
@@ -248,6 +247,7 @@ impl MissionHandle {
             content: content.into(),
             artifact_hashes: BTreeSet::new(),
             calibrated_confirmed: None,
+            taint_carrying: false,
             recorded_at_revision: 0,
         };
         let st = self
@@ -270,6 +270,38 @@ impl MissionHandle {
             .await?)
     }
 
+    /// Enqueue an asynchronous OOB callback wakeup verification inside `GraphReactor`
+    /// (respecting `MAX_CONCURRENT_VERIFIERS` and `VerifierNode` `Attempt` lifecycle, `G-01`).
+    /// Returns `true` if delivered to the live reactor command channel.
+    pub fn wake_oob_verification(&self, finding_id: String) -> bool {
+        if self.is_stopped() {
+            return false;
+        }
+        self.cmd_tx
+            .send(GraphCommand::WakeOobVerification { finding_id })
+            .is_ok()
+    }
+
+    pub fn resize_worker_pool(&self, target_workers: usize) -> Result<()> {
+        let clamped = target_workers.clamp(1, 16);
+        self.cmd_tx
+            .send(GraphCommand::ResizeWorkerPool {
+                target_workers: clamped,
+            })
+            .map_err(|_| {
+                crate::AgentError::Runtime(holmes_runtime::RuntimeError::Denied(
+                    "mission reactor is already stopped".into(),
+                ))
+            })
+    }
+
+    pub fn active_worker_ids(&self) -> Vec<String> {
+        self.worker_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub fn stop(&self) {
         let _ = self.cancel_guard.0.send(true);
         let _ = self.cmd_tx.send(GraphCommand::Stop);
@@ -288,7 +320,8 @@ impl MissionHandle {
             h.abort();
             let _ = h.await;
         }
-        GraphReactor::cleanup_stopped_mission(&self.broker, &self.mcp, &self.worker_ids).await;
+        let snapshot_worker_ids = self.active_worker_ids();
+        GraphReactor::cleanup_stopped_mission(&self.broker, &self.mcp, &snapshot_worker_ids).await;
     }
 
     pub fn is_stopped(&self) -> bool {
@@ -312,12 +345,9 @@ impl MissionHandle {
             || self.worker_inflight.load(Ordering::SeqCst) > 0
             || self.verifier_inflight.load(Ordering::SeqCst) > 0
             || self.curator_busy.load(Ordering::SeqCst)
-            || self
-                .broker
-                .store()
-                .read_arc()
-                .ok()
-                .is_some_and(|s| get_curator_status(&s.case_id).running)
+            || self.broker.store().read_arc().ok().is_some_and(|s| {
+                get_curator_status(&s.case_id).running || get_spec_repair_status(&s.case_id).running
+            })
     }
     pub fn auto_repair_counts(&self) -> BTreeMap<String, u8> {
         self.auto_repair_counts
@@ -359,6 +389,61 @@ impl MissionEngine {
             resume_pending: launched.resume_pending,
             reactor_task: Arc::new(Mutex::new(Some(launched.reactor_join))),
         };
+        if let Some(daemon) = handle.broker.oob_daemon()
+            && !daemon.has_async_wakeup_hook()
+        {
+            let hook_broker = handle.broker.clone();
+            let hook_case_id = hook_broker
+                .store()
+                .read_arc()
+                .map(|s| s.case_id.clone())
+                .unwrap_or_default();
+            let hook_cmd_tx = handle.cmd_tx.clone();
+            let hook_ver_model = handle.verifier_model_label.clone();
+            daemon.set_async_wakeup_hook(Some(Arc::new(move |notif| {
+                let broker = hook_broker.clone();
+                let case_id = hook_case_id.clone();
+                let cmd_tx = hook_cmd_tx.clone();
+                let ver_model = hook_ver_model.clone();
+                Box::pin(async move {
+                    if !case_id.is_empty() && notif.case_id != case_id {
+                        let _ = broker
+                            .trigger_background_oob_verification_on_wakeup(&notif.token)
+                            .await;
+                        return;
+                    }
+                    let ready_fids =
+                        crate::graph::nodes::verifier::collect_ready_oob_wakeup_finding_ids(
+                            &broker,
+                            &notif.token,
+                            notif.finding_id.as_deref(),
+                        );
+                    for fid in ready_fids {
+                        if cmd_tx
+                            .send(GraphCommand::WakeOobVerification {
+                                finding_id: fid.clone(),
+                            })
+                            .is_err()
+                        {
+                            crate::graph::nodes::verifier::run_standalone_oob_verification(
+                                broker.clone(),
+                                ver_model.clone(),
+                                fid,
+                            )
+                            .await;
+                        }
+                    }
+                    if let Ok(post_st) = broker.store().read_arc() {
+                        let _ = broker
+                            .events()
+                            .send(holmes_runtime::RuntimeEvent::CaseUpdated {
+                                case_id: post_st.case_id.clone(),
+                                revision: post_st.revision,
+                            });
+                    }
+                })
+            })));
+        }
         if let Some(prompt) = initial_prompt
             && let Err(err) = handle.send_chat(prompt).await
         {

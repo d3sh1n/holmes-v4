@@ -1,15 +1,18 @@
-use super::{CuratorMode, GraphReactor, GraphTaskOutcome, NodeCompletion};
+use super::{CuratorMode, GraphReactor, GraphTaskOutcome, InflightTaskTag, NodeCompletion};
 use crate::graph::cursors::compute_lead_signatures;
-use crate::graph::nodes::{RESUME_SIGNAL_TOKEN, record_system_reply};
+use crate::graph::nodes::{
+    CuratorRunSummary, LeadSession, RESUME_SIGNAL_TOKEN, abort_claimed_curator_job,
+    abort_claimed_spec_repair_job, get_curator_status, get_spec_repair_status, record_system_reply,
+};
 use crate::graph::triggers::{
     TriageSynthesisPlan, max_case_finding_or_instance_rev, plan_post_worker_anomaly_triage,
 };
 use crate::provider::{AmbiguousEnvelopeClass, HolmesSystem1Engine, WireDistillInput};
 use holmes_kernel::{
-    ActorRole, AnomalyLead, AnomalyLeadKind, CalibrationSource, CaseOperationalState, CaseState,
-    CaseStore, EndpointObservation, EndpointSignal, EnvelopeVerdict, FiveDimOperationKey,
-    IntentStatus, SurfaceProfile, is_static_asset_path, is_synthetic_role, normalize_risk_area,
-    normalize_web_origin_url,
+    ActorRole, AnomalyLead, AnomalyLeadKind, BlockedEdge, CalibrationSource, CaseOperationalState,
+    CaseState, CaseStore, DeadEnd, EndpointObservation, EndpointSignal, EnvelopeVerdict, Event,
+    FiveDimOperationKey, IntentStatus, SettlementVerdict, SurfaceProfile, is_static_asset_path,
+    is_synthetic_role, normalize_risk_area, normalize_web_origin_url,
 };
 use holmes_runtime::{RuntimeBroker, RuntimeEvent};
 use serde_json::Value;
@@ -388,9 +391,10 @@ pub(crate) async fn run_system1_wire_post_triage(
         break;
     }
 
-    // B. Positive Anomaly Recall Boost (`AnomalyLead`), skipped on `int-strike-*` to prevent
-    //    recursive strike-to-strike chains.
+    // B. Positive Anomaly Recall Boost (`AnomalyLead`), skipped on `int-strike-*` / `int-cap-strike-*`
+    //    to prevent recursive strike-to-strike chains.
     if !intent_id.starts_with("int-strike-")
+        && !intent_id.starts_with("int-cap-strike-")
         && let Ok(latest_state) = broker.store().read_arc()
         && latest_state.operational_state == CaseOperationalState::Active
     {
@@ -488,6 +492,7 @@ pub(crate) async fn run_system1_wire_post_triage(
                     risk_area: Some(risk_area.to_string()),
                     resolved: false,
                     recorded_at_revision: latest_state.revision,
+                    spawned_intent_id: None,
                 };
                 if let Ok(updated_st) =
                     broker
@@ -572,14 +577,15 @@ impl GraphReactor {
         // Prevent recursive `int-strike-* -> int-strike-*` chains while allowing `ModuleMap`,
         // `Explore`, `Chain`, and Lead/Strategist-authored `DeepStrike` intents to promote
         // unresolved `anomaly_leads` and backend `error_oracles` (`v4.1.1`).
-        if intent_id.starts_with("int-strike-") {
+        if intent_id.starts_with("int-strike-") || intent_id.starts_with("int-cap-strike-") {
             return;
         }
         let footprint = self.broker.extract_session_wire_footprint(intent_id).ok();
         let Ok(cur_state) = self.broker.store().read_arc() else {
             return;
         };
-        let plan = plan_post_worker_anomaly_triage(&cur_state, footprint.as_ref());
+        let mut plan = plan_post_worker_anomaly_triage(&cur_state, footprint.as_ref());
+        defer_band3_anomaly_strikes_when_queue_full(&cur_state, &mut plan);
         if !plan.intents_to_upsert.is_empty()
             || !plan.blocked_edges_to_upsert.is_empty()
             || !plan.resolved_leads.is_empty()
@@ -603,14 +609,15 @@ impl GraphReactor {
             intent_id,
         );
         run_system1_wire_post_triage(&self.broker, &self.system1, intent_id).await;
-        if intent_id.starts_with("int-strike-") {
+        if intent_id.starts_with("int-strike-") || intent_id.starts_with("int-cap-strike-") {
             return;
         }
         let footprint = self.broker.extract_session_wire_footprint(intent_id).ok();
         let Ok(cur_state) = self.broker.store().read_arc() else {
             return;
         };
-        let plan = plan_post_worker_anomaly_triage(&cur_state, footprint.as_ref());
+        let mut plan = plan_post_worker_anomaly_triage(&cur_state, footprint.as_ref());
+        defer_band3_anomaly_strikes_when_queue_full(&cur_state, &mut plan);
         if !plan.intents_to_upsert.is_empty()
             || !plan.blocked_edges_to_upsert.is_empty()
             || !plan.resolved_leads.is_empty()
@@ -619,7 +626,11 @@ impl GraphReactor {
         }
     }
 
-    pub(super) async fn handle_task_completed(&mut self, outcome: GraphTaskOutcome) {
+    pub(super) async fn handle_task_completed(
+        &mut self,
+        outcome: GraphTaskOutcome,
+        tag: Option<InflightTaskTag>,
+    ) {
         match outcome {
             GraphTaskOutcome::Lead(mut out) => {
                 self.inflight.lead_busy = false;
@@ -636,7 +647,85 @@ impl GraphReactor {
                 }
                 self.flush_cursors_async();
 
-                // Immediately drain any unconsumed chat/steer queued right as Lead finished!
+                // Extract any unconsumed operator chats (`R3`, `F1`, `G1`, `G-2`) under a short sync lock,
+                // rolling back any dangling unconsumed `User` prompt from `out.session.history`.
+                let (mut leftover, rollback_hist_idx): (Vec<String>, Option<usize>) = match tag {
+                    Some(InflightTaskTag::Lead { uncommitted_chats }) => {
+                        let taken = std::mem::take(
+                            &mut *uncommitted_chats.lock().unwrap_or_else(|e| e.into_inner()),
+                        );
+                        let mut first_idx: Option<usize> = None;
+                        let mut unconsumed = Vec::new();
+                        for c in taken {
+                            if !c.consumed_by_llm {
+                                if first_idx.is_none() {
+                                    first_idx = c.history_msg_index;
+                                }
+                                unconsumed.push(c.text);
+                            }
+                        }
+                        (unconsumed, first_idx)
+                    }
+                    _ => (Vec::new(), None),
+                };
+                if let Some(h_idx) = rollback_hist_idx
+                    && h_idx <= out.session.history.len()
+                {
+                    out.session.history.truncate(h_idx);
+                }
+
+                if !out.ended_with_llm_error && !out.ended_with_empty_exhausted {
+                    self.lead_panic_streak = 0;
+                    self.lead_llm_error_streak = 0;
+                    self.lead_replay_backoff_until = None;
+                    for msg in leftover.into_iter().rev() {
+                        self.lead_inflight.fetch_add(1, Ordering::SeqCst);
+                        self.lead_overflow_chats.push_front(msg);
+                    }
+                } else if out.ended_with_empty_exhausted {
+                    if !leftover.is_empty() {
+                        for msg in leftover.into_iter().rev() {
+                            self.lead_inflight.fetch_add(1, Ordering::SeqCst);
+                            self.lead_overflow_chats.push_front(msg);
+                        }
+                        self.lead_replay_backoff_until =
+                            Some(tokio::time::Instant::now() + Duration::from_secs(5));
+                    }
+                } else if out.ended_with_llm_error && !leftover.is_empty() {
+                    // `G1`: Increment `lead_llm_error_streak` ONLY when `leftover` is non-empty!
+                    self.lead_llm_error_streak = self.lead_llm_error_streak.saturating_add(1);
+                    if self.lead_llm_error_streak < 3 {
+                        let delay_secs = (5u64 << (self.lead_llm_error_streak - 1)).min(60);
+                        for msg in leftover.into_iter().rev() {
+                            self.lead_inflight.fetch_add(1, Ordering::SeqCst);
+                            self.lead_overflow_chats.push_front(msg);
+                        }
+                        self.lead_replay_backoff_until =
+                            Some(tokio::time::Instant::now() + Duration::from_secs(delay_secs));
+                    } else {
+                        let dropped = leftover.remove(0);
+                        let preview: String = dropped.chars().take(120).collect();
+                        record_system_reply(
+                            &self.broker,
+                            format!(
+                                "⚠ **[Lead 消息重试熔断]** 操作员消息 `{preview}` 连续 3 次遭遇 LLM 接口错误，已跳过该条消息以防无限重试热循环。"
+                            ),
+                        );
+                        self.lead_llm_error_streak = 0;
+                        if !leftover.is_empty() {
+                            for msg in leftover.into_iter().rev() {
+                                self.lead_inflight.fetch_add(1, Ordering::SeqCst);
+                                self.lead_overflow_chats.push_front(msg);
+                            }
+                            self.lead_replay_backoff_until =
+                                Some(tokio::time::Instant::now() + Duration::from_secs(30));
+                        } else {
+                            self.lead_replay_backoff_until = None;
+                        }
+                    }
+                }
+
+                // Drain queued chat/steer according to `cur_op_state` & `lead_replay_backoff_until` (`F1`).
                 let cur_op_state = self
                     .broker
                     .store()
@@ -644,7 +733,7 @@ impl GraphReactor {
                     .map(|s| s.operational_state)
                     .unwrap_or(CaseOperationalState::Active);
                 if cur_op_state == CaseOperationalState::Stopped {
-                    while let Ok(chat) = out.session.chat_rx.try_recv() {
+                    while let Some(chat) = out.session.try_recv_chat() {
                         if chat == RESUME_SIGNAL_TOKEN {
                             self.resume_pending.store(false, Ordering::SeqCst);
                         }
@@ -656,44 +745,45 @@ impl GraphReactor {
                         }
                         self.dec_lead_inflight();
                     }
-                    while out.session.steer_rx.try_recv().is_ok() {}
+                    while out.session.try_recv_steer().is_some() {}
+                    self.lead_panic_streak = 0;
+                    self.lead_llm_error_streak = 0;
+                    self.lead_replay_backoff_until = None;
                     self.lead_session = Some(out.session);
                 } else {
-                    let mut next_queued: Option<(String, bool)> = None;
-                    while let Ok(chat) = out.session.chat_rx.try_recv() {
-                        if chat == RESUME_SIGNAL_TOKEN {
-                            self.resume_pending.store(false, Ordering::SeqCst);
-                            if cur_op_state == CaseOperationalState::Paused {
-                                self.dec_lead_inflight();
-                                continue;
-                            }
-                        }
-                        next_queued = Some((chat, false));
-                        break;
-                    }
-                    if next_queued.is_none() {
-                        while let Some(overflow) = self.lead_overflow_chats.pop_front() {
+                    let backoff_active = self
+                        .lead_replay_backoff_until
+                        .is_some_and(|due| tokio::time::Instant::now() < due);
+                    if cur_op_state == CaseOperationalState::Active && !backoff_active {
+                        let mut next_queued: Option<(String, bool)> = None;
+                        // Pop `lead_overflow_chats` FIRST so batch-head ordering stays strictly FIFO!
+                        if let Some(overflow) = self.lead_overflow_chats.pop_front() {
                             if overflow == RESUME_SIGNAL_TOKEN {
                                 self.resume_pending.store(false, Ordering::SeqCst);
-                                if cur_op_state == CaseOperationalState::Paused {
-                                    self.dec_lead_inflight();
-                                    continue;
-                                }
                             }
                             next_queued = Some((overflow, false));
-                            break;
                         }
-                    }
-                    if next_queued.is_none()
-                        && let Ok(steer) = out.session.steer_rx.try_recv()
-                    {
-                        self.lead_inflight.fetch_add(1, Ordering::SeqCst);
-                        next_queued = Some((format!("[OPERATOR STEERING] {steer}"), false));
-                    }
-                    self.lead_session = Some(out.session);
-                    if let Some((msg, is_auto)) = next_queued {
-                        let rev = self.broker.store().current_revision();
-                        self.dispatch_lead(msg, is_auto, "cmd:queued", rev);
+                        if next_queued.is_none()
+                            && let Some(chat) = out.session.try_recv_chat()
+                        {
+                            if chat == RESUME_SIGNAL_TOKEN {
+                                self.resume_pending.store(false, Ordering::SeqCst);
+                            }
+                            next_queued = Some((chat, false));
+                        }
+                        if next_queued.is_none()
+                            && let Some(steer) = out.session.try_recv_steer()
+                        {
+                            self.lead_inflight.fetch_add(1, Ordering::SeqCst);
+                            next_queued = Some((format!("[OPERATOR STEERING] {steer}"), false));
+                        }
+                        self.lead_session = Some(out.session);
+                        if let Some((msg, is_auto)) = next_queued {
+                            let rev = self.broker.store().current_revision();
+                            self.dispatch_lead(msg, is_auto, "cmd:queued", rev);
+                        }
+                    } else {
+                        self.lead_session = Some(out.session);
                     }
                 }
             }
@@ -713,6 +803,7 @@ impl GraphReactor {
                 } else {
                     self.worker_backoff_until.remove(&out.worker_id);
                 }
+                self.maybe_drain_excess_idle_workers().await;
                 if !*self.cancel_rx.borrow()
                     && self.config.mission_mode != Some(holmes_kernel::MissionMode::Solo)
                 {
@@ -765,15 +856,15 @@ impl GraphReactor {
                     self.cursors.last_architect_credential_epoch = self
                         .cursors
                         .last_architect_credential_epoch
-                        .max(out.post_credential_epoch);
+                        .max(out.compiled_credential_epoch);
                     self.cursors.last_architect_internal_candidates_count = self
                         .cursors
                         .last_architect_internal_candidates_count
-                        .max(out.post_internal_candidates_count);
+                        .max(out.compiled_internal_candidates_count);
                     self.cursors.last_module_batch_drained_count = self
                         .cursors
                         .last_module_batch_drained_count
-                        .max(out.post_settled_module_maps);
+                        .max(out.compiled_settled_module_maps);
                     self.last_strategist_run_at = Instant::now();
                     flush_needed = true;
                 } else if !*self.cancel_rx.borrow() {
@@ -856,40 +947,617 @@ impl GraphReactor {
                 }
             }
             GraphTaskOutcome::Curator { res, mode } => {
-                self.inflight.curator_busy = false;
-                self.curator_busy_atomic.store(false, Ordering::SeqCst);
-                if let CuratorMode::DrainAuto { trigger_rev } = mode
-                    && res.is_ok()
-                {
-                    self.cursors.curator_runs_done += 1;
-                    let post_max_rev = self
-                        .broker
-                        .store()
-                        .read_arc()
-                        .ok()
-                        .map(|s| max_case_finding_or_instance_rev(&s))
-                        .unwrap_or(trigger_rev);
-                    self.cursors.last_curated_finding_rev = self
-                        .cursors
-                        .last_curated_finding_rev
-                        .max(trigger_rev)
-                        .max(post_max_rev);
-                    self.curator_watermark_dirty = true;
-                }
-                self.flush_cursors_async();
+                self.handle_curator_completion(mode, res);
             }
             GraphTaskOutcome::Critic => {
                 self.inflight.critic_busy = false;
             }
             NodeCompletion::EstateProjected { projected_rev } => {
                 self.inflight.estate_busy = false;
+                self.sqlite_sync_busy = false;
                 if let Some(rev) = projected_rev {
                     self.cursors.last_estate_projected_rev =
                         self.cursors.last_estate_projected_rev.max(rev);
                     self.estate_checked_rev = self.estate_checked_rev.max(rev);
                     self.flush_cursors_async();
+                    if self.config.enable_swarm {
+                        let spawned_e75 =
+                            crate::graph::triggers::run_e75_estate_chain_synthesizer(&self.broker);
+                        if !spawned_e75.is_empty() {
+                            self.emit_dispatch_trace(
+                                "E7.5:estate_chain_synthesizer",
+                                "estate_chain_synthesizer",
+                                rev,
+                            );
+                            if let Ok(s) = self.broker.store().read_arc() {
+                                self.last_e75_synthesized_rev =
+                                    self.last_e75_synthesized_rev.max(s.revision);
+                            }
+                        }
+                    }
+                } else {
+                    self.estate_checked_rev = self.cursors.last_estate_projected_rev;
+                    self.estate_pending_from_rev = Some(self.cursors.last_estate_projected_rev);
+                    self.estate_debounce_deadline = Some(
+                        tokio::time::Instant::now()
+                            + crate::graph::triggers::ESTATE_PROJECTION_DEBOUNCE,
+                    );
                 }
             }
         }
+    }
+
+    pub(crate) fn handle_curator_completion(
+        &mut self,
+        mode: CuratorMode,
+        res: crate::Result<CuratorRunSummary>,
+    ) {
+        self.inflight.curator_busy = false;
+        self.curator_busy_atomic.store(false, Ordering::SeqCst);
+        let case_active = !*self.cancel_rx.borrow()
+            && self
+                .broker
+                .store()
+                .read_arc()
+                .ok()
+                .is_some_and(|s| s.operational_state == CaseOperationalState::Active);
+        let aborted_by_pause_or_cancel = !case_active
+            || match &res {
+                Ok(sum) => sum.aborted_by_pause_or_cancel,
+                Err(e) => {
+                    let msg = e.to_string();
+                    msg.contains("aborted because Case operational_state")
+                        || msg.contains("cancelled on mission stop")
+                }
+            };
+
+        match mode {
+            CuratorMode::UrgentSpecRepair { repair_triggers } => {
+                if !aborted_by_pause_or_cancel {
+                    let repair_succeeded = res
+                        .as_ref()
+                        .is_ok_and(|sum| !sum.had_batch_errors && sum.updated_count > 0);
+                    if repair_succeeded {
+                        for (fid, ver_cnt) in &repair_triggers {
+                            let next = self
+                                .cursors
+                                .auto_repair_counts
+                                .get(fid)
+                                .copied()
+                                .unwrap_or(0)
+                                .saturating_add(1);
+                            self.cursors.auto_repair_counts.insert(fid.clone(), next);
+                            self.cursors
+                                .last_repaired_ver_counts
+                                .insert(fid.clone(), *ver_cnt);
+                            self.cursors.spec_repair_error_counts.remove(fid);
+                            self.cursors.spec_repair_backoff_until_ms.remove(fid);
+                        }
+                        if let Ok(mut g) = self.shared_auto_repair_counts.lock() {
+                            *g = self.cursors.auto_repair_counts.clone();
+                        }
+                    } else {
+                        let err_note = match &res {
+                            Ok(_) => "未生成有效 verification 规约补丁".to_string(),
+                            Err(e) => e.to_string(),
+                        };
+                        let mut exhausted_ids = Vec::new();
+                        let due_ms = crate::graph::nodes::now_ms().saturating_add(
+                            crate::graph::triggers::verify_curate::SPEC_REPAIR_ERROR_BACKOFF_MS,
+                        );
+                        for (fid, ver_cnt) in &repair_triggers {
+                            let errs = self
+                                .cursors
+                                .spec_repair_error_counts
+                                .get(fid)
+                                .copied()
+                                .unwrap_or(0)
+                                .saturating_add(1);
+                            if errs
+                                >= crate::graph::triggers::verify_curate::MAX_SPEC_REPAIR_CONSECUTIVE_ERRORS
+                            {
+                                self.cursors.spec_repair_error_counts.remove(fid);
+                                self.cursors.spec_repair_backoff_until_ms.remove(fid);
+                                self.cursors
+                                    .last_repaired_ver_counts
+                                    .insert(fid.clone(), *ver_cnt);
+                                exhausted_ids.push(fid.clone());
+                            } else {
+                                self.cursors
+                                    .spec_repair_error_counts
+                                    .insert(fid.clone(), errs);
+                                self.cursors
+                                    .spec_repair_backoff_until_ms
+                                    .insert(fid.clone(), due_ms);
+                            }
+                        }
+                        if !exhausted_ids.is_empty() {
+                            record_system_reply(
+                                &self.broker,
+                                format!(
+                                    "⚠ **[Spec-Repair 自动修补止损]** 候选漏洞 `{}` 连续 2 次规约修补未收敛（{}），已暂停对该轮回执的自动修补并保留待收尾 E6 / 人工复核。",
+                                    exhausted_ids.join(", "),
+                                    err_note
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            CuratorMode::ActiveVerifiedMerge | CuratorMode::DrainAuto { .. } => {
+                if !aborted_by_pause_or_cancel {
+                    let trigger_rev_opt = match mode {
+                        CuratorMode::DrainAuto { trigger_rev } => Some(trigger_rev),
+                        _ => None,
+                    };
+                    let now_epoch_ms = crate::graph::nodes::now_ms();
+                    match &res {
+                        Ok(sum) if !sum.had_batch_errors => {
+                            self.cursors.curator_error_count = 0;
+                            self.cursors.curator_backoff_until_ms = None;
+                            self.cursors.last_curator_finished_ms = now_epoch_ms;
+                            self.cursors.curator_runs_done += 1;
+                            self.curator_watermark_dirty = true;
+                            if let Some(trigger_rev) = trigger_rev_opt {
+                                let post_max_rev = self
+                                    .broker
+                                    .store()
+                                    .read_arc()
+                                    .ok()
+                                    .map(|s| max_case_finding_or_instance_rev(&s))
+                                    .unwrap_or(trigger_rev);
+                                self.cursors.last_curated_finding_rev = self
+                                    .cursors
+                                    .last_curated_finding_rev
+                                    .max(trigger_rev)
+                                    .max(post_max_rev);
+                            }
+                        }
+                        _ => {
+                            if let Ok(sum) = &res
+                                && sum.updated_count + sum.merged_count + sum.archived_count > 0
+                            {
+                                self.cursors.curator_runs_done += 1;
+                                self.curator_watermark_dirty = true;
+                            }
+                            let errs = self.cursors.curator_error_count.saturating_add(1);
+                            if errs
+                                < crate::graph::triggers::verify_curate::MAX_AUTO_CURATOR_CONSECUTIVE_ERRORS
+                            {
+                                self.cursors.curator_error_count = errs;
+                                self.cursors.curator_backoff_until_ms = Some(
+                                    now_epoch_ms.saturating_add(
+                                        crate::graph::triggers::verify_curate::AUTO_CURATOR_ERROR_BACKOFF_MS,
+                                    ),
+                                );
+                            } else {
+                                let err_note = match &res {
+                                    Ok(_) => "部分批次存在 LLM / 校验错误".to_string(),
+                                    Err(e) => e.to_string(),
+                                };
+                                self.cursors.curator_error_count = 0;
+                                self.cursors.curator_backoff_until_ms = None;
+                                self.cursors.last_curator_finished_ms = now_epoch_ms;
+                                self.cursors.curator_runs_done =
+                                    crate::graph::triggers::MAX_AUTO_CURATOR_RUNS_PER_MISSION;
+                                self.curator_watermark_dirty = true;
+                                record_system_reply(
+                                    &self.broker,
+                                    format!(
+                                        "⚠ **[Auto-Curator 自动编审熔断]** 自动编审连续 2 次失败（{err_note}），已跳过本轮自动归并以放行完成审计。"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            CuratorMode::Manual => {
+                if let Ok(ref sum) = res
+                    && !sum.aborted_by_pause_or_cancel
+                {
+                    self.cursors.last_curator_finished_ms = crate::graph::nodes::now_ms();
+                }
+            }
+        }
+        self.flush_cursors_async();
+    }
+
+    pub(super) async fn handle_task_panicked(
+        &mut self,
+        tag: Option<InflightTaskTag>,
+        panic_msg: &str,
+    ) {
+        let Some(tag) = tag else {
+            return;
+        };
+        match tag {
+            InflightTaskTag::Lead { uncommitted_chats } => {
+                self.inflight.lead_busy = false;
+                self.lead_checkpoint_timer = None;
+                self.last_lead_turn_finished_at = Instant::now();
+                self.resume_pending.store(false, Ordering::SeqCst);
+
+                let mut new_session = LeadSession::new_shared(
+                    &self.broker,
+                    &self.executor,
+                    &self.config,
+                    Arc::clone(&self.shared_lead_chat_rx),
+                    Arc::clone(&self.shared_lead_steer_rx),
+                );
+                new_session.has_engaged = true;
+                self.lead_session = Some(new_session);
+
+                // Extract uncommitted chats synchronously and drop MutexGuard BEFORE any `.await` (`R4`).
+                let mut recovered: Vec<String> = {
+                    let taken = std::mem::take(
+                        &mut *uncommitted_chats.lock().unwrap_or_else(|e| e.into_inner()),
+                    );
+                    taken.into_iter().map(|c| c.text).collect()
+                };
+
+                if recovered.is_empty() {
+                    self.lead_panic_streak = 0;
+                    record_system_reply(
+                        &self.broker,
+                        format!(
+                            "⚠ **[Lead 会话自动恢复]** Lead 任务异常中止（{panic_msg}），已原地重建会话。"
+                        ),
+                    );
+                } else if self.lead_panic_streak == 0 {
+                    self.lead_panic_streak = 1;
+                    for msg in recovered.into_iter().rev() {
+                        self.lead_inflight.fetch_add(1, Ordering::SeqCst);
+                        self.lead_overflow_chats.push_front(msg);
+                    }
+                } else {
+                    // `R2`: Strip ONLY the batch head poison candidate, preserving innocent tail messages!
+                    let dropped_head = recovered.remove(0);
+                    let preview: String = dropped_head.chars().take(120).collect();
+                    record_system_reply(
+                        &self.broker,
+                        format!(
+                            "⚠ **[Lead 毒丸消息隔离]** 操作员消息 `{preview}` 连续触发内部异常（{panic_msg}），已隔离跳过该条消息并继续处理后续排队指令。"
+                        ),
+                    );
+                    if !recovered.is_empty() {
+                        self.lead_panic_streak = 1;
+                        for msg in recovered.into_iter().rev() {
+                            self.lead_inflight.fetch_add(1, Ordering::SeqCst);
+                            self.lead_overflow_chats.push_front(msg);
+                        }
+                    } else {
+                        self.lead_panic_streak = 0;
+                    }
+                }
+
+                // `R4`: Explicit 3-state post-panic dispatch / retention / drain.
+                let (cur_op_state, cur_rev) = self
+                    .broker
+                    .store()
+                    .read_arc()
+                    .map(|s| (s.operational_state, s.revision))
+                    .unwrap_or((CaseOperationalState::Active, 0));
+                match cur_op_state {
+                    CaseOperationalState::Active => {
+                        let backoff_active = self
+                            .lead_replay_backoff_until
+                            .is_some_and(|due| tokio::time::Instant::now() < due);
+                        if !backoff_active
+                            && self.lead_session.is_some()
+                            && let Some(next_chat) = self.lead_overflow_chats.pop_front()
+                        {
+                            if next_chat == RESUME_SIGNAL_TOKEN {
+                                self.resume_pending.store(false, Ordering::SeqCst);
+                            }
+                            self.dispatch_lead(next_chat, false, "lead:panic-replay", cur_rev);
+                        }
+                    }
+                    CaseOperationalState::Paused => {
+                        // Retained in `lead_overflow_chats` until `CaseResumed`.
+                    }
+                    CaseOperationalState::Stopped => {
+                        if let Some(ref ses) = self.lead_session {
+                            while let Some(chat) = ses.try_recv_chat() {
+                                if chat == RESUME_SIGNAL_TOKEN {
+                                    self.resume_pending.store(false, Ordering::SeqCst);
+                                }
+                                self.dec_lead_inflight();
+                            }
+                            while ses.try_recv_steer().is_some() {}
+                        }
+                        while let Some(overflow) = self.lead_overflow_chats.pop_front() {
+                            if overflow == RESUME_SIGNAL_TOKEN {
+                                self.resume_pending.store(false, Ordering::SeqCst);
+                            }
+                            self.dec_lead_inflight();
+                        }
+                        self.lead_panic_streak = 0;
+                        self.lead_llm_error_streak = 0;
+                        self.lead_replay_backoff_until = None;
+                    }
+                }
+            }
+
+            InflightTaskTag::Strategist { _inflight_guard } => {
+                drop(_inflight_guard);
+                self.inflight.strategist_busy = false;
+                self.pivot_pre_open_intents = None;
+                self.strategist_cooldown_timer = None;
+                self.consecutive_strat_errors = self.consecutive_strat_errors.saturating_add(1);
+                let backoff_secs = (4u64 << self.consecutive_strat_errors.min(4)).min(60);
+                self.strategist_error_backoff_until =
+                    Some(tokio::time::Instant::now() + Duration::from_secs(backoff_secs));
+                if self.consecutive_strat_errors >= 2 {
+                    record_system_reply(
+                        &self.broker,
+                        format!(
+                            "⚠ **[Strategist 异常退避]** 规划器子任务异常中止（{panic_msg}），已自动进入 {backoff_secs}s 退避恢复。"
+                        ),
+                    );
+                }
+            }
+
+            InflightTaskTag::Worker {
+                worker_id,
+                intent_id,
+                _inflight_guard,
+            } => {
+                drop(_inflight_guard);
+                self.inflight.busy_workers.remove(&worker_id);
+                self.inflight.active_worker_intents.remove(&worker_id);
+                self.worker_sticky.remove(&worker_id);
+                self.broker
+                    .browser_manager()
+                    .close_actor_slots(&worker_id)
+                    .await;
+
+                let in_mem_panics = {
+                    let mut g = self
+                        .intent_failures
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let entry = g.entry(intent_id.clone()).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                    *entry
+                };
+
+                let store = self.broker.store();
+                let mut settled_terminal = false;
+                let mut final_panics = in_mem_panics;
+                for _ in 0..6 {
+                    let Ok(st) = store.read_arc() else {
+                        break;
+                    };
+                    let Some(cur_intent) = st.intents.get(&intent_id) else {
+                        break;
+                    };
+                    let next_panics = cur_intent.panic_count.saturating_add(1).max(in_mem_panics);
+                    final_panics = next_panics;
+                    let mut next = cur_intent.clone();
+                    next.panic_count = next_panics;
+                    next.claimed_by = None;
+                    next.lease_expires_at_ms = None;
+
+                    let clean_panic = if panic_msg.trim().is_empty() {
+                        "task panicked"
+                    } else {
+                        panic_msg.trim()
+                    };
+                    let clipped_reason = crate::tools::clip_utf8_bytes_public(
+                        &format!("[WORKER PANIC x{next_panics}] {clean_panic}"),
+                        1_024,
+                    );
+
+                    if next_panics < 3 {
+                        next.status = IntentStatus::Open;
+                        next.attempt_count = next.attempt_count.saturating_add(1);
+                        next.escalation_tier = next.escalation_tier.saturating_add(1).min(2);
+                    } else {
+                        next.status = IntentStatus::Exhausted;
+                        next.parked_by_guard = false;
+                        next.outcome_summary = Some(clipped_reason.clone());
+                        next.settlement_verdict = Some(SettlementVerdict::GateBlocked {
+                            blocker_capability: Some("runtime_panic_recovery".to_string()),
+                            reason: clipped_reason,
+                        });
+                        settled_terminal = true;
+                    }
+
+                    let (reopen_actor, reopen_actor_id): (ActorRole, &str) = if next_panics < 3
+                        && cur_intent.claimed_by.as_deref() == Some(worker_id.as_str())
+                    {
+                        (ActorRole::Worker, worker_id.as_str())
+                    } else {
+                        (ActorRole::Runtime, "reactor-panic-guard")
+                    };
+                    if let Ok(updated) = store.append_event(
+                        st.revision,
+                        reopen_actor,
+                        reopen_actor_id,
+                        Event::IntentUpserted { intent: next },
+                    ) {
+                        let _ = self.broker.events().send(RuntimeEvent::CaseUpdated {
+                            case_id: updated.case_id.clone(),
+                            revision: updated.revision,
+                        });
+                        break;
+                    }
+                }
+
+                if settled_terminal {
+                    let clean_panic = if panic_msg.trim().is_empty() {
+                        "task panicked"
+                    } else {
+                        panic_msg.trim()
+                    };
+                    let clipped_summary_reason = crate::tools::clip_utf8_bytes_public(
+                        &format!("[WORKER PANIC x{final_panics}] {clean_panic}"),
+                        480,
+                    );
+                    let (intent_target_opt, cur_cred_epoch) = store
+                        .read_arc()
+                        .ok()
+                        .map(|s| {
+                            let tgt = s.intents.get(&intent_id).and_then(|i| i.target.clone());
+                            (tgt, s.credential_epoch)
+                        })
+                        .unwrap_or((None, 0));
+                    let safe_target = crate::tools::clip_utf8_bytes_public(
+                        &intent_target_opt.unwrap_or_else(|| "*".to_string()),
+                        240,
+                    );
+                    let _ = store.record_dead_end(
+                        ActorRole::Runtime,
+                        "reactor-panic-guard",
+                        DeadEnd {
+                            fingerprint: format!("worker-panic:{intent_id}"),
+                            target: safe_target,
+                            reason: clipped_summary_reason.clone(),
+                            artifact_hashes: BTreeSet::new(),
+                            recorded_at_revision: 0,
+                        },
+                    );
+                    let _ = store.append_latest(
+                        ActorRole::Runtime,
+                        "reactor-panic-guard",
+                        Event::BlockedEdgeUpserted {
+                            edge: BlockedEdge {
+                                surface_key: format!("intent://{intent_id}"),
+                                required_capability: "runtime_panic_recovery".to_string(),
+                                reason: clipped_summary_reason,
+                                credential_epoch: cur_cred_epoch,
+                                waived: false,
+                            },
+                        },
+                    );
+                    record_system_reply(
+                        &self.broker,
+                        format!(
+                            "⚠ **[Worker 崩溃止损与诚实阻断]** 工单 `{intent_id}` 累计发生 {final_panics} 次运行时崩溃（`{clean_panic}`），已标记为 `Exhausted (GateBlocked: runtime_panic_recovery)` 并阻断下游依赖工单，待完成闸门转入人工复核。"
+                        ),
+                    );
+                } else {
+                    let consec_entry = self
+                        .worker_consecutive_errors
+                        .entry(worker_id.clone())
+                        .or_insert(0);
+                    *consec_entry = consec_entry.saturating_add(1);
+                    let backoff_secs = 5u64.saturating_mul(u64::from(final_panics.clamp(1, 4)));
+                    self.worker_backoff_until.insert(
+                        worker_id,
+                        tokio::time::Instant::now() + Duration::from_secs(backoff_secs),
+                    );
+                }
+                self.maybe_drain_excess_idle_workers().await;
+            }
+
+            InflightTaskTag::Verifier { key } => {
+                self.inflight.active_verifiers.remove(&key);
+                let due_ms = crate::graph::nodes::now_ms().saturating_add(30_000);
+                self.cursors
+                    .verifier_retry_not_before_ms
+                    .insert(key.clone(), due_ms);
+                self.mark_cursors_dirty();
+                record_system_reply(
+                    &self.broker,
+                    format!(
+                        "⚠ **[Verifier 异常冷却]** 复核任务 `{key}` 异常中止（{panic_msg}），已进入 30s 重试冷却。"
+                    ),
+                );
+            }
+
+            InflightTaskTag::Curator {
+                mode,
+                claimed_case_id,
+            } => {
+                if let Some(ref cid) = claimed_case_id
+                    && get_curator_status(cid).running
+                {
+                    abort_claimed_curator_job(cid, "Curator 子任务异常中止，已自动释放编审锁");
+                }
+                self.handle_curator_completion(
+                    mode,
+                    Err(crate::AgentError::Provider(format!(
+                        "curator task panicked: {panic_msg}"
+                    ))),
+                );
+            }
+
+            InflightTaskTag::SpecRepair {
+                repair_triggers,
+                claimed_case_id,
+            } => {
+                if let Some(ref cid) = claimed_case_id
+                    && get_spec_repair_status(cid).running
+                {
+                    abort_claimed_spec_repair_job(
+                        cid,
+                        "Spec-Repair 子任务异常中止，已自动释放修补锁",
+                    );
+                }
+                self.handle_curator_completion(
+                    CuratorMode::UrgentSpecRepair { repair_triggers },
+                    Err(crate::AgentError::Provider(format!(
+                        "spec-repair task panicked: {panic_msg}"
+                    ))),
+                );
+            }
+
+            InflightTaskTag::Critic => {
+                self.inflight.critic_busy = false;
+            }
+
+            InflightTaskTag::Estate { dispatched_rev } => {
+                tracing::warn!(
+                    dispatched_rev,
+                    "Estate delta projection task exited unexpectedly without advancing watermark"
+                );
+                self.inflight.estate_busy = false;
+                self.sqlite_sync_busy = false;
+                self.estate_checked_rev = self.cursors.last_estate_projected_rev;
+                self.estate_pending_from_rev = Some(self.cursors.last_estate_projected_rev);
+                self.estate_debounce_deadline = Some(
+                    tokio::time::Instant::now()
+                        + crate::graph::triggers::ESTATE_PROJECTION_DEBOUNCE,
+                );
+            }
+        }
+    }
+}
+
+/// `v4.4` `A2`: During active post-worker triage, if the claimable queue already fills all
+/// concurrent Worker slots (`claimable_open >= max_concurrent_workers`), do NOT eagerly flood
+/// the queue with new Band-3 `AnomalyDeepStrike` intents — keep those `AnomalyLead`s open on
+/// the blackboard so `Strategist` has first priority to coalesce/bind them (and `E8` still
+/// materializes any remaining unresolved leads once the queue drains). Band-1 fast unlocks
+/// (`CapabilityUnlockStrike`) and `ErrorOracleFastVerify` always materialize immediately.
+fn defer_band3_anomaly_strikes_when_queue_full(state: &CaseState, plan: &mut TriageSynthesisPlan) {
+    let worker_cap = state.policy.max_concurrent_workers.clamp(1, 16) as usize;
+    let claimable_open = state
+        .intents
+        .values()
+        .filter(|i| state.is_intent_claimable_open(i))
+        .count();
+    if claimable_open < worker_cap {
+        return;
+    }
+    let mut deferred_strike_ids = std::collections::BTreeSet::new();
+    plan.intents_to_upsert.retain(|intent| {
+        if intent.system1_origin == Some(holmes_kernel::System1IntentOrigin::AnomalyDeepStrike) {
+            deferred_strike_ids.insert(intent.id.clone());
+            false
+        } else {
+            true
+        }
+    });
+    if !deferred_strike_ids.is_empty() {
+        plan.resolved_leads.retain(|lead| {
+            lead.resolved
+                || !lead
+                    .spawned_intent_id
+                    .as_deref()
+                    .is_some_and(|sid| deferred_strike_ids.contains(sid))
+        });
     }
 }

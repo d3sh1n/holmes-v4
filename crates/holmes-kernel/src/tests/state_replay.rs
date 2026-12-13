@@ -37,6 +37,7 @@ fn mind_palace_acl_ttl_revocation_and_case_import() {
         tags: ["race".into(), "async".into(), "finance".into()].into(),
         source_case_id: "case-source".into(),
         published_at_ms: unix_millis(),
+        mechanism_template: None,
     };
     mp.publish(
         MindPalaceKind::EpisodicCard,
@@ -124,6 +125,7 @@ fn ledger_integrity_tamper_detection_cache_tail_replay_and_queries() {
             endpoint: None,
             intel_usage: None,
             denial_kind: None,
+            attempt_id: None,
         })
         .unwrap();
 
@@ -191,6 +193,7 @@ fn ledger_integrity_tamper_detection_cache_tail_replay_and_queries() {
                 endpoint: None,
                 intel_usage: None,
                 denial_kind: None,
+                attempt_id: None,
             })
             .is_err()
     );
@@ -528,6 +531,9 @@ fn dot_only_ids_apex_suffixes_verified_merge_guard_and_attempt_count_preservatio
         appends_to: None,
         base_severity_candidate: None,
         instances: Vec::new(),
+        claim_kind: None,
+        attempt_id: None,
+        claim: None,
     };
     store
         .propose_finding(ActorRole::Worker, "worker-1", make_finding("f-verified"))
@@ -550,6 +556,9 @@ fn dot_only_ids_apex_suffixes_verified_merge_guard_and_attempt_count_preservatio
                 repair_hint: None,
                 artifact_hashes: [art.hash.clone()].into(),
                 verified_at_ms: 1,
+                max_severity: None,
+                claim_hash: None,
+                expired: false,
             },
         )
         .unwrap();
@@ -808,6 +817,7 @@ fn wave1_kernel_bans_program_narrowing_receipt_binding_and_ledger_guards() {
                     content: "Focus on orders".into(),
                     calibrated_confirmed: None,
                     artifact_hashes: BTreeSet::new(),
+                    taint_carrying: false,
                     recorded_at_revision: 0,
                 },
             },
@@ -826,6 +836,7 @@ fn wave1_kernel_bans_program_narrowing_receipt_binding_and_ledger_guards() {
                         content: "Hijacked!".into(),
                         calibrated_confirmed: None,
                         artifact_hashes: BTreeSet::new(),
+                        taint_carrying: false,
                         recorded_at_revision: 0,
                     },
                 },
@@ -887,6 +898,9 @@ fn wave1_kernel_bans_program_narrowing_receipt_binding_and_ledger_guards() {
                 appends_to: None,
                 base_severity_candidate: None,
                 instances: Vec::new(),
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -912,6 +926,8 @@ fn wave1_kernel_bans_program_narrowing_receipt_binding_and_ledger_guards() {
                 granularity: None,
                 root_cause_key: None,
                 appends_to: None,
+                claim_kind: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -931,6 +947,9 @@ fn wave1_kernel_bans_program_narrowing_receipt_binding_and_ledger_guards() {
                 repair_hint: None,
                 artifact_hashes: [art.hash.clone()].into(),
                 verified_at_ms: 2,
+                max_severity: None,
+                claim_hash: None,
+                expired: false,
             },
         )
         .unwrap();
@@ -970,6 +989,7 @@ fn wave1_kernel_bans_program_narrowing_receipt_binding_and_ledger_guards() {
                         response_envelope_deny_hint: false,
                         envelope_verdict: None,
                         business_code: None,
+                        attempt_id: None,
                     },
                     EndpointObservation {
                         origin: "https://app.acme.test".into(),
@@ -994,6 +1014,7 @@ fn wave1_kernel_bans_program_narrowing_receipt_binding_and_ledger_guards() {
                         response_envelope_deny_hint: false,
                         envelope_verdict: None,
                         business_code: None,
+                        attempt_id: None,
                     },
                     EndpointObservation {
                         origin: "https://app.acme.test".into(),
@@ -1018,6 +1039,7 @@ fn wave1_kernel_bans_program_narrowing_receipt_binding_and_ledger_guards() {
                         response_envelope_deny_hint: false,
                         envelope_verdict: None,
                         business_code: None,
+                        attempt_id: None,
                     },
                 ],
             },
@@ -1481,6 +1503,7 @@ fn wave1_round2_replay_compat_wildcard_wakeup_ban_variants_and_program_stickines
                 tags: BTreeSet::new(),
                 source_case_id: "manual".into(),
                 published_at_ms: 1,
+                mechanism_template: None,
             },
             None,
             BTreeSet::new(),
@@ -1502,6 +1525,7 @@ fn wave1_round2_replay_compat_wildcard_wakeup_ban_variants_and_program_stickines
                 tags: BTreeSet::new(),
                 source_case_id: "manual".into(),
                 published_at_ms: 2,
+                mechanism_template: None,
             },
             None,
             BTreeSet::new(),
@@ -1523,6 +1547,7 @@ fn wave1_round2_replay_compat_wildcard_wakeup_ban_variants_and_program_stickines
                     tags: BTreeSet::new(),
                     source_case_id: "manual".into(),
                     published_at_ms: 3,
+                    mechanism_template: None,
                 },
                 None,
                 BTreeSet::new(),
@@ -1675,6 +1700,7 @@ fn wave1_round3_live_replay_equivalence_mind_palace_cap_and_program_bak() {
                     tags: BTreeSet::new(),
                     source_case_id: "manual".into(),
                     published_at_ms: i as u64 + 1,
+                    mechanism_template: None,
                 },
                 None,
                 BTreeSet::new(),
@@ -1697,6 +1723,7 @@ fn wave1_round3_live_replay_equivalence_mind_palace_cap_and_program_bak() {
                     tags: BTreeSet::new(),
                     source_case_id: "manual".into(),
                     published_at_ms: 2000,
+                    mechanism_template: None,
                 },
                 None,
                 BTreeSet::new(),
@@ -1720,6 +1747,7 @@ fn wave1_round3_live_replay_equivalence_mind_palace_cap_and_program_bak() {
                 tags: BTreeSet::new(),
                 source_case_id: "manual".into(),
                 published_at_ms: 2001,
+                mechanism_template: None,
             },
             None,
             BTreeSet::new(),
@@ -1786,6 +1814,8 @@ fn issue_88_kernel_http_sequence_validation_needs_repair_folding_and_legacy_even
         expect_body_not_contains: None,
         expect_header_contains: None,
         extract_json_pointers: BTreeMap::new(),
+        expect_json_pointer_equals: Default::default(),
+        expect_json_pointer_ne_var: Default::default(),
     };
     assert!(
         VerificationSpec::HttpSequence {
@@ -1898,6 +1928,9 @@ fn issue_88_kernel_http_sequence_validation_needs_repair_folding_and_legacy_even
                     proposed_at_ms: 0,
                     verifications: Vec::new(),
                 }],
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -1913,6 +1946,9 @@ fn issue_88_kernel_http_sequence_validation_needs_repair_folding_and_legacy_even
         repair_hint: Some("Create fresh invite in Step 0 of http_sequence".into()),
         artifact_hashes: [art.hash.clone()].into(),
         verified_at_ms: unix_millis(),
+        max_severity: None,
+        claim_hash: None,
+        expired: false,
     };
     store
         .verify_finding(ActorRole::Verifier, "verifier-88", receipt.clone())
@@ -2406,6 +2442,9 @@ fn issue_101_slice1_revision_observer_pulse_and_finding_verification_helpers() {
         repair_hint: None,
         artifact_hashes: BTreeSet::new(),
         verified_at_ms: 1,
+        max_severity: None,
+        claim_hash: None,
+        expired: false,
     });
     assert_eq!(
         f.needs_verification_for_current_spec(),

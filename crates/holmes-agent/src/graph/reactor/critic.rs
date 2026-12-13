@@ -178,7 +178,7 @@ fn parse_and_validate_critic_response(
     Ok(out)
 }
 
-pub(super) async fn run_falsification_critic_pass(
+pub(crate) async fn run_falsification_critic_pass(
     broker: RuntimeBroker,
     config: MissionConfig,
     usage: Arc<UsageTracker>,
@@ -443,13 +443,19 @@ pub(super) async fn run_falsification_critic_pass(
                     "[Known Facts] FalsificationCritic rejected verdict on `{}` (artifact `{}`): {}. | \
                      [Single Mandate] Execute counter-probe: {}. | \
                      [Scope] {}. | \
-                     [Deliverable] Settle via `complete_intent` with a wire-grounded `verdict` (`broken | narrowed | opaque | gate_blocked`).",
+                     [Deliverable] Settle via flat `complete_intent(disposition=\"finding_logged\" | \"defended\" | \"business_rule_verified\" | \"lead_escalated\" | \"blocked\", summary=..., evidence_hashes=[...])`.",
                     rej.intent_id,
                     rej.artifact_hash,
                     preview_chars(&rej.reason, 220),
                     preview_chars(&rej.counter_probe, 260),
                     preview_chars(scope_str, 96),
                 );
+                let overturned_intent_id = rej.intent_id.clone();
+                let parent_was_narrowed = parent
+                    .and_then(|p| p.settlement_verdict.as_ref())
+                    .is_some_and(|sv| {
+                        matches!(sv, holmes_kernel::SettlementVerdict::Narrowed { .. })
+                    });
                 let mut reprobe = holmes_kernel::Intent {
                     id: reprobe_id,
                     title: preview_chars(
@@ -476,6 +482,13 @@ pub(super) async fn run_falsification_critic_pass(
                     "falsification-critic",
                     reprobe,
                 ) {
+                    if parent_was_narrowed {
+                        record_false_narrowed_experience_telemetry(
+                            &broker,
+                            &st,
+                            &overturned_intent_id,
+                        );
+                    }
                     let _ = broker
                         .events()
                         .send(holmes_runtime::RuntimeEvent::CaseUpdated {
@@ -496,6 +509,7 @@ pub(super) async fn run_falsification_critic_pass(
                 ),
                 artifact_hashes: Default::default(),
                 calibrated_confirmed: None,
+                taint_carrying: false,
                 recorded_at_revision: 0,
             };
             if let Ok(st) = broker.store().record_note(
@@ -511,5 +525,132 @@ pub(super) async fn run_falsification_critic_pass(
                     });
             }
         }
+    }
+}
+
+pub(crate) fn record_false_narrowed_experience_telemetry(
+    broker: &RuntimeBroker,
+    state: &holmes_kernel::CaseState,
+    overturned_intent_id: &str,
+) {
+    record_false_narrowed_experience_telemetry_for_attempt(
+        broker,
+        state,
+        overturned_intent_id,
+        None,
+    );
+}
+
+pub(crate) fn record_false_narrowed_experience_telemetry_for_attempt(
+    broker: &RuntimeBroker,
+    state: &holmes_kernel::CaseState,
+    overturned_intent_id: &str,
+    explicit_attempt_id: Option<&str>,
+) {
+    let Some(evo_store) = broker.evolution_store() else {
+        return;
+    };
+    let attempt_opt = explicit_attempt_id
+        .and_then(|aid| state.attempts.get(aid))
+        .or_else(|| {
+            state
+                .attempts_by_intent
+                .get(overturned_intent_id)
+                .and_then(|ids| {
+                    ids.iter()
+                        .rev()
+                        .filter_map(|aid| state.attempts.get(aid))
+                        .find(|a| a.status.is_terminal())
+                        .or_else(|| ids.last().and_then(|aid| state.attempts.get(aid)))
+                })
+        });
+    let (attempt_id_str, intent_id_str, model_route_str, mounted_cards, cited_cards) =
+        match attempt_opt {
+            Some(attempt) => (
+                attempt.id.clone(),
+                attempt.intent_id.clone(),
+                attempt.model_route.clone(),
+                attempt.mounted_card_ids.clone(),
+                attempt.explicitly_cited_card_ids.clone(),
+            ),
+            None => {
+                let Some(aid) = explicit_attempt_id.filter(|s| !s.trim().is_empty()) else {
+                    return;
+                };
+                (
+                    aid.to_string(),
+                    overturned_intent_id.to_string(),
+                    "e2.5-micro-critic".to_string(),
+                    BTreeSet::new(),
+                    BTreeSet::new(),
+                )
+            }
+        };
+    let snap = evo_store
+        .load_snapshot()
+        .unwrap_or_else(|_| holmes_kernel::EvolutionSnapshot::default_seeded());
+    let digest_by_id: std::collections::BTreeMap<String, String> = snap
+        .playbooks
+        .iter()
+        .map(|p| {
+            (
+                p.id.clone(),
+                holmes_kernel::compute_single_playbook_digest(p),
+            )
+        })
+        .collect();
+    let mut all_assets: BTreeSet<String> = mounted_cards.clone();
+    all_assets.extend(cited_cards.iter().cloned());
+    if all_assets.is_empty() {
+        all_assets.insert(holmes_kernel::BASELINE_UNEXPOSED_ASSET_ID.to_string());
+    }
+
+    let mut target_features = std::collections::BTreeMap::new();
+    if let Some(parent) = state.intents.get(overturned_intent_id) {
+        target_features.insert(
+            "intent_kind".into(),
+            format!("{:?}", parent.kind).to_ascii_lowercase(),
+        );
+        if let Some(ref ra) = parent.risk_area {
+            target_features.insert("risk_area".into(), ra.clone());
+        }
+    }
+    let telem_store = holmes_kernel::ExperienceTelemetryStore::new(evo_store.directory());
+    let now = holmes_kernel::unix_millis();
+    for asset_id in all_assets {
+        let content_digest = digest_by_id
+            .get(&asset_id)
+            .cloned()
+            .or_else(|| {
+                state.imported_cards.get(&asset_id).map(|card| {
+                    let bytes = serde_json::to_vec(card).unwrap_or_default();
+                    blake3::hash(&bytes).to_hex().to_string()
+                })
+            })
+            .unwrap_or_else(|| blake3::hash(asset_id.as_bytes()).to_hex().to_string());
+        let rec = holmes_kernel::ExperienceTelemetry {
+            asset_id,
+            content_digest,
+            case_id: state.case_id.clone(),
+            attempt_id: attempt_id_str.clone(),
+            intent_id: intent_id_str.clone(),
+            model_route: model_route_str.clone(),
+            target_features: target_features.clone(),
+            mission_phase: "falsification_critic".into(),
+            mounted_card_ids: mounted_cards.clone(),
+            explicitly_cited_card_ids: cited_cards.clone(),
+            coverage_delta: 0,
+            unlocked_gap_count: 0,
+            duplicate_probe_count: 0,
+            token_cost: 0,
+            elapsed_ms: 0,
+            verified_signed_outcome: None,
+            false_narrowed: true,
+            pending_async: false,
+            stage: "attempt_false_narrowed".into(),
+            idempotency_key: None,
+            recorded_at_ms: now,
+        };
+        let _ = telem_store.record_live(rec, false);
     }
 }

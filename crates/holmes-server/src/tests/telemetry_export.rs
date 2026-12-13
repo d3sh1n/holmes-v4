@@ -781,6 +781,8 @@ fn issue_88_report_export_scrubs_http_sequence_secrets_and_repair_hint() {
                 expect_body_not_contains: None,
                 expect_header_contains: None,
                 extract_json_pointers: BTreeMap::from([("item_id".into(), "/id".into())]),
+                expect_json_pointer_equals: Default::default(),
+                expect_json_pointer_ne_var: Default::default(),
             },
             holmes_kernel::HttpSequenceStep {
                 method: "DELETE".into(),
@@ -793,6 +795,8 @@ fn issue_88_report_export_scrubs_http_sequence_secrets_and_repair_hint() {
                 expect_body_not_contains: None,
                 expect_header_contains: None,
                 extract_json_pointers: BTreeMap::new(),
+                expect_json_pointer_equals: Default::default(),
+                expect_json_pointer_ne_var: Default::default(),
             },
         ],
     };
@@ -827,6 +831,9 @@ fn issue_88_report_export_scrubs_http_sequence_secrets_and_repair_hint() {
             )),
             artifact_hashes: BTreeSet::new(),
             verified_at_ms: 2000,
+            max_severity: None,
+            claim_hash: None,
+            expired: false,
         }],
         signoff: None,
         granularity: holmes_kernel::FindingGranularity::EndpointLogic,
@@ -834,6 +841,9 @@ fn issue_88_report_export_scrubs_http_sequence_secrets_and_repair_hint() {
         appends_to: None,
         base_severity_candidate: None,
         instances: Vec::new(),
+        claim_kind: None,
+        attempt_id: None,
+        claim: None,
     };
 
     let exported = crate::report::finding_for_json_export(&finding, false);
@@ -1833,6 +1843,7 @@ async fn wave5_v41_telemetry_summary_5d_penetration_wire_dedup_funnel_and_goals(
                     response_envelope_deny_hint: false,
                     envelope_verdict: None,
                     business_code: None,
+                    attempt_id: None,
                 }],
                 source: "discovered".into(),
             },
@@ -1954,6 +1965,9 @@ async fn wave5_v41_telemetry_summary_5d_penetration_wire_dedup_funnel_and_goals(
                     appends_to: None,
                     base_severity_candidate: None,
                     instances: Vec::new(),
+                    claim_kind: None,
+                    attempt_id: None,
+                    claim: None,
                 },
             )
             .unwrap();

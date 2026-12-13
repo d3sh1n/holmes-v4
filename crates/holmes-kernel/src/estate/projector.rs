@@ -408,12 +408,17 @@ fn project_target_spec(
             notes.clone().unwrap_or_default(),
             json!({ "cidr": true }),
         ),
-        TargetSpec::RepoPath { id, path, commit } => (
+        TargetSpec::RepoPath {
+            id,
+            path,
+            commit,
+            bound_web_origin,
+        } => (
             EstateNodeKind::TechComponent,
             format!("repo:{}", id.to_ascii_lowercase()),
             format!("repo:{id}"),
             path.clone(),
-            json!({ "commit": commit }),
+            json!({ "commit": commit, "bound_web_origin": bound_web_origin }),
         ),
         TargetSpec::BinaryFile {
             id,
@@ -859,6 +864,18 @@ fn extract_verification_urls(spec: &VerificationSpec) -> Vec<&str> {
     match spec {
         VerificationSpec::HttpReplay { url, .. } => vec![url.as_str()],
         VerificationSpec::HttpSequence { steps } => steps.iter().map(|s| s.url.as_str()).collect(),
+        VerificationSpec::HttpRace {
+            setup_steps,
+            race_requests,
+            verify_steps,
+            ..
+        } => setup_steps
+            .iter()
+            .chain(race_requests.iter())
+            .chain(verify_steps.iter())
+            .map(|s| s.url.as_str())
+            .collect(),
+        VerificationSpec::AsyncOob { trigger_spec, .. } => extract_verification_urls(trigger_spec),
         VerificationSpec::BrowserCheck { start_url, .. } => vec![start_url.as_str()],
         _ => Vec::new(),
     }

@@ -1112,6 +1112,9 @@ async fn wave2_dns_ssrf_streaming_redirects_sms_symlink_socks_and_verifier_guard
                 appends_to: None,
                 base_severity_candidate: None,
                 instances: Vec::new(),
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -1163,6 +1166,9 @@ async fn wave2_dns_ssrf_streaming_redirects_sms_symlink_socks_and_verifier_guard
                 appends_to: None,
                 base_severity_candidate: None,
                 instances: Vec::new(),
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -1214,6 +1220,9 @@ async fn wave2_dns_ssrf_streaming_redirects_sms_symlink_socks_and_verifier_guard
                 appends_to: None,
                 base_severity_candidate: None,
                 instances: Vec::new(),
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -1528,6 +1537,9 @@ async fn wave2_round2_tools_symlink_xss_contract_redirect_allowlist_and_ban_tunn
                     appends_to: None,
                     base_severity_candidate: None,
                     instances: Vec::new(),
+                    claim_kind: None,
+                    attempt_id: None,
+                    claim: None,
                 },
             )
             .unwrap();
@@ -1612,6 +1624,9 @@ async fn wave2_round2_tools_symlink_xss_contract_redirect_allowlist_and_ban_tunn
                 appends_to: None,
                 base_severity_candidate: None,
                 instances: Vec::new(),
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -1961,6 +1976,9 @@ async fn wave2_round3_plaintext_connect_smuggle_sms_unicode_xss_marker_and_opena
                     appends_to: None,
                     base_severity_candidate: None,
                     instances: Vec::new(),
+                    claim_kind: None,
+                    attempt_id: None,
+                    claim: None,
                 },
             )
             .unwrap();
@@ -2183,6 +2201,7 @@ async fn issue_100_post_intel_approved_pattern_and_live_pending_auto_drain() {
                     derived_allowed_urls: Vec::new(),
                 }),
                 denial_kind: None,
+                attempt_id: None,
             })
             .unwrap();
     }

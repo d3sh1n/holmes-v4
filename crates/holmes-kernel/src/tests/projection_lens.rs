@@ -88,6 +88,7 @@ fn business_logic_cognition_stale_references_and_calibration() {
                 content: "Confirmed: single-refund-per-order is a hard financial invariant".into(),
                 artifact_hashes: BTreeSet::new(),
                 calibrated_confirmed: Some(true),
+                taint_carrying: false,
                 recorded_at_revision: 0,
             },
         )
@@ -145,6 +146,7 @@ fn business_logic_cognition_stale_references_and_calibration() {
                 supporting_artifacts: BTreeSet::new(),
                 contrary_artifacts: BTreeSet::new(),
                 updated_at_revision: 0,
+                deep_required: false,
             },
         )
         .unwrap();
@@ -326,6 +328,7 @@ fn dual_frequency_blackboard_sticky_affinity_primitive_gap_and_scoped_lens() {
                 content: "Check TLV length integer overflow in parse_packet()".into(),
                 artifact_hashes: BTreeSet::new(),
                 calibrated_confirmed: None,
+                taint_carrying: false,
                 recorded_at_revision: 0,
             },
         )
@@ -907,6 +910,7 @@ fn issue_87_object_id_slot_shape_and_cross_origin_coverage_aggregation() {
             response_envelope_deny_hint: false,
             envelope_verdict: None,
             business_code: None,
+            attempt_id: None,
         }
     };
     store
@@ -1092,6 +1096,7 @@ fn issue_89_multi_host_discovery_isolation_soft404_guard_and_raw_query_rewrite()
             response_envelope_deny_hint: false,
             envelope_verdict: None,
             business_code: None,
+            attempt_id: None,
         }
     };
 
@@ -1342,7 +1347,7 @@ fn issue_91_cross_origin_gap_isolation_reverse_unbridging_program_cleanup_and_to
                 conditions: Vec::new(),
                 artifact_hashes: [art.hash.clone()].into(),
                 reusable_tool_id: None,
-                verified: false,
+                verified: true,
                 recorded_at_revision: 0,
                 ..Primitive::default()
             },
@@ -1532,6 +1537,7 @@ fn issue_91_cross_origin_gap_isolation_reverse_unbridging_program_cleanup_and_to
                 endpoint: None,
                 intel_usage: None,
                 denial_kind: None,
+                attempt_id: None,
             })
             .unwrap();
     }
@@ -1578,14 +1584,28 @@ fn issue_106_tactical_phase_lexicographic_order_and_goal_role_guard() {
             },
         )
         .unwrap();
-    // Lead creates a Goal -> `created_by_role` stamped as `Lead` (eligible for P0 at priority >= 300).
+    // Operator creates a Goal -> `created_by_role` stamped as `Operator` (eligible for Band-0 P0 at priority >= 260).
+    // Lead Goals stay in Band 3/4 under v4.2.3 P1.5 so LLM planners cannot starve System-1 strikes.
     store
         .upsert_goal(
             ActorRole::Lead,
             "lead-1",
             Goal {
                 id: "goal-lead".into(),
-                title: "Urgent SSO key audit".into(),
+                title: "Lead campaign milestone".into(),
+                status: GoalStatus::InProgress,
+                priority: 160,
+                ..Goal::default()
+            },
+        )
+        .unwrap();
+    store
+        .upsert_goal(
+            ActorRole::Operator,
+            "operator",
+            Goal {
+                id: "goal-op".into(),
+                title: "Operator urgent SSO key audit".into(),
                 status: GoalStatus::InProgress,
                 priority: 350,
                 ..Goal::default()
@@ -1593,7 +1613,7 @@ fn issue_106_tactical_phase_lexicographic_order_and_goal_role_guard() {
         )
         .unwrap();
 
-    // Seed Phase3 intent (`priority=300`, linked to Strategist goal) -> MUST NOT preempt Phase2!
+    // Seed Phase3 intent (`priority=160`, DeepDive in Band 3, linked to Strategist goal) -> MUST NOT preempt Phase2!
     store
         .upsert_intent(
             ActorRole::Strategist,
@@ -1602,10 +1622,10 @@ fn issue_106_tactical_phase_lexicographic_order_and_goal_role_guard() {
                 id: "int-p3-cors".into(),
                 title: "Audit CORS reflection on public catalog".into(),
                 description: "Check Access-Control-Allow-Origin".into(),
-                kind: IntentKind::Explore,
+                kind: IntentKind::DeepDive,
                 target: Some(origin.into()),
                 risk_area: Some("cors_misconfig".into()),
-                priority: 300,
+                priority: 160,
                 goal_id: Some("goal-strat".into()),
                 created_at_ms: 10_000,
                 ..Intent::default()
@@ -1613,7 +1633,7 @@ fn issue_106_tactical_phase_lexicographic_order_and_goal_role_guard() {
         )
         .unwrap();
 
-    // Phase2 core impact intent (`priority=80`, Tier-S wallet transfer bonus)
+    // Phase2 core impact intent (`priority=120`, DeepDive in Band 3)
     store
         .upsert_intent(
             ActorRole::Strategist,
@@ -1625,14 +1645,14 @@ fn issue_106_tactical_phase_lexicographic_order_and_goal_role_guard() {
                 kind: IntentKind::DeepDive,
                 target: Some(origin.into()),
                 risk_area: Some("business_logic".into()),
-                priority: 80,
+                priority: 120,
                 created_at_ms: 10_000,
                 ..Intent::default()
             },
         )
         .unwrap();
 
-    // Phase1 recon / auth unlock intent (`priority=60`)
+    // Phase1 auth unlock intent (`priority=125`, DeepDive in Band 3)
     store
         .upsert_intent(
             ActorRole::Strategist,
@@ -1641,24 +1661,24 @@ fn issue_106_tactical_phase_lexicographic_order_and_goal_role_guard() {
                 id: "int-p1-auth".into(),
                 title: "Unlock JWT session minting".into(),
                 description: "Analyze login flow".into(),
-                kind: IntentKind::Explore,
+                kind: IntentKind::DeepDive,
                 target: Some(origin.into()),
                 risk_area: Some("authn_session".into()),
-                priority: 60,
+                priority: 125,
                 created_at_ms: 10_000,
                 ..Intent::default()
             },
         )
         .unwrap();
 
-    // Verified bridged Chain intent (`priority=70`)
+    // Kernel System-1 bridged Chain intent (`Band 1`: `Runtime` + `KernelAutoBridgedGapChain`)
     let art = store
         .store_artifact(ActorRole::Worker, "w1", "text/plain", "prim", b"ok")
         .unwrap();
     store
         .record_primitive(
-            ActorRole::Worker,
-            "w1",
+            ActorRole::Runtime,
+            "vault-sync",
             Primitive {
                 id: "prim-signer".into(),
                 kind: "request_signer".into(),
@@ -1672,35 +1692,38 @@ fn issue_106_tactical_phase_lexicographic_order_and_goal_role_guard() {
         .unwrap();
     store
         .upsert_intent(
-            ActorRole::Strategist,
-            "strategist-1",
+            ActorRole::Runtime,
+            "anomaly-triage",
             Intent {
                 id: "int-bridged-chain".into(),
                 title: "Chain HMAC signer to internal payout".into(),
                 description: "Forge signed payout request".into(),
                 kind: IntentKind::Chain,
                 target: Some(origin.into()),
-                priority: 70,
+                priority: 200,
                 source_primitive_ids: ["prim-signer".into()].into(),
+                system1_origin: Some(
+                    crate::cognition::System1IntentOrigin::KernelAutoBridgedGapChain,
+                ),
                 created_at_ms: 10_000,
                 ..Intent::default()
             },
         )
         .unwrap();
 
-    // P0 Lead-goal intent (`priority=300`, `goal_id = "goal-lead"`, even if hygiene-worded)
+    // Band 0 Operator-goal intent (`priority=300`, `goal_id = "goal-op"`, even if hygiene-worded)
     store
         .upsert_intent(
-            ActorRole::Lead,
-            "lead-1",
+            ActorRole::Operator,
+            "operator",
             Intent {
-                id: "int-p0-lead".into(),
+                id: "int-p0-op".into(),
                 title: "Check open redirect for OAuth code leak".into(),
-                description: "Lead-directed P0".into(),
+                description: "Operator-directed P0".into(),
                 kind: IntentKind::DeepDive,
                 target: Some(origin.into()),
                 priority: 300,
-                goal_id: Some("goal-lead".into()),
+                goal_id: Some("goal-op".into()),
                 created_at_ms: 10_000,
                 ..Intent::default()
             },
@@ -1708,8 +1731,9 @@ fn issue_106_tactical_phase_lexicographic_order_and_goal_role_guard() {
         .unwrap();
 
     let st = store.read_arc().unwrap();
-    assert!(!st.is_operator_or_lead_goal("goal-strat"));
-    assert!(st.is_operator_or_lead_goal("goal-lead"));
+    assert!(!st.is_operator_only_goal("goal-strat"));
+    assert!(!st.is_operator_only_goal("goal-lead"));
+    assert!(st.is_operator_only_goal("goal-op"));
     assert_eq!(
         st.intents["int-p1-auth"].tactical_phase,
         TacticalPhase::Phase1ReconAndKeyUnlock
@@ -1723,7 +1747,7 @@ fn issue_106_tactical_phase_lexicographic_order_and_goal_role_guard() {
         TacticalPhase::Phase3PerimeterHygiene
     );
 
-    // At `now_ms = 20_000` (before 15-min aging): `P0 > BridgedChain > Phase1 > Phase2 > Phase3`!
+    // At `now_ms = 20_000` (before 15-min aging): `Band0(Operator) > Band1(System1 BridgedChain) > Band3(Phase1 > Phase2 > Phase3)`!
     let ordered_ids: Vec<&str> = st
         .next_claimable_intents("worker-1", 20_000, 10)
         .into_iter()
@@ -1732,7 +1756,7 @@ fn issue_106_tactical_phase_lexicographic_order_and_goal_role_guard() {
     assert_eq!(
         ordered_ids,
         vec![
-            "int-p0-lead",
+            "int-p0-op",
             "int-bridged-chain",
             "int-p1-auth",
             "int-p2-wallet",
@@ -1741,8 +1765,8 @@ fn issue_106_tactical_phase_lexicographic_order_and_goal_role_guard() {
     );
 
     // At `now_ms = 920_000` (>= 15 min after `created_at_ms = 10_000`), `int-p3-cors` ages up to
-    // `Phase2CoreImpact`, and with `priority = 300` beats `int-p2-wallet` (`priority = 80`) while
-    // still staying behind `Phase1`!
+    // `Phase2CoreImpact`, and with `priority = 160` + active Goal beats `int-p2-wallet` (`priority = 120`)
+    // within Band 3 while staying strictly behind `Phase1` (`int-p1-auth`), Band 1, and Band 0!
     let aged_ids: Vec<&str> = st
         .next_claimable_intents("worker-1", 920_000, 10)
         .into_iter()
@@ -1751,7 +1775,7 @@ fn issue_106_tactical_phase_lexicographic_order_and_goal_role_guard() {
     assert_eq!(
         aged_ids,
         vec![
-            "int-p0-lead",
+            "int-p0-op",
             "int-bridged-chain",
             "int-p1-auth",
             "int-p3-cors",
@@ -1918,6 +1942,7 @@ fn issue_106_narrowed_verdicts_populate_scoped_lens_without_stale_cascade() {
                 supporting_artifacts: BTreeSet::new(),
                 contrary_artifacts: BTreeSet::new(),
                 updated_at_revision: 0,
+                deep_required: false,
             },
         )
         .unwrap();
@@ -2253,6 +2278,7 @@ fn convergence_target_algebra_companion_prefix_wire_and_dag_exhausted_semantics(
         response_envelope_deny_hint: false,
         envelope_verdict: None,
         business_code: None,
+        attempt_id: None,
     };
 
     // Single discovery batch on `:18080` emitting root `/auth/signup` + unprefixed & `/v1`-prefixed write routes.

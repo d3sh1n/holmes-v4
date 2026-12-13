@@ -271,11 +271,15 @@ export function App() {
     Array<{ server: string; name: string; description: string }>
   >([]);
 
-  // New Asset Program wizard state
+  // New Case / Asset Program dual-mode wizard state (`v4.4 A6`)
+  const [createWizardMode, setCreateWizardMode] = useState<"single_case" | "program">("single_case");
+  const [singleCaseId, setSingleCaseId] = useState("");
+  const [singleCaseObj, setSingleCaseObj] = useState("");
+  const [singleCaseWorkers, setSingleCaseWorkers] = useState(2);
   const [progFormId, setProgFormId] = useState("");
   const [progFormName, setProgFormName] = useState("");
   const [progFormDesc, setProgFormDesc] = useState("");
-  const [newTargetKind, setNewTargetKind] = useState<TargetSpec["kind"]>("organization");
+  const [newTargetKind, setNewTargetKind] = useState<TargetSpec["kind"]>("web_origin");
   const [newTargetVal, setNewTargetVal] = useState("");
   const [newTargetId, setNewTargetId] = useState("target-1");
   const [newOrgAliases, setNewOrgAliases] = useState("");
@@ -484,6 +488,42 @@ export function App() {
       );
       return;
     }
+    if (createWizardMode === "single_case") {
+      const targetLabels = targets.map(formatTargetLabel).join(", ");
+      const objective =
+        singleCaseObj.trim() ||
+        (lang === "zh"
+          ? `对 ${targetLabels} 开展单点独立 Scope 全量安全评估与渗透测试，覆盖敏感信息/配置泄露、认证会话缺陷、CORS/重定向、注入/XSS/SSRF、越权及业务逻辑问题并逐一取证入库`
+          : `Single-point isolated-scope full-spectrum security assessment of ${targetLabels}`);
+      try {
+        const created = await api.createCase({
+          case_id: singleCaseId.trim() || undefined,
+          objective,
+          targets,
+          sandbox: { mode: "local_workspace" },
+          max_concurrent_workers: Math.max(1, Math.min(8, singleCaseWorkers || 2)),
+          isolate_case_scope: true,
+          auto_promote_high_confidence_assets: false,
+          ignore_risk_approvals: newIgnoreRisk,
+        });
+        setSingleCaseId("");
+        setSingleCaseObj("");
+        setNewTargetVal("");
+        setNewOrgAliases("");
+        setNewOrgIcp("");
+        setNewWildcardExcl("");
+        setStagedTargets([]);
+        setNewIgnoreRisk(false);
+        await loadAll();
+        setActiveProgramId(null);
+        setActiveCaseTab("exec");
+        setActiveCaseId(created.case_id);
+      } catch (err) {
+        setFormMsg((err as Error).message);
+      }
+      return;
+    }
+
     const derivedName = progFormName.trim() || formatTargetLabel(targets[0]);
     try {
       const created = await api.createProgram({
@@ -832,19 +872,41 @@ export function App() {
   }, [allFindings, findingQuery, findingSev]);
 
   const programs: AssetProgramOverview[] = overview?.programs || [];
+  const sharedPrograms = useMemo(
+    () => programs.filter((p) => !p.id.startsWith("solo-")),
+    [programs]
+  );
   const cases = overview?.cases || [];
   const activeMissionSet = new Set(overview?.active_missions || []);
   const totalFindings = cases.reduce((s, c) => s + c.findings_total, 0);
   const totalVerified = cases.reduce((s, c) => s + c.findings_verified, 0);
   const totalPendingApprovals = cases.reduce((s, c) => s + c.pending_approvals_count, 0);
   const totalPrims =
-    programs.length > 0
-      ? programs.reduce((s, p) => s + p.primitives_count, 0)
+    sharedPrograms.length > 0
+      ? sharedPrograms.reduce((s, p) => s + p.primitives_count, 0) +
+        cases
+          .filter((c) => Boolean(c.program_id && c.program_id.startsWith("solo-")))
+          .reduce((s, c) => s + c.primitives_count, 0)
       : cases.reduce((s, c) => s + c.primitives_count, 0);
+
+  const soloCasesFiltered = useMemo(() => {
+    const q = caseQuery.trim().toLowerCase();
+    return cases.filter((c) => {
+      const isSolo = Boolean(c.program_id && c.program_id.startsWith("solo-"));
+      if (!isSolo) return false;
+      if (!q) return true;
+      return (
+        c.case_id.toLowerCase().includes(q) ||
+        c.objective.toLowerCase().includes(q) ||
+        (c.target_labels || []).some((l) => l.toLowerCase().includes(q)) ||
+        (c.focus_targets || []).some((f) => f.toLowerCase().includes(q))
+      );
+    });
+  }, [cases, caseQuery]);
 
   const groupedPrograms = useMemo(() => {
     const q = caseQuery.trim().toLowerCase();
-    return programs
+    return sharedPrograms
       .map((prog) => {
         const mounted = cases.filter((c) => c.program_id === prog.id);
         const progMatches =
@@ -863,7 +925,7 @@ export function App() {
         return { prog, cases: matchingCases, visible: progMatches || matchingCases.length > 0 };
       })
       .filter((g) => g.visible);
-  }, [programs, cases, caseQuery]);
+  }, [sharedPrograms, cases, caseQuery]);
 
   if (!authed) {
     return (
@@ -986,7 +1048,7 @@ export function App() {
               <IconLayers size={15} />
               <span className="nav-btn-text">{t(lang, "navCases")}</span>
             </span>
-            <span className="nav-count">{programs.length}</span>
+            <span className="nav-count">{cases.length}</span>
           </button>
 
           <button
@@ -1048,10 +1110,60 @@ export function App() {
           </button>
         </div>
 
-        {programs.length > 0 && (
+        {(sharedPrograms.length > 0 || cases.some((c) => c.program_id?.startsWith("solo-"))) && (
           <div className="nav-section nav-section-scroll">
             <div className="nav-label">{t(lang, "navActiveCases")}</div>
-            {programs.map((prog) => {
+            {(() => {
+              const soloList = cases.filter((c) => c.program_id?.startsWith("solo-"));
+              if (soloList.length === 0) return null;
+              return (
+                <div className="nav-tree-group">
+                  <div className="nav-tree-prog" style={{ cursor: "default" }}>
+                    <span className="nav-btn-main">
+                      <IconActivity size={13} className="muted" />
+                      <span className="nav-btn-text">
+                        {lang === "zh" ? "单点独立专项" : "Single-Point Cases"}
+                      </span>
+                    </span>
+                    <span className="nav-count">{soloList.length}</span>
+                  </div>
+                  <div className="nav-tree-children">
+                    {soloList.map((c) => {
+                      const running = activeMissionSet.has(c.case_id);
+                      return (
+                        <button
+                          key={c.case_id}
+                          type="button"
+                          className={`nav-btn nav-tree-case ${
+                            activeCaseId === c.case_id ? "active" : ""
+                          }`}
+                          onClick={() => {
+                            if (activeCaseId !== c.case_id) {
+                              setActiveCaseTab("exec");
+                            }
+                            setActiveProgramId(null);
+                            setActiveCaseId(c.case_id);
+                          }}
+                        >
+                          <span className="nav-btn-main">
+                            <span className={`pulse-dot ${running ? "live" : ""}`} />
+                            <span className="mono nav-btn-text" title={c.case_id}>
+                              {c.case_id}
+                            </span>
+                          </span>
+                          {c.pending_approvals_count > 0 ? (
+                            <span className="nav-count amber">{c.pending_approvals_count}</span>
+                          ) : (
+                            <span className="nav-count">r{c.revision}</span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })()}
+            {sharedPrograms.map((prog) => {
               const mounted = cases.filter((c) => c.program_id === prog.id);
               const isProgActive = !activeCaseId && activeProgramId === prog.id;
               return (
@@ -1160,7 +1272,7 @@ export function App() {
             key={activeCaseId}
             caseId={activeCaseId}
             providers={providers}
-            programs={programs}
+            programs={sharedPrograms}
             lang={lang}
             initialTab={activeCaseTab}
             focusFindingId={focusFindingId}
@@ -1200,7 +1312,7 @@ export function App() {
                 api.allFindings().then(setAllFindings).catch(() => {});
                 return;
               }
-              if (currentCase?.program_id) {
+              if (currentCase?.program_id && !currentCase.program_id.startsWith("solo-")) {
                 setActiveProgramTab("cases");
                 setActiveProgramId(currentCase.program_id);
               }
@@ -1368,7 +1480,7 @@ export function App() {
                     <div className="kpi-cell">
                       <div className="kpi-label">{t(lang, "statPrograms")}</div>
                       <div className="kpi-value">
-                        {overviewLoading && !overview ? "…" : programs.length}
+                        {overviewLoading && !overview ? "…" : sharedPrograms.length}
                       </div>
                     </div>
                     <div className="kpi-cell">
@@ -1418,26 +1530,153 @@ export function App() {
                         onChange={(e) => setCaseQuery(e.target.value)}
                       />
                     </div>
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      onClick={() => setPage("cases")}
-                    >
-                      <IconPlus size={14} />
-                      {t(lang, "openNewProgram")}
-                    </button>
+                    <div className="row" style={{ gap: 6 }}>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() => {
+                          setCreateWizardMode("single_case");
+                          setNewTargetKind("web_origin");
+                          setPage("cases");
+                        }}
+                      >
+                        <IconPlus size={14} />
+                        {lang === "zh" ? "新建单点 Web 测试" : "New Single-Point Test"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => {
+                          setCreateWizardMode("program");
+                          setNewTargetKind("organization");
+                          setPage("cases");
+                        }}
+                      >
+                        <IconLayers size={14} />
+                        {t(lang, "openNewProgram")}
+                      </button>
+                    </div>
                   </div>
 
                   {overviewLoading && !overview ? (
                     <div className="panel">
                       <div className="empty">{t(lang, "loadingPlatform")}</div>
                     </div>
-                  ) : groupedPrograms.length === 0 ? (
+                  ) : soloCasesFiltered.length === 0 && groupedPrograms.length === 0 ? (
                     <div className="panel">
                       <div className="empty">{t(lang, "noCasesYet")}</div>
                     </div>
                   ) : (
-                    groupedPrograms.map(({ prog, cases: mounted }) => (
+                    <>
+                      {soloCasesFiltered.length > 0 && (
+                        <div className="prog-card">
+                          <div className="prog-card-head">
+                            <div className="prog-card-title-group">
+                              <div className="prog-card-title" style={{ cursor: "default" }}>
+                                <IconActivity size={15} className="text-secondary" />
+                                <span>
+                                  {lang === "zh"
+                                    ? "单点 Web 专项测试（独立 Scope）"
+                                    : "Single-Point Web Assessments (Isolated Scope)"}
+                                </span>
+                                <span className="badge b-cyan mono">
+                                  {lang === "zh" ? "零跨案资产/凭证串入" : "Strict Scope Isolation"}
+                                </span>
+                                <span className="badge mono">{soloCasesFiltered.length} Cases</span>
+                              </div>
+                              <div className="prog-card-scope">
+                                {lang === "zh"
+                                  ? "每个单点案件拥有独立 Scope、独立凭证库与独立认知边界，互不混入其他案件资产"
+                                  : "Each single-point Case runs with isolated Scope, Vault, and cognitive memory"}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              onClick={() => {
+                                setCreateWizardMode("single_case");
+                                setNewTargetKind("web_origin");
+                                setPage("cases");
+                              }}
+                            >
+                              <IconPlus size={13} />
+                              {lang === "zh" ? "新建单点测试" : "New Single-Point Case"}
+                            </button>
+                          </div>
+                          <div className="table-wrap">
+                            <table className="compact-table">
+                              <thead>
+                                <tr>
+                                  <th>{t(lang, "colCase")}</th>
+                                  <th>{t(lang, "colFocus")}</th>
+                                  <th>{t(lang, "colObjective")}</th>
+                                  <th>{t(lang, "colPrimsGaps")}</th>
+                                  <th>{t(lang, "colFindings")}</th>
+                                  <th>{t(lang, "colAction")}</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {soloCasesFiltered.map((c) => {
+                                  const running = activeMissionSet.has(c.case_id);
+                                  const targetText =
+                                    (c.target_labels && c.target_labels.length > 0
+                                      ? c.target_labels
+                                      : c.target_keys
+                                    ).join(", ");
+                                  return (
+                                    <tr
+                                      key={c.case_id}
+                                      style={{ cursor: "pointer" }}
+                                      onClick={() => {
+                                        setActiveCaseTab("exec");
+                                        setActiveCaseId(c.case_id);
+                                      }}
+                                    >
+                                      <td className="td-nowrap">
+                                        <span className="row mono" style={{ gap: 6, flexWrap: "nowrap" }}>
+                                          <span className={`pulse-dot ${running ? "live" : ""}`} />
+                                          <strong>{c.case_id}</strong>
+                                          <span className="badge b-cyan" style={{ fontSize: 10.5 }}>
+                                            {lang === "zh" ? "单点独立 Scope" : "Isolated Scope"}
+                                          </span>
+                                        </span>
+                                      </td>
+                                      <td className="mono td-cmd text-secondary" style={{ maxWidth: 220 }}>
+                                        {targetText}
+                                      </td>
+                                      <td className="td-cmd">{c.objective}</td>
+                                      <td className="mono td-nowrap text-secondary">
+                                        {c.primitives_count}P / {c.open_gaps_count}G
+                                      </td>
+                                      <td className="td-nowrap">
+                                        <span
+                                          className={`badge ${
+                                            c.findings_verified > 0 ? "b-green" : "b-muted"
+                                          }`}
+                                        >
+                                          {c.findings_verified}/{c.findings_total}
+                                        </span>
+                                      </td>
+                                      <td className="td-nowrap">
+                                        <button
+                                          type="button"
+                                          className="btn btn-sm btn-danger"
+                                          title={t(lang, "delete")}
+                                          onClick={(e) => void handleDeleteCase(e, c.case_id)}
+                                        >
+                                          <IconTrash size={13} />
+                                          {t(lang, "delete")}
+                                        </button>
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+                      )}
+                      {groupedPrograms.map(({ prog, cases: mounted }) => (
                       <div key={prog.id} className="prog-card">
                         <div className="prog-card-head">
                           <div className="prog-card-title-group">
@@ -1519,6 +1758,11 @@ export function App() {
                                         <span className="row mono" style={{ gap: 6, flexWrap: "nowrap" }}>
                                           <span className={`pulse-dot ${running ? "live" : ""}`} />
                                           <strong>{c.case_id}</strong>
+                                          {c.isolate_case_scope && (
+                                            <span className="badge b-cyan" style={{ fontSize: 10.5 }}>
+                                              {lang === "zh" ? "单点独立 Scope" : "Isolated Scope"}
+                                            </span>
+                                          )}
                                         </span>
                                       </td>
                                       <td className="mono td-cmd text-secondary" style={{ maxWidth: 210 }}>
@@ -1556,7 +1800,8 @@ export function App() {
                           </div>
                         )}
                       </div>
-                    ))
+                    ))}
+                    </>
                   )}
                 </>
               )}
@@ -1565,8 +1810,90 @@ export function App() {
               {page === "cases" && (
                 <>
                   <div className="panel">
-                    <h3>{t(lang, "createProgramTitle")}</h3>
+                    <h3 className="row-between" style={{ flexWrap: "wrap", gap: 8 }}>
+                      <span>
+                        {createWizardMode === "single_case"
+                          ? lang === "zh"
+                            ? "新建单点 Web 专项测试（独立 Scope）"
+                            : "New Single-Point Web Assessment (Isolated Scope)"
+                          : t(lang, "createProgramTitle")}
+                      </span>
+                      <div className="seg-control" role="group">
+                        <button
+                          type="button"
+                          className={`seg-btn ${createWizardMode === "single_case" ? "active" : ""}`}
+                          onClick={() => {
+                            setCreateWizardMode("single_case");
+                            if (
+                              newTargetKind === "organization" ||
+                              newTargetKind === "domain_wildcard"
+                            ) {
+                              setNewTargetKind("web_origin");
+                            }
+                          }}
+                        >
+                          {lang === "zh"
+                            ? "单点 Web 专项测试（独立 Scope）"
+                            : "Single-Point Web Test (Isolated)"}
+                        </button>
+                        <button
+                          type="button"
+                          className={`seg-btn ${createWizardMode === "program" ? "active" : ""}`}
+                          onClick={() => {
+                            setCreateWizardMode("program");
+                          }}
+                        >
+                          {lang === "zh"
+                            ? "资产项目 / SRC 多目标模式"
+                            : "Asset Program / Multi-Target SRC"}
+                        </button>
+                      </div>
+                    </h3>
                     <form onSubmit={handleCreateProgram}>
+                      {createWizardMode === "single_case" ? (
+                        <div
+                          style={{
+                            display: "grid",
+                            gridTemplateColumns: "210px 1fr 140px",
+                            gap: 10,
+                            marginBottom: 8,
+                          }}
+                        >
+                          <div className="form-field">
+                            <label>{lang === "zh" ? "案件 ID（可选）" : "Case ID (optional)"}</label>
+                            <input
+                              className="input mono"
+                              value={singleCaseId}
+                              onChange={(e) => setSingleCaseId(e.target.value)}
+                              placeholder="web-app-audit-1"
+                            />
+                          </div>
+                          <div className="form-field">
+                            <label>{lang === "zh" ? "测试目标说明（可选）" : "Assessment Objective (optional)"}</label>
+                            <input
+                              className="input"
+                              value={singleCaseObj}
+                              onChange={(e) => setSingleCaseObj(e.target.value)}
+                              placeholder={
+                                lang === "zh"
+                                  ? "留空自动生成单点独立 Scope 全量安全测试目标（绝不混入其他案件资产与凭证）…"
+                                  : "Leave blank to auto-generate isolated single-point assessment objective…"
+                              }
+                            />
+                          </div>
+                          <div className="form-field">
+                            <label>{lang === "zh" ? "并发 Worker" : "Workers"}</label>
+                            <input
+                              className="input mono"
+                              type="number"
+                              min={1}
+                              max={8}
+                              value={singleCaseWorkers}
+                              onChange={(e) => setSingleCaseWorkers(Number(e.target.value) || 2)}
+                            />
+                          </div>
+                        </div>
+                      ) : (
                       <div
                         style={{
                           display: "grid",
@@ -1606,6 +1933,7 @@ export function App() {
                           />
                         </div>
                       </div>
+                      )}
 
                       <div className="target-add-row" style={{ alignItems: "flex-end", marginBottom: 10 }}>
                         <div className="form-field" style={{ flex: "0 0 235px", marginBottom: 0 }}>
@@ -1740,11 +2068,19 @@ export function App() {
                       </div>
 
                       <div className="row" style={{ marginTop: 12, marginBottom: 12, gap: 18 }}>
-                        <Switch
-                          checked={newAutoPromote}
-                          onChange={setNewAutoPromote}
-                          label={t(lang, "autoPromoteAssetsLabel")}
-                        />
+                        {createWizardMode === "program" ? (
+                          <Switch
+                            checked={newAutoPromote}
+                            onChange={setNewAutoPromote}
+                            label={t(lang, "autoPromoteAssetsLabel")}
+                          />
+                        ) : (
+                          <span className="badge b-cyan mono">
+                            {lang === "zh"
+                              ? "已启用单点独立 Scope（不合并其他 Case 目标 / 凭证 / 图谱，关闭 OSINT 自动扩域）"
+                              : "Isolated Single-Point Scope enabled (no cross-Case Scope/Vault bleed)"}
+                          </span>
+                        )}
                         <Switch
                           checked={newIgnoreRisk}
                           onChange={setNewIgnoreRisk}
@@ -1754,17 +2090,21 @@ export function App() {
                       </div>
 
                       <button className="btn btn-primary" type="submit">
-                        {t(lang, "createAndOpenProgram")}
+                        {createWizardMode === "single_case"
+                          ? lang === "zh"
+                            ? "创建并进入单点作战台"
+                            : "Create & Enter Single-Point Workbench"
+                          : t(lang, "createAndOpenProgram")}
                         <IconChevronRight size={14} />
                       </button>
                     </form>
                   </div>
 
-                  {programs.length > 0 && (
+                  {sharedPrograms.length > 0 && (
                     <div className="panel">
                       <h3>
                         <span>
-                          {t(lang, "navCases")} ({programs.length})
+                          {t(lang, "navCases")} ({sharedPrograms.length})
                         </span>
                       </h3>
                       <div className="table-wrap">
@@ -1780,7 +2120,7 @@ export function App() {
                             </tr>
                           </thead>
                           <tbody>
-                            {programs.map((p) => (
+                            {sharedPrograms.map((p) => (
                               <tr
                                 key={p.id}
                                 style={{ cursor: "pointer" }}

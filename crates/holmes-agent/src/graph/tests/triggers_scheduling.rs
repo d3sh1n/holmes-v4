@@ -383,9 +383,9 @@ fn issue_101_slice4_pure_trigger_predicates_matrix_e0_to_e6() {
             title: "High priority unrelated".into(),
             description: "Unrelated origin".into(),
             target: Some("https://other.example.com".into()),
-            kind: IntentKind::Explore,
+            kind: IntentKind::DeepDive,
             status: IntentStatus::Open,
-            priority: 85,
+            priority: 160,
             ..Intent::default()
         },
     );
@@ -398,7 +398,7 @@ fn issue_101_slice4_pure_trigger_predicates_matrix_e0_to_e6() {
             target: Some("https://sticky.example.com".into()),
             kind: IntentKind::Chain,
             status: IntentStatus::Open,
-            priority: 65,
+            priority: 120,
             parent_intent_id: Some("int-sticky-root".into()),
             ..Intent::default()
         },
@@ -553,6 +553,9 @@ fn issue_101_slice4_pure_trigger_predicates_matrix_e0_to_e6() {
         repair_hint: Some("use LIVE_TOKEN".into()),
         artifact_hashes: BTreeSet::new(),
         verified_at_ms: idx as u64,
+        max_severity: None,
+        claim_hash: None,
+        expired: false,
     };
     f_rep.verifications.push(mk_repair_receipt(1));
     st_e4.findings.insert("f-rep".into(), f_rep);
@@ -588,7 +591,9 @@ fn issue_101_slice4_pure_trigger_predicates_matrix_e0_to_e6() {
         "NeedsRepair >= 2 cap must suppress further E4 repairs"
     );
 
-    // Same-origin >= 3 unmerged Candidate flood trigger + deduplication via last_urgent_origin_sets
+    // v4.2.2 P3.1: Same-origin >= 3 unmerged Candidate flood does NOT hijack runtime `E4`
+    // (which runs exclusively Single-Finding Spec-Repair on `NeedsRepair`); full consolidation
+    // defers cleanly to quiescent `E6` (including reserved slot 6 before `E8`).
     st_e4.findings.insert(
         "f-flood-1".into(),
         sample_finding("f-flood-1", "https://flood.example.com/a", "A", 4),
@@ -602,26 +607,14 @@ fn issue_101_slice4_pure_trigger_predicates_matrix_e0_to_e6() {
         "f-flood-3".into(),
         sample_finding("f-flood-3", "https://flood.example.com/c", "C", 6),
     );
-    let flood_plan =
-        evaluate_e4_urgent_micro_curator(&st_e4, true, &inflight_idle, &cur_e4).unwrap();
-    let expected_set = BTreeSet::from([
-        "f-flood-1".to_string(),
-        "f-flood-2".to_string(),
-        "f-flood-3".to_string(),
-    ]);
-    assert_eq!(flood_plan.target_ids, expected_set);
-    assert_eq!(
-        flood_plan
-            .triggered_origins
-            .get("https://flood.example.com"),
-        Some(&expected_set)
-    );
-    cur_e4
-        .last_urgent_origin_sets
-        .insert("https://flood.example.com".into(), expected_set);
     assert!(
         evaluate_e4_urgent_micro_curator(&st_e4, true, &inflight_idle, &cur_e4).is_none(),
-        "matching last_urgent_origin_sets must deduplicate E4 origin flood"
+        "v4.2.2 P3.1: runtime E4 must NOT fire full Curator on >= 3 same-origin candidates"
+    );
+    assert_eq!(
+        evaluate_e6_drain_auto_curator(&st_e4, true, &inflight_idle, &cur_e4),
+        Some(6),
+        "quiescent E6 must trigger consolidation once queue is idle"
     );
 
     // --- E5: IdleAdvanceRev vs WaitCooldown vs FireNow (starvation / op directive) + backpressure ---
@@ -1215,6 +1208,9 @@ async fn stage2_e3_verifier_retries_once_on_transient_inconclusive_and_e4_escala
             repair_hint: None,
             artifact_hashes: BTreeSet::new(),
             verified_at_ms: idx as u64,
+            max_severity: None,
+            claim_hash: None,
+            expired: false,
         });
     }
     assert!(f_exh.has_exhausted_inconclusive_retries());

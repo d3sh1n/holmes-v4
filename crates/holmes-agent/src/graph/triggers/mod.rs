@@ -6,17 +6,23 @@
 mod architect;
 mod completion_triage;
 mod seed_lead;
-mod verify_curate;
+pub(crate) mod verify_curate;
 mod worker_claim;
 
 pub use architect::{
-    collect_recon_fanout_triggers, detect_active_architect_milestone,
-    evaluate_e5_strategist_schedule, evaluate_e5_strategist_wakeup,
-    evaluate_e7_estate_delta_project, has_actionable_breakthrough, has_semantic_estate_delta,
-    is_architect_capability_unlock_ready, is_architect_module_batch_drained,
-    is_information_scarcity_pivot_ready, is_initial_phase1_recon_intent, is_recon_intent_settled,
-    is_semantic_estate_event, settled_module_map_count, should_suppress_strategist_wakeup,
+    MAX_E75_CHAIN_INTENTS_PER_CASE, MAX_E75_MECH_INTENTS_PER_CASE, PlannerCapacitySnapshot,
+    collect_recon_fanout_triggers, compute_planner_capacity_snapshot,
+    detect_active_architect_milestone, evaluate_e5_strategist_schedule,
+    evaluate_e5_strategist_wakeup, evaluate_e7_estate_delta_project,
+    evaluate_e7_projection_delta_sync, has_actionable_breakthrough, has_projection_sqlite_delta,
+    has_semantic_estate_delta, is_architect_capability_unlock_ready,
+    is_architect_capability_unlock_ready_at, is_architect_module_batch_drained,
+    is_information_scarcity_pivot_ready, is_initial_phase1_recon_intent,
+    is_projection_sqlite_event, is_recon_intent_settled, is_semantic_estate_event,
+    plan_e75_estate_chain_synthesis, run_e75_estate_chain_synthesizer, settled_module_map_count,
+    should_suppress_strategist_wakeup,
 };
+pub(crate) use completion_triage::infer_lead_risk_area;
 pub use completion_triage::{
     evaluate_e8_completion_gate, evaluate_e8_completion_gate_with_options,
     plan_post_worker_anomaly_triage,
@@ -26,16 +32,20 @@ pub use seed_lead::{
     evaluate_e0_origin_baseline_seed_with_options, evaluate_e1_lead_checkpoint_wakeup,
 };
 pub use verify_curate::{
-    UrgentCuratorTargets, collect_urgent_micro_curator_targets, evaluate_e3_pending_verification,
-    evaluate_e4_urgent_micro_curator, evaluate_e6_drain_auto_curator,
+    ACTIVE_VERIFIED_MERGE_COOLDOWN_MS, MAX_SPEC_REPAIR_BATCH_TARGETS,
+    MAX_SPEC_REPAIR_CONSECUTIVE_ERRORS, SPEC_REPAIR_ERROR_BACKOFF_MS, UrgentCuratorTargets,
+    collect_urgent_micro_curator_targets, collect_urgent_spec_repair_targets,
+    evaluate_e3_pending_verification, evaluate_e4_urgent_micro_curator,
+    evaluate_e6_active_verified_merge_curator, evaluate_e6_drain_auto_curator,
     finding_has_urgent_needs_repair_with_hint, inconclusive_receipt_count_for_spec,
     max_case_finding_or_instance_rev, should_trigger_auto_curator,
     total_finding_verification_receipts, verifier_dispatch_token,
 };
 pub use worker_claim::{
-    evaluate_e2_swarm_claims, evaluate_e2_worker_claims, evaluate_e2_worker_intent_claim,
-    extract_intent_lease_origins, has_starved_claimable_intent, is_session_mutating_intent,
-    max_concurrent_deep_strikes,
+    TacticalConcurrencyLane, VoiConcurrencyCaps, classify_intent_concurrency_lane,
+    compute_voi_concurrency_caps, evaluate_e2_swarm_claims, evaluate_e2_worker_claims,
+    evaluate_e2_worker_intent_claim, extract_intent_lease_origins, has_starved_claimable_intent,
+    is_session_mutating_intent, max_concurrent_deep_strikes,
 };
 
 use holmes_kernel::Intent;

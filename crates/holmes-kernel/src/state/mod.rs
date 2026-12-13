@@ -10,6 +10,7 @@
 //! are validated for structural integrity only and never impose bureaucratic ceremony.
 
 mod apply;
+mod clock;
 mod leads;
 mod penetration;
 mod scheduler;
@@ -21,20 +22,37 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
+use crate::attempt::{
+    Attempt, AttemptOutcome, AttemptStatus, AttributionConfidence, CoverageEvidenceLevel,
+    EvidenceLink, EvidenceRelation, EvidenceSubject,
+};
+use crate::capability::{CapabilityContract, CrossOriginTrustEdge, PrerequisiteSet};
 use crate::cognition::{
     AnomalyLead, BlockedEdge, CognitionNote, DeadEnd, Gap, Goal, Hypothesis,
-    ImplementationAssumption, Intent, Invariant, Primitive, ProductModel, VersionedObject,
+    ImplementationAssumption, Intent, IntentStatus, Invariant, Primitive, ProductModel,
+    SettlementVerdict, VersionedObject,
 };
+use crate::dataflow::ParameterDataflowGraph;
 use crate::events::LedgerEntry;
 use crate::mind_palace::EpisodicCard;
 use crate::model::{
     ApprovalRequest, ArtifactMeta, BoundaryPolicy, CaseOperationalState, ChatMessage,
     CrystallizedTool, DiscoveredAsset, DomainFixtureBag, EndpointCoverageNode, EndpointObservation,
-    ExecutionRecord, Finding, FiveDimOperationKey, OperationPenetrationRecord,
-    OriginEnvelopeCalibration, OriginFaultSignature, OuterGateEquivalenceClass, RiskCoverageEntry,
-    TargetSpec,
+    EndpointSignal, ExecutionRecord, Finding, FindingStatus, FiveDimOperationKey, OobCanaryRecord,
+    OperationPenetrationRecord, OriginEnvelopeCalibration, OriginFaultSignature,
+    OriginProtocolExtractors, OuterGateEquivalenceClass, PenetrationDepth, RequiredAxis,
+    RiskCoverageEntry, RiskCoverageOutcome, TargetSpec, VerificationOutcome,
+    endpoint_path_template, is_static_asset_path, normalize_web_origin_url,
+};
+use crate::wire_plan::{
+    DifferentialExperimentRecord, PendingMicroCritic, WirePlanExecution, WirePlanSpec,
+};
+use crate::workflow_state::{
+    ObservedEntityStateSnapshot, WorkflowStateGraph, WorkflowTransitionCoverageEntry,
 };
 
+pub use clock::{MAX_SUSPENDED_INTERVALS, RuntimeActiveClock};
+pub use scheduler::clamp_campaign_role_intent_priority;
 pub use settlement::dead_end_matches_intent;
 
 /// Program display names kept on one Case. A program renamed more often than this keeps only
@@ -184,6 +202,10 @@ pub struct CaseState {
     pub credential_epoch: u64,
     #[serde(default, skip_serializing)]
     pub last_operator_action_revision: u64,
+    /// Monotonic revision watermark updated ONLY when `A7` structured recon state changes
+    /// (`CognitionNoteRecorded`, `CognitionNotesBatchRecorded`, or wire expiration of a live `note-env-*`).
+    #[serde(default, skip_serializing)]
+    pub last_recon_mutated_revision: u64,
     #[serde(default, skip_serializing)]
     pub unauth_gate_candidates: BTreeMap<(String, u16, String), BTreeSet<FiveDimOperationKey>>,
     #[serde(default, skip_serializing)]
@@ -192,8 +214,58 @@ pub struct CaseState {
     // --- Holmes v4.2 Stage 2: Per-Origin Business-Code Envelope Calibration ---
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub origin_envelope_calibrations: BTreeMap<String, OriginEnvelopeCalibration>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub origin_protocol_extractors: BTreeMap<String, OriginProtocolExtractors>,
     #[serde(default, skip_serializing)]
     pub pending_login_codes: BTreeMap<String, BTreeSet<String>>,
+
+    // --- Cognitive Architecture Optimization (`WP1`, `WP5`, `WP6`, `WP9` B2b) ---
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub attempts: BTreeMap<String, Attempt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_links: Vec<EvidenceLink>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub oob_canaries: BTreeMap<String, OobCanaryRecord>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub wire_plan_executions: BTreeMap<String, WirePlanExecution>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub crystallized_wire_plans: BTreeMap<String, WirePlanSpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub differential_experiments: BTreeMap<String, DifferentialExperimentRecord>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_micro_critics: BTreeMap<String, PendingMicroCritic>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub finding_preflight_receipts: BTreeMap<String, Vec<crate::model::VerificationReceipt>>,
+    #[serde(default)]
+    pub parameter_dataflow: ParameterDataflowGraph,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub workflow_state_graphs: BTreeMap<String, WorkflowStateGraph>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub workflow_transition_coverage: BTreeMap<String, WorkflowTransitionCoverageEntry>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub entity_state_snapshots: BTreeMap<String, ObservedEntityStateSnapshot>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub capability_contracts: BTreeMap<String, CapabilityContract>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gap_prerequisites: BTreeMap<String, PrerequisiteSet>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub surface_prerequisites: BTreeMap<String, PrerequisiteSet>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cross_origin_trust_edges: BTreeMap<String, CrossOriginTrustEdge>,
+
+    // --- Deterministic In-Memory Secondary Indices (Symmetric #[serde(skip)]) ---
+    #[serde(skip)]
+    pub executions_by_attempt: BTreeMap<String, Vec<String>>,
+    #[serde(skip)]
+    pub attempts_by_intent: BTreeMap<String, Vec<String>>,
+    #[serde(skip)]
+    pub evidence_by_subject: BTreeMap<String, Vec<usize>>,
+    #[serde(skip)]
+    pub evidence_by_artifact: BTreeMap<String, Vec<usize>>,
+
+    // --- Holmes v4.2.2 P3.3: Effective Active Elapsed Clock (Symmetric #[serde(skip)]) ---
+    #[serde(skip)]
+    pub active_clock: RuntimeActiveClock,
 }
 
 impl Default for CaseState {
@@ -258,10 +330,33 @@ impl Default for CaseState {
             blocked_edges: BTreeMap::new(),
             credential_epoch: 0,
             last_operator_action_revision: 0,
+            last_recon_mutated_revision: 0,
             unauth_gate_candidates: BTreeMap::new(),
             origin_5xx_skeletons: BTreeMap::new(),
             origin_envelope_calibrations: BTreeMap::new(),
+            origin_protocol_extractors: BTreeMap::new(),
             pending_login_codes: BTreeMap::new(),
+            attempts: BTreeMap::new(),
+            evidence_links: Vec::new(),
+            oob_canaries: BTreeMap::new(),
+            wire_plan_executions: BTreeMap::new(),
+            crystallized_wire_plans: BTreeMap::new(),
+            differential_experiments: BTreeMap::new(),
+            pending_micro_critics: BTreeMap::new(),
+            finding_preflight_receipts: BTreeMap::new(),
+            parameter_dataflow: ParameterDataflowGraph::default(),
+            workflow_state_graphs: BTreeMap::new(),
+            workflow_transition_coverage: BTreeMap::new(),
+            entity_state_snapshots: BTreeMap::new(),
+            capability_contracts: BTreeMap::new(),
+            gap_prerequisites: BTreeMap::new(),
+            surface_prerequisites: BTreeMap::new(),
+            cross_origin_trust_edges: BTreeMap::new(),
+            executions_by_attempt: BTreeMap::new(),
+            attempts_by_intent: BTreeMap::new(),
+            evidence_by_subject: BTreeMap::new(),
+            evidence_by_artifact: BTreeMap::new(),
+            active_clock: RuntimeActiveClock::default(),
         }
     }
 }
@@ -288,5 +383,747 @@ impl CaseState {
         raw_line: Option<&str>,
     ) -> Result<()> {
         self.apply_inner(entry, true, raw_line)
+    }
+
+    /// Return recorded `Attempt`s for `intent_id` plus a deterministic synthesized
+    /// `legacy-attempt-<intent_id>-1` (`attribution_confidence = Inferred`) whenever legacy
+    /// `attempt_id == None` executions exist for that intent (`10.1 #1-#2`).
+    pub fn effective_attempts_for_intent(&self, intent_id: &str) -> Vec<Attempt> {
+        let mut out: Vec<Attempt> = Vec::new();
+        let legacy_execs: Vec<&ExecutionRecord> = self
+            .executions
+            .values()
+            .filter(|rec| rec.intent_id.as_deref() == Some(intent_id) && rec.attempt_id.is_none())
+            .collect();
+        if !legacy_execs.is_empty() {
+            let first = legacy_execs[0];
+            let started_at_ms = legacy_execs
+                .iter()
+                .map(|r| r.started_at_ms)
+                .min()
+                .unwrap_or(0);
+            let max_finish = legacy_execs
+                .iter()
+                .map(|r| r.finished_at_ms.unwrap_or(r.started_at_ms))
+                .max()
+                .unwrap_or(started_at_ms);
+            let intent_opt = self.intents.get(intent_id);
+            let (status, outcome, finished_at_ms) = match intent_opt.map(|i| i.status) {
+                Some(IntentStatus::Completed | IntentStatus::Merged) => (
+                    AttemptStatus::Succeeded,
+                    Some(AttemptOutcome::Completed),
+                    Some(max_finish),
+                ),
+                Some(IntentStatus::Parked) => (
+                    AttemptStatus::Succeeded,
+                    Some(AttemptOutcome::Parked),
+                    Some(max_finish),
+                ),
+                Some(IntentStatus::Exhausted) => (
+                    AttemptStatus::Succeeded,
+                    Some(AttemptOutcome::Exhausted),
+                    Some(max_finish),
+                ),
+                Some(IntentStatus::Claimed) => (AttemptStatus::Running, None, None),
+                _ => (
+                    AttemptStatus::OutcomeUnknown,
+                    Some(AttemptOutcome::OutcomeUnknown),
+                    Some(max_finish),
+                ),
+            };
+            let worker_id = if !first.actor_id.trim().is_empty() {
+                first.actor_id.clone()
+            } else {
+                intent_opt
+                    .and_then(|i| i.claimed_by.clone())
+                    .unwrap_or_else(|| "legacy".to_string())
+            };
+            out.push(Attempt {
+                id: format!("legacy-attempt-{intent_id}-1"),
+                intent_id: intent_id.to_string(),
+                hypothesis_id: intent_opt.and_then(|i| i.hypothesis_id.clone()),
+                parent_attempt_id: None,
+                worker_id,
+                actor: first.actor,
+                model_route: "legacy".to_string(),
+                provider_id: None,
+                prompt_snapshot_hash: None,
+                tool_snapshot_hash: None,
+                started_at_ms,
+                finished_at_ms,
+                status,
+                turn_budget: 0,
+                token_budget: None,
+                tokens_used: Default::default(),
+                tool_call_count: legacy_execs.len() as u32,
+                lineage_capsule_hash: None,
+                outcome,
+                mounted_card_ids: BTreeSet::new(),
+                explicitly_cited_card_ids: BTreeSet::new(),
+                attribution_confidence: AttributionConfidence::Inferred,
+                updated_at_revision: intent_opt
+                    .map(|i| i.updated_at_revision)
+                    .unwrap_or(self.revision),
+            });
+        }
+
+        if let Some(ids) = self.attempts_by_intent.get(intent_id) {
+            for aid in ids {
+                if let Some(att) = self.attempts.get(aid) {
+                    out.push(att.clone());
+                }
+            }
+        } else {
+            let mut recorded: Vec<Attempt> = self
+                .attempts
+                .values()
+                .filter(|a| a.intent_id == intent_id)
+                .cloned()
+                .collect();
+            recorded.sort_by(|a, b| {
+                a.started_at_ms
+                    .cmp(&b.started_at_ms)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            out.extend(recorded);
+        }
+        out
+    }
+
+    /// Unified deterministic query over `endpoints`, `penetration_ledger`, `risk_coverage`,
+    /// `findings`, `intents`, and `evidence_links` (`8.3`, `13.2 #3`).
+    pub fn evaluate_surface_coverage_level(
+        &self,
+        origin: &str,
+        path_template: &str,
+        method: &str,
+        operation: &str,
+        risk_area: Option<&str>,
+    ) -> CoverageEvidenceLevel {
+        let norm_origin =
+            normalize_web_origin_url(origin).unwrap_or_else(|| origin.trim().to_string());
+        let pt_trimmed = path_template.trim();
+        let pt_owned = if pt_trimmed.is_empty() {
+            "/".to_string()
+        } else if pt_trimmed.contains('{') {
+            pt_trimmed.to_string()
+        } else {
+            endpoint_path_template(pt_trimmed)
+        };
+        let pt = pt_owned.as_str();
+        let m_up = method.trim().to_ascii_uppercase();
+        let norm_op = if EndpointObservation::is_default_operation(operation) {
+            EndpointObservation::DEFAULT_OPERATION.to_string()
+        } else {
+            operation.trim().to_string()
+        };
+        let norm_area = risk_area.and_then(|ra| {
+            let t = ra.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(
+                    crate::model::normalize_risk_area(t)
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| t.to_ascii_lowercase()),
+                )
+            }
+        });
+
+        if is_static_asset_path(pt)
+            && matches!(m_up.as_str(), "GET" | "HEAD" | "OPTIONS" | "*" | "")
+        {
+            return CoverageEvidenceLevel::NotApplicable;
+        }
+
+        let surface_matches = |raw_sk: &str| -> bool {
+            let trimmed = raw_sk.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            let (without_op, sk_op) = if let Some(rest) = trimmed.strip_suffix(']')
+                && let Some((head, op_part)) = rest.rsplit_once(" [")
+            {
+                (head.trim(), Some(op_part.trim()))
+            } else {
+                (trimmed, None)
+            };
+            if let Some(op_s) = sk_op
+                && norm_op != EndpointObservation::DEFAULT_OPERATION
+                && !op_s.eq_ignore_ascii_case(&norm_op)
+            {
+                return false;
+            }
+            let (sk_method, url_or_path) = match without_op.split_once(' ') {
+                Some((m_tok, rest))
+                    if matches!(
+                        m_tok.trim().to_ascii_uppercase().as_str(),
+                        "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "*"
+                    ) =>
+                {
+                    (Some(m_tok.trim().to_ascii_uppercase()), rest.trim())
+                }
+                _ => (None, without_op),
+            };
+            if let Some(ref sm) = sk_method
+                && sm != "*"
+                && !m_up.is_empty()
+                && m_up != "*"
+                && sm != &m_up
+            {
+                return false;
+            }
+            if url_or_path.starts_with("http://") || url_or_path.starts_with("https://") {
+                let Some(sk_orig) = normalize_web_origin_url(url_or_path) else {
+                    return false;
+                };
+                if !sk_orig.eq_ignore_ascii_case(&norm_origin) {
+                    return false;
+                }
+                let Ok(parsed) = url::Url::parse(url_or_path) else {
+                    return false;
+                };
+                let sk_pt = endpoint_path_template(parsed.path());
+                let sk_pt = if sk_pt.is_empty() {
+                    "/"
+                } else {
+                    sk_pt.as_str()
+                };
+                sk_pt == pt || parsed.path() == pt
+            } else if url_or_path.starts_with('/') {
+                let before_q = url_or_path.split('?').next().unwrap_or(url_or_path);
+                endpoint_path_template(before_q) == pt || before_q == pt
+            } else {
+                false
+            }
+        };
+
+        let area_matches = |cand_area: &str| -> bool {
+            let Some(ref want) = norm_area else {
+                return true;
+            };
+            let norm_cand = crate::model::normalize_risk_area(cand_area)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| cand_area.trim().to_ascii_lowercase());
+            &norm_cand == want
+        };
+
+        let mut saw_not_applicable = false;
+        let mut saw_needs_follow_up = false;
+        let mut has_valid_ruled_out = false;
+        let mut has_differentiated = false;
+        let mut baseline_withdrawn = false;
+
+        // 1. Inspect active Findings covering this surface.
+        for f in self.findings.values() {
+            if f.status == FindingStatus::Rejected {
+                continue;
+            }
+            if let Some(ref want) = norm_area
+                && !f.class.matches_risk_area(want)
+            {
+                continue;
+            }
+            let covers_surface = f
+                .covered_concrete_operation_surfaces()
+                .iter()
+                .any(|s| surface_matches(s))
+                || surface_matches(&f.target);
+            if !covers_surface {
+                continue;
+            }
+            if f.status == FindingStatus::Candidate
+                && let Some(last) = f.verifications.last()
+                && f.receipt_matches_current_contract(last)
+                && last.outcome == VerificationOutcome::PendingAsyncOob
+            {
+                return CoverageEvidenceLevel::Inconclusive;
+            }
+            has_differentiated = true;
+        }
+
+        // 2. Inspect `risk_coverage` entries for `(surface, risk_area)`.
+        for entry in self.risk_coverage.values() {
+            if !surface_matches(&entry.surface_key) || !area_matches(&entry.risk_area) {
+                continue;
+            }
+            match entry.outcome {
+                RiskCoverageOutcome::NotApplicable => {
+                    saw_not_applicable = true;
+                }
+                RiskCoverageOutcome::NeedsFollowUp => {
+                    saw_needs_follow_up = true;
+                }
+                RiskCoverageOutcome::Reported => {
+                    if let Some(ref fid) = entry.finding_id
+                        && let Some(f) = self.findings.get(fid)
+                        && f.status != FindingStatus::Rejected
+                    {
+                        if f.status == FindingStatus::Candidate
+                            && f.verifications.last().is_some_and(|last| {
+                                f.receipt_matches_current_contract(last)
+                                    && last.outcome == VerificationOutcome::PendingAsyncOob
+                            })
+                        {
+                            return CoverageEvidenceLevel::Inconclusive;
+                        }
+                        has_differentiated = true;
+                    }
+                }
+                RiskCoverageOutcome::RuledOut | RiskCoverageOutcome::NoIssueObserved => {
+                    let mut owner_ok = true;
+                    if let Some(ref oh) = entry.owner_control_artifact_hash
+                        && let Some(obs) = self.resolve_observation_by_artifact(oh)
+                        && !self.is_obs_strict_physical_business_success(&obs)
+                    {
+                        owner_ok = false;
+                        baseline_withdrawn = true;
+                    }
+                    if owner_ok && !entry.artifact_hashes.is_empty() {
+                        let any_valid_wire = entry.artifact_hashes.iter().any(|h| {
+                            self.resolve_observation_by_artifact(h).is_some_and(|obs| {
+                                obs.on_wire
+                                    && !self.is_obs_default_outer_gate_block(&obs)
+                                    && (obs.status.is_some_and(|s| !(200..300).contains(&s))
+                                        || self.is_obs_default_business_success(&obs)
+                                        || entry.owner_control_artifact_hash.is_some())
+                            })
+                        });
+                        if !any_valid_wire
+                            && entry.artifact_hashes.iter().any(|h| {
+                                self.resolve_observation_by_artifact(h).is_some_and(|obs| {
+                                    obs.on_wire
+                                        && obs.status.is_some_and(|s| (200..300).contains(&s))
+                                        && !self.is_obs_default_business_success(&obs)
+                                })
+                            })
+                        {
+                            owner_ok = false;
+                            baseline_withdrawn = true;
+                        }
+                    }
+                    if owner_ok {
+                        if entry.outcome == RiskCoverageOutcome::RuledOut
+                            || entry.owner_control_artifact_hash.is_some()
+                        {
+                            has_valid_ruled_out = true;
+                        } else {
+                            has_differentiated = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if saw_needs_follow_up {
+            return CoverageEvidenceLevel::Inconclusive;
+        }
+        if saw_not_applicable && !has_valid_ruled_out && !has_differentiated {
+            return CoverageEvidenceLevel::NotApplicable;
+        }
+
+        // 3. Inspect `SettlementVerdict` on settled intents targeting this surface.
+        let mut latest_opaque_rev: Option<u64> = None;
+        let mut latest_settled_rev: Option<u64> = None;
+        for intent in self.intents.values() {
+            if !matches!(
+                intent.status,
+                IntentStatus::Completed | IntentStatus::Exhausted | IntentStatus::Merged
+            ) {
+                continue;
+            }
+            if norm_area.is_some()
+                && let Some(ref ira) = intent.risk_area
+                && !area_matches(ira)
+            {
+                continue;
+            }
+            let target_matches = intent.target.as_deref().is_some_and(&surface_matches)
+                || intent.domain_cell.as_deref().is_some_and(&surface_matches);
+            match &intent.settlement_verdict {
+                Some(SettlementVerdict::Narrowed {
+                    guard_evidence_hashes,
+                    owner_control_artifact_hash,
+                    ..
+                }) => {
+                    let hash_matches = guard_evidence_hashes.iter().any(|h| {
+                        self.resolve_observation_by_artifact(h).is_some_and(|obs| {
+                            let oo = normalize_web_origin_url(&obs.origin)
+                                .unwrap_or_else(|| obs.origin.trim().to_string());
+                            oo.eq_ignore_ascii_case(&norm_origin)
+                                && obs.path_template == pt
+                                && (m_up == "*" || obs.method.eq_ignore_ascii_case(&m_up))
+                                && (norm_op == "*"
+                                    || obs.effective_operation().eq_ignore_ascii_case(&norm_op))
+                        })
+                    });
+                    if target_matches || hash_matches {
+                        let owner_valid = owner_control_artifact_hash.as_ref().is_none_or(|oh| {
+                            self.resolve_observation_by_artifact(oh).is_none_or(|obs| {
+                                self.is_obs_strict_physical_business_success(&obs)
+                            })
+                        });
+                        if owner_valid {
+                            if norm_area.is_none()
+                                || intent.risk_area.as_deref().is_some_and(&area_matches)
+                            {
+                                has_valid_ruled_out = true;
+                            } else {
+                                has_differentiated = true;
+                            }
+                            latest_settled_rev =
+                                Some(latest_settled_rev.map_or(intent.updated_at_revision, |r| {
+                                    r.max(intent.updated_at_revision)
+                                }));
+                        } else {
+                            baseline_withdrawn = true;
+                        }
+                    }
+                }
+                Some(SettlementVerdict::Broken { .. }) if target_matches => {
+                    has_differentiated = true;
+                    latest_settled_rev =
+                        Some(latest_settled_rev.map_or(intent.updated_at_revision, |r| {
+                            r.max(intent.updated_at_revision)
+                        }));
+                }
+                Some(SettlementVerdict::Opaque { raw_hashes, .. }) => {
+                    let hash_matches = raw_hashes.iter().any(|h| {
+                        self.resolve_observation_by_artifact(h).is_some_and(|obs| {
+                            let oo = normalize_web_origin_url(&obs.origin)
+                                .unwrap_or_else(|| obs.origin.trim().to_string());
+                            oo.eq_ignore_ascii_case(&norm_origin)
+                                && obs.path_template == pt
+                                && (m_up == "*" || obs.method.eq_ignore_ascii_case(&m_up))
+                                && (norm_op == "*"
+                                    || obs.effective_operation().eq_ignore_ascii_case(&norm_op))
+                        })
+                    });
+                    if target_matches || hash_matches {
+                        latest_opaque_rev =
+                            Some(latest_opaque_rev.map_or(intent.updated_at_revision, |r| {
+                                r.max(intent.updated_at_revision)
+                            }));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 4. Inspect `EvidenceLink`s referencing `CoverageCell` on this surface.
+        let mut cell_relations: BTreeSet<EvidenceRelation> = BTreeSet::new();
+        for link in &self.evidence_links {
+            if let EvidenceSubject::CoverageCell { key } = &link.subject {
+                let cell_surface = key.split('#').next().unwrap_or(key);
+                let cell_area = key.split_once('#').map(|(_, a)| a);
+                if surface_matches(cell_surface) && cell_area.is_none_or(&area_matches) {
+                    if link.relation == EvidenceRelation::OwnerBaseline
+                        && let Some(obs) = self.resolve_observation_by_artifact(&link.artifact_hash)
+                        && !self.is_obs_default_business_success(&obs)
+                    {
+                        baseline_withdrawn = true;
+                        continue;
+                    }
+                    cell_relations.insert(link.relation);
+                }
+            }
+        }
+        if cell_relations.contains(&EvidenceRelation::OwnerBaseline)
+            && cell_relations.iter().any(|r| {
+                matches!(
+                    r,
+                    EvidenceRelation::Attacker
+                        | EvidenceRelation::Anonymous
+                        | EvidenceRelation::NegativeControl
+                        | EvidenceRelation::Attack
+                )
+            })
+        {
+            has_differentiated = true;
+        }
+
+        if baseline_withdrawn {
+            return CoverageEvidenceLevel::Inconclusive;
+        }
+        if has_valid_ruled_out {
+            return CoverageEvidenceLevel::RuledOut;
+        }
+        if has_differentiated {
+            return CoverageEvidenceLevel::Differentiated;
+        }
+        if let Some(op_rev) = latest_opaque_rev
+            && latest_settled_rev.is_none_or(|sr| sr < op_rev)
+        {
+            return CoverageEvidenceLevel::Inconclusive;
+        }
+
+        // 5. Inspect `endpoints` and `penetration_ledger` for dynamic wire state.
+        let ep_key = format!("{norm_origin}{pt}");
+        let ep_node = self.endpoints.get(&ep_key);
+        let mut dynamic_biz_2xx_roles: BTreeSet<String> = BTreeSet::new();
+        let mut wire_probed_roles: BTreeSet<String> = BTreeSet::new();
+        let mut saw_any_request = false;
+        let mut saw_only_inconclusive_blocks = true;
+        let mut saw_handler_status_on_wire = false;
+
+        if let Some(node) = ep_node {
+            for (m, cov) in &node.methods {
+                if m == EndpointCoverageNode::DISCOVERED_METHOD {
+                    continue;
+                }
+                if !m_up.is_empty() && m_up != "*" && !m.eq_ignore_ascii_case(&m_up) {
+                    continue;
+                }
+                let want_op_vec = (norm_op != EndpointObservation::DEFAULT_OPERATION)
+                    .then(|| format!("op:{norm_op}"));
+                let has_exact_op_vec = want_op_vec
+                    .as_ref()
+                    .is_some_and(|wv| cov.vectors.contains_key(wv));
+                for (v_key, vc) in &cov.vectors {
+                    if has_exact_op_vec && want_op_vec.as_deref() != Some(v_key.as_str()) {
+                        continue;
+                    }
+                    for (role, outcome) in &vc.roles {
+                        if matches!(
+                            outcome.signal,
+                            EndpointSignal::Denied
+                                | EndpointSignal::NeedsApproval
+                                | EndpointSignal::Discovered
+                        ) || outcome.request_count == 0
+                        {
+                            continue;
+                        }
+                        saw_any_request = true;
+                        if outcome.on_wire {
+                            wire_probed_roles.insert(role.to_ascii_lowercase());
+                        }
+                        if self.is_role_outcome_business_2xx(&norm_origin, outcome) {
+                            saw_only_inconclusive_blocks = false;
+                            dynamic_biz_2xx_roles.insert(role.to_ascii_lowercase());
+                            saw_handler_status_on_wire = true;
+                        } else if matches!(
+                            outcome.signal,
+                            EndpointSignal::WafBlock
+                                | EndpointSignal::AuthWall
+                                | EndpointSignal::TransportError
+                                | EndpointSignal::Soft404
+                                | EndpointSignal::Soft500
+                        ) || (outcome.on_wire
+                            && outcome.status.is_some_and(|s| (200..300).contains(&s)))
+                        {
+                            // Soft-denied 2xx (calibrated `denied_codes` or physical deny envelope)
+                            // or WAF/AuthWall/Timeout/Soft404/Soft500.
+                        } else {
+                            saw_only_inconclusive_blocks = false;
+                            if outcome.on_wire
+                                && outcome
+                                    .status
+                                    .is_some_and(|s| s == 409 || (500..600).contains(&s))
+                                && !outcome.status.is_some_and(|st| {
+                                    self.matches_origin_fault_baseline(
+                                        &norm_origin,
+                                        st,
+                                        outcome.last_body_len,
+                                    )
+                                })
+                            {
+                                saw_handler_status_on_wire = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Also scan `method_wire_index` in case specific operations were observed on wire.
+        for ((orig, idx_pt, idx_m), bucket) in &self.method_wire_index {
+            if !orig.eq_ignore_ascii_case(&norm_origin) || idx_pt != pt {
+                continue;
+            }
+            if !m_up.is_empty() && m_up != "*" && !idx_m.eq_ignore_ascii_case(&m_up) {
+                continue;
+            }
+            for obs in bucket {
+                if norm_op != EndpointObservation::DEFAULT_OPERATION
+                    && !obs.effective_operation().eq_ignore_ascii_case(&norm_op)
+                {
+                    continue;
+                }
+                if !obs.on_wire {
+                    continue;
+                }
+                saw_any_request = true;
+                wire_probed_roles.insert(obs.role.to_ascii_lowercase());
+                if self.is_obs_default_business_success(obs) {
+                    saw_only_inconclusive_blocks = false;
+                    dynamic_biz_2xx_roles.insert(obs.role.to_ascii_lowercase());
+                    saw_handler_status_on_wire = true;
+                } else if !self.is_obs_default_outer_gate_block(obs)
+                    && !obs.status.is_some_and(|s| (200..300).contains(&s))
+                {
+                    saw_only_inconclusive_blocks = false;
+                    if obs.status.is_some_and(|s| matches!(s, 403 | 409)) {
+                        saw_handler_status_on_wire = true;
+                    }
+                }
+            }
+        }
+
+        let matching_pen_records: Vec<&OperationPenetrationRecord> = if !m_up.is_empty()
+            && m_up != "*"
+        {
+            let key =
+                FiveDimOperationKey::new(&norm_origin, pt, &m_up, &norm_op, self.credential_epoch);
+            self.penetration_ledger.get(&key).into_iter().collect()
+        } else {
+            self.penetration_ledger
+                .values()
+                .filter(|r| {
+                    r.key.credential_epoch == self.credential_epoch
+                        && r.key.origin.eq_ignore_ascii_case(&norm_origin)
+                        && r.key.path_template == pt
+                        && (norm_op == "*" || r.key.operation.eq_ignore_ascii_case(&norm_op))
+                })
+                .collect()
+        };
+
+        let max_pen_depth = matching_pen_records
+            .iter()
+            .map(|r| r.depth)
+            .max()
+            .unwrap_or(PenetrationDepth::Unprobed);
+        let any_pen_wire = matching_pen_records.iter().any(|r| r.wire_attempts > 0);
+
+        if max_pen_depth >= PenetrationDepth::HandlerReached {
+            // Verify the handler reach did not rely solely on a 200 OK that was later calibrated as denied!
+            if !dynamic_biz_2xx_roles.is_empty() || saw_handler_status_on_wire {
+                let authz_axis_done = matching_pen_records
+                    .iter()
+                    .any(|r| r.evaluated_axes.contains(&RequiredAxis::AuthzCrossRole));
+                if (max_pen_depth == PenetrationDepth::Evaluated
+                    && (norm_area.is_none()
+                        || (norm_area.as_deref() == Some("idor_bac") && authz_axis_done)))
+                    || (wire_probed_roles.len() >= 2 && !dynamic_biz_2xx_roles.is_empty())
+                {
+                    return CoverageEvidenceLevel::Differentiated;
+                }
+                return CoverageEvidenceLevel::Reached;
+            }
+            return CoverageEvidenceLevel::Inconclusive;
+        }
+
+        if !dynamic_biz_2xx_roles.is_empty() || saw_handler_status_on_wire {
+            if wire_probed_roles.len() >= 2 && !dynamic_biz_2xx_roles.is_empty() {
+                return CoverageEvidenceLevel::Differentiated;
+            }
+            return CoverageEvidenceLevel::Reached;
+        }
+
+        if max_pen_depth == PenetrationDepth::SchemaRejected {
+            return CoverageEvidenceLevel::Requested;
+        }
+
+        if saw_any_request || any_pen_wire {
+            if saw_only_inconclusive_blocks {
+                return CoverageEvidenceLevel::Inconclusive;
+            }
+            return CoverageEvidenceLevel::Requested;
+        }
+
+        let has_outcome_unknown_attempt = self.attempts.values().any(|att| {
+            att.status == AttemptStatus::OutcomeUnknown
+                && self
+                    .intents
+                    .get(&att.intent_id)
+                    .and_then(|i| i.target.as_deref())
+                    .is_some_and(&surface_matches)
+        });
+        if has_outcome_unknown_attempt {
+            return CoverageEvidenceLevel::Inconclusive;
+        }
+
+        CoverageEvidenceLevel::Discovered
+    }
+
+    /// True iff `source_origin` and `target_origin` are either identical or explicitly authorized
+    /// in `BoundaryPolicy.origin_session_peers` AND both satisfy Scope, Focus, and Target checks (`WP8` `B1-Session`).
+    pub fn are_origins_session_peers(&self, source_origin: &str, target_origin: &str) -> bool {
+        let (Some(norm_src), Some(norm_dst)) = (
+            normalize_web_origin_url(source_origin),
+            normalize_web_origin_url(target_origin),
+        ) else {
+            return false;
+        };
+        if norm_src == norm_dst {
+            return true;
+        }
+        if !self.is_web_origin_in_scope_and_focus(&norm_src)
+            || !self.is_web_origin_in_scope_and_focus(&norm_dst)
+        {
+            return false;
+        }
+        self.policy
+            .origin_session_peers
+            .get(&norm_src)
+            .is_some_and(|peers| peers.contains(&norm_dst))
+    }
+
+    pub(crate) fn is_web_origin_in_scope_and_focus(&self, norm_origin: &str) -> bool {
+        let Ok(parsed) = url::Url::parse(norm_origin) else {
+            return false;
+        };
+        let Some(host) = parsed.host_str() else {
+            return false;
+        };
+        let port = parsed.port_or_known_default();
+        self.is_network_in_scope(host, port) && self.matches_focus_targets(norm_origin)
+    }
+
+    pub(crate) fn validate_origin_session_peers(&self, policy: &BoundaryPolicy) -> Result<()> {
+        for (src, peers) in &policy.origin_session_peers {
+            crate::ensure(
+                self.is_web_origin_in_scope_and_focus(src),
+                format!(
+                    "origin_session_peers source origin '{src}' is outside active Case Targets or Focus"
+                ),
+            )?;
+            for peer in peers {
+                crate::ensure(
+                    self.is_web_origin_in_scope_and_focus(peer),
+                    format!(
+                        "origin_session_peers target origin '{peer}' is outside active Case Targets or Focus"
+                    ),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prune_out_of_scope_origin_session_peers(&mut self) {
+        if self.policy.origin_session_peers.is_empty() {
+            return;
+        }
+        let valid_origins: BTreeSet<String> = self
+            .policy
+            .origin_session_peers
+            .keys()
+            .chain(
+                self.policy
+                    .origin_session_peers
+                    .values()
+                    .flat_map(|s| s.iter()),
+            )
+            .filter(|orig| self.is_web_origin_in_scope_and_focus(orig))
+            .cloned()
+            .collect();
+        self.policy
+            .origin_session_peers
+            .retain(|src, _| valid_origins.contains(src));
+        for peers in self.policy.origin_session_peers.values_mut() {
+            peers.retain(|p| valid_origins.contains(p));
+        }
+        self.policy
+            .origin_session_peers
+            .retain(|_, peers| !peers.is_empty());
     }
 }

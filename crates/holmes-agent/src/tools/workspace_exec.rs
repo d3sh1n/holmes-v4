@@ -1,6 +1,5 @@
 //! Sandbox filesystem, shell execution, crystallized tools, global operators, and taint tracking.
 
-use super::cognition::is_prohibited_captcha_solver_text;
 use super::{
     ToolContext, ToolExecutor, clip_utf8_bytes, opt_str, opt_str_vec, req_str,
     resolve_artifact_hashes, sanitize_slug_id,
@@ -119,7 +118,7 @@ impl ToolExecutor {
                         }
                     }
                 }
-                if is_prohibited_captcha_solver_text(&captcha_haystack) {
+                if super::cognition::is_prohibited_captcha_solver_execution(&captcha_haystack) {
                     return Err(self.reject_prohibited_captcha_solver(
                         ctx,
                         opt_str(&args, "target").as_deref(),
@@ -211,7 +210,25 @@ impl ToolExecutor {
                     .cloned()
                     .and_then(|v| serde_json::from_value::<RiskActionClass>(v).ok())
                     .unwrap_or(RiskActionClass::LocalAnalysis);
-                let res = self
+                let ws_dir = store.workspace_dir();
+                let pre_top_files: std::collections::BTreeSet<std::ffi::OsString> =
+                    std::fs::read_dir(&ws_dir)
+                        .ok()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|e| e.ok().map(|ent| ent.file_name()))
+                        .collect();
+                let root_recon_p = ws_dir.join("RECON_STATE.md");
+                let pre_root_meta = std::fs::symlink_metadata(&root_recon_p).ok();
+                let pre_root_existed = pre_root_meta.is_some();
+                let pre_root_bytes = pre_root_meta
+                    .filter(|m| {
+                        m.is_file()
+                            && (m.len() as usize) <= holmes_runtime::MAX_SHADOW_RECON_HARVEST_BYTES
+                    })
+                    .and_then(|_| std::fs::read(&root_recon_p).ok());
+                let shell_target_opt = opt_str(&args, "target");
+                let exec_res = self
                     .broker
                     .exec_shell(
                         ctx.actor,
@@ -224,13 +241,35 @@ impl ToolExecutor {
                             stdin: opt_str(&args, "stdin"),
                             timeout_secs,
                             action_class,
-                            target: opt_str(&args, "target"),
+                            target: shell_target_opt.clone(),
                             intent_id: ctx.active_intent_id.clone(),
                             session_slot: opt_str(&args, "session_slot"),
                         },
                     )
-                    .await
-                    .map_err(|e| e.to_string())?;
+                    .await;
+                self.broker.harvest_shadow_intent_recon_after_shell(
+                    ctx.actor,
+                    &ctx.actor_id,
+                    ctx.active_intent_id.as_deref(),
+                    shell_target_opt.as_deref(),
+                    pre_root_existed,
+                    pre_root_bytes.as_deref(),
+                );
+                if let Ok(entries) = std::fs::read_dir(&ws_dir) {
+                    for ent in entries.flatten() {
+                        let fname = ent.file_name();
+                        if pre_top_files.contains(&fname) {
+                            continue;
+                        }
+                        let is_stray = fname
+                            .to_str()
+                            .is_some_and(|s| s == "|" || s.bytes().any(|b| b <= 0x1F));
+                        if is_stray && ent.file_type().is_ok_and(|ft| ft.is_file()) {
+                            let _ = std::fs::remove_file(ent.path());
+                        }
+                    }
+                }
+                let res = exec_res.map_err(|e| e.to_string())?;
                 Ok((serde_json::to_value(res).unwrap_or(Value::Null), None))
             }
 
@@ -276,10 +315,22 @@ impl ToolExecutor {
                         || norm_rel.eq_ignore_ascii_case("auth_profiles.json")
                         || norm_rel == "tools"
                         || norm_rel.starts_with("tools/")
+                        || norm_rel == "recon_archive"
+                        || norm_rel.starts_with("recon_archive/")
                         || norm_rel == intent_dir
                         || norm_rel.starts_with(&intent_prefix)
                     {
-                        norm_rel
+                        if norm_rel.starts_with(&intent_prefix)
+                            && norm_rel
+                                .rsplit('/')
+                                .next()
+                                .is_some_and(|f| f.eq_ignore_ascii_case("RECON_STATE.md"))
+                            && !store.workspace_dir().join(&norm_rel).is_file()
+                        {
+                            "RECON_STATE.md".to_string()
+                        } else {
+                            norm_rel
+                        }
                     } else if let Some(after_intents) = norm_rel.strip_prefix("intents/") {
                         let sibling_id = after_intents.split('/').next().unwrap_or("");
                         if sibling_id.is_empty() {
@@ -294,7 +345,14 @@ impl ToolExecutor {
                         accessed_sibling_intent = Some(sibling_id.to_string());
                         norm_rel
                     } else {
-                        format!("{intent_dir}/{norm_rel}")
+                        let scoped_rel = format!("{intent_dir}/{norm_rel}");
+                        if store.workspace_dir().join(&scoped_rel).exists()
+                            || !store.workspace_dir().join(&norm_rel).is_file()
+                        {
+                            scoped_rel
+                        } else {
+                            norm_rel
+                        }
                     }
                 } else if !is_special_scheme {
                     let norm_rel = fold_workspace_rel_path(&path)?;
@@ -336,7 +394,20 @@ impl ToolExecutor {
                 } else {
                     path.clone()
                 };
-                match self.broker.fs_read(&effective_path, start, end) {
+                let read_opts = holmes_runtime::FsReadOptions {
+                    start_line: start,
+                    end_line: end,
+                    byte_offset: args
+                        .get("byte_offset")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize),
+                    max_chars: args
+                        .get("max_chars")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize),
+                    around_match: opt_str(&args, "around_match"),
+                };
+                match self.broker.fs_read_with_options(&effective_path, read_opts) {
                     Ok(content) => {
                         if let Ok(cur_st) = store.read_arc() {
                             if let Some(ref sib_id) = accessed_sibling_intent
@@ -347,6 +418,22 @@ impl ToolExecutor {
                                     &cur_st,
                                     format!(
                                         "fs_read accessed workspace output of external-intel-tainted sibling intent '{sib_id}'"
+                                    ),
+                                );
+                            }
+                            if (effective_path == "recon_archive"
+                                || effective_path.starts_with("recon_archive/"))
+                                && let Some(tainted_owner) = recon_archive_content_tainted_owner(
+                                    &content,
+                                    &cur_st,
+                                    ctx.active_intent_id.as_deref(),
+                                )
+                            {
+                                self.propagate_read_taint(
+                                    ctx,
+                                    &cur_st,
+                                    format!(
+                                        "fs_read accessed external-intel-tainted recon_archive record from '{tainted_owner}'"
                                     ),
                                 );
                             }
@@ -414,7 +501,8 @@ impl ToolExecutor {
             "fs_write" => {
                 let path = req_str(&args, "path")?;
                 let content = req_str(&args, "content")?;
-                if args.get("run_now_args").is_some() && is_prohibited_captcha_solver_text(&content)
+                if args.get("run_now_args").is_some()
+                    && super::cognition::is_prohibited_captcha_solver_execution(&content)
                 {
                     return Err(self.reject_prohibited_captcha_solver(
                         ctx,
@@ -427,6 +515,18 @@ impl ToolExecutor {
                     .and_then(Value::as_str)
                     .is_some_and(|m| m.eq_ignore_ascii_case("append"));
                 let norm_path = fold_workspace_rel_path(&path)?;
+                let basename = Path::new(&norm_path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(norm_path.as_str());
+                if norm_path.is_empty()
+                    || matches!(basename, "|" | ";" | "&" | "<" | ">")
+                    || norm_path.bytes().any(|b| b <= 0x1F)
+                {
+                    return Err(format!(
+                        "refused invalid workspace filename '{path}': shell operator characters (`|`, `;`, `&`, `<`, `>`) and ASCII control characters (`0x00..=0x1F`) are prohibited"
+                    ));
+                }
                 if norm_path.eq_ignore_ascii_case("auth_profiles.json") {
                     if append {
                         return Err("cannot `append` raw text to `auth_profiles.json` — call `save_auth_profile` instead so the JSON array schema stays valid!".into());
@@ -460,15 +560,34 @@ impl ToolExecutor {
                         None,
                     ));
                 }
-                // Shared `RECON_STATE.md` is strictly append-only across all agent roles so one call can NEVER wipe existing recon!
-                if norm_path.eq_ignore_ascii_case("RECON_STATE.md") {
+                // Shared `RECON_STATE.md` (including `intents/<seg>/RECON_STATE.md` shadow writes,
+                // excluding `auth_profiles.json`) folds into `A7` structured recon ledger + archive!
+                let is_folded_recon_md = norm_path.eq_ignore_ascii_case("RECON_STATE.md")
+                    || (norm_path.starts_with("intents/")
+                        && norm_path
+                            .rsplit('/')
+                            .next()
+                            .is_some_and(|f| f.eq_ignore_ascii_case("RECON_STATE.md")))
+                    || (ctx.actor == ActorRole::Worker
+                        && !norm_path.contains('/')
+                        && norm_path.eq_ignore_ascii_case("RECON_STATE.md"));
+                if is_folded_recon_md {
+                    let inferred_target_hint = opt_str(&args, "target").or_else(|| {
+                        ctx.active_intent_id.as_deref().and_then(|iid| {
+                            store
+                                .read_arc()
+                                .ok()
+                                .and_then(|st| st.intents.get(iid).and_then(|i| i.target.clone()))
+                        })
+                    });
                     let meta = self
                         .broker
-                        .fs_append(
+                        .ingest_agent_recon_markdown(
                             ctx.actor,
                             &ctx.actor_id,
-                            "RECON_STATE.md",
-                            content.as_bytes(),
+                            ctx.active_intent_id.as_deref(),
+                            inferred_target_hint.as_deref(),
+                            &content,
                         )
                         .map_err(|e| e.to_string())?;
                     return Ok((
@@ -552,6 +671,16 @@ impl ToolExecutor {
                                 .and_then(|st| st.intents.get(iid).and_then(|i| i.target.clone()))
                         })
                     });
+                    let root_recon_p = store.workspace_dir().join("RECON_STATE.md");
+                    let pre_root_meta = std::fs::symlink_metadata(&root_recon_p).ok();
+                    let pre_root_existed = pre_root_meta.is_some();
+                    let pre_root_bytes = pre_root_meta
+                        .filter(|m| {
+                            m.is_file()
+                                && (m.len() as usize)
+                                    <= holmes_runtime::MAX_SHADOW_RECON_HARVEST_BYTES
+                        })
+                        .and_then(|_| std::fs::read(&root_recon_p).ok());
                     let run_res = self
                         .broker
                         .exec_shell(
@@ -565,13 +694,21 @@ impl ToolExecutor {
                                 stdin: None,
                                 timeout_secs,
                                 action_class: RiskActionClass::NetworkRead,
-                                target: inferred_target,
+                                target: inferred_target.clone(),
                                 intent_id: ctx.active_intent_id.clone(),
                                 session_slot: None,
                             },
                         )
-                        .await
-                        .map_err(|e| e.to_string())?;
+                        .await;
+                    self.broker.harvest_shadow_intent_recon_after_shell(
+                        ctx.actor,
+                        &ctx.actor_id,
+                        ctx.active_intent_id.as_deref(),
+                        inferred_target.as_deref(),
+                        pre_root_existed,
+                        pre_root_bytes.as_deref(),
+                    );
+                    let run_res = run_res.map_err(|e| e.to_string())?;
                     return Ok((
                         json!({
                             "path": effective_write_path,
@@ -589,15 +726,28 @@ impl ToolExecutor {
                         None,
                     ));
                 }
-                Ok((
-                    json!({
-                        "path": effective_write_path,
-                        "mode": if append { "append" } else { "overwrite" },
-                        "artifact_hash": meta.hash,
-                        "bytes": meta.byte_len
-                    }),
-                    None,
-                ))
+                let lower_written = effective_write_path.to_ascii_lowercase();
+                let ephemeral_poc_url = if (lower_written.ends_with(".html")
+                    || lower_written.ends_with(".htm"))
+                    && meta.byte_len <= holmes_runtime::MAX_EPHEMERAL_POC_BYTES as u64
+                {
+                    self.broker
+                        .mount_ephemeral_workspace_poc(&effective_write_path)
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
+                let mut out_obj = json!({
+                    "path": effective_write_path,
+                    "mode": if append { "append" } else { "overwrite" },
+                    "artifact_hash": meta.hash,
+                    "bytes": meta.byte_len
+                });
+                if let (Some(u), Some(obj)) = (ephemeral_poc_url, out_obj.as_object_mut()) {
+                    obj.insert("ephemeral_poc_url".into(), json!(u));
+                }
+                Ok((out_obj, None))
             }
 
             "fs_list" => {
@@ -618,6 +768,8 @@ impl ToolExecutor {
                                 Some(intent_dir)
                             } else if norm == "tools"
                                 || norm.starts_with("tools/")
+                                || norm == "recon_archive"
+                                || norm.starts_with("recon_archive/")
                                 || norm == "intents"
                                 || norm == intent_dir
                                 || norm.starts_with(&intent_prefix)
@@ -679,6 +831,8 @@ impl ToolExecutor {
                                 Some(intent_dir)
                             } else if norm == "tools"
                                 || norm.starts_with("tools/")
+                                || norm == "recon_archive"
+                                || norm.starts_with("recon_archive/")
                                 || norm == "intents"
                                 || norm == intent_dir
                                 || norm.starts_with(&intent_prefix)
@@ -751,6 +905,20 @@ impl ToolExecutor {
                             &cur_st,
                             format!(
                                 "fs_search accessed workspace output of external-intel-tainted sibling intent '{sib_id}'"
+                            ),
+                        );
+                    } else if let Some(archive_owner) = recon_archive_hits_tainted_owner(
+                        &store.workspace_dir(),
+                        effective_scope.as_deref(),
+                        &hits,
+                        &cur_st,
+                        ctx.active_intent_id.as_deref(),
+                    ) {
+                        self.propagate_read_taint(
+                            ctx,
+                            &cur_st,
+                            format!(
+                                "fs_search matched external-intel-tainted recon_archive record from '{archive_owner}'"
                             ),
                         );
                     }
@@ -833,7 +1001,7 @@ impl ToolExecutor {
                             .into(),
                     );
                 };
-                if is_prohibited_captcha_solver_text(&format!(
+                if super::cognition::is_prohibited_captcha_solver_execution(&format!(
                     "{id} {name} {description}\n{}",
                     String::from_utf8_lossy(&script_bytes)
                 )) {
@@ -1113,4 +1281,97 @@ pub(super) fn extract_pure_python_heredoc(cmd: &str) -> Option<String> {
         return None;
     }
     Some(lines[1..lines.len() - 1].join("\n") + "\n")
+}
+
+fn recon_archive_line_tainted_owner(
+    line: &str,
+    state: &holmes_kernel::CaseState,
+    my_intent_id: Option<&str>,
+) -> Option<String> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let val: Value = serde_json::from_str(trimmed).ok()?;
+    let rec_iid = val.get("intent_id").and_then(Value::as_str);
+    if rec_iid.is_some() && rec_iid == my_intent_id {
+        return None;
+    }
+    let flagged_tainted = val.get("tainted").and_then(Value::as_bool) == Some(true)
+        || rec_iid.is_some_and(|iid| state.intel_tainted_intents.contains(iid))
+        || val
+            .get("actor_id")
+            .and_then(Value::as_str)
+            .is_some_and(|aid| state.intel_tainted_actors.contains(aid));
+    if flagged_tainted {
+        Some(
+            rec_iid
+                .or_else(|| val.get("actor_id").and_then(Value::as_str))
+                .unwrap_or("recon_archive")
+                .to_string(),
+        )
+    } else {
+        None
+    }
+}
+
+fn recon_archive_content_tainted_owner(
+    content: &str,
+    state: &holmes_kernel::CaseState,
+    my_intent_id: Option<&str>,
+) -> Option<String> {
+    for line in content.lines() {
+        let stripped = match line.split_once(": ") {
+            Some((num, rest)) if num.chars().all(|c| c.is_ascii_digit()) => rest,
+            _ => line,
+        };
+        if let Some(owner) = recon_archive_line_tainted_owner(stripped, state, my_intent_id) {
+            return Some(owner);
+        }
+    }
+    None
+}
+
+fn recon_archive_hits_tainted_owner(
+    workspace_dir: &std::path::Path,
+    effective_scope: Option<&str>,
+    hits: &[holmes_runtime::FileSearchHit],
+    state: &holmes_kernel::CaseState,
+    my_intent_id: Option<&str>,
+) -> Option<String> {
+    let scope_is_archive = effective_scope.is_some_and(|s| {
+        let norm = s.trim_matches('/');
+        norm == "recon_archive" || norm.starts_with("recon_archive/")
+    });
+    for hit in hits {
+        let rel_path = if scope_is_archive && !hit.path.starts_with("recon_archive/") {
+            let base = effective_scope.unwrap_or("recon_archive").trim_matches('/');
+            if std::path::Path::new(base)
+                .extension()
+                .is_some_and(|e| e == "jsonl")
+            {
+                base.to_string()
+            } else {
+                format!("{base}/{}", hit.path.trim_start_matches('/'))
+            }
+        } else {
+            hit.path.clone()
+        };
+        if !rel_path.starts_with("recon_archive/") && rel_path != "recon_archive/journal.jsonl" {
+            continue;
+        }
+        if let Some(owner) = recon_archive_line_tainted_owner(&hit.text, state, my_intent_id) {
+            return Some(owner);
+        }
+        // Inspect the full line on disk so snippet windowing never hides `"tainted":true` at line start!
+        let full_file = workspace_dir.join(&rel_path);
+        if let Ok(raw) = std::fs::read_to_string(&full_file)
+            && hit.line > 0
+            && let Some(full_line) = raw.lines().nth(hit.line - 1)
+            && let Some(owner) = recon_archive_line_tainted_owner(full_line, state, my_intent_id)
+        {
+            return Some(owner);
+        }
+    }
+    None
 }

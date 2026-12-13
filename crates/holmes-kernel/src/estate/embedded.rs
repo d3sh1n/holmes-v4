@@ -1020,6 +1020,11 @@ impl EstateGraphStore for EmbeddedEstateGraph {
         state: &CaseState,
         entries: &[LedgerEntry],
     ) -> Result<usize> {
+        if state.policy.isolate_case_scope
+            || crate::is_dedicated_isolated_program_prefix(program_id.trim())
+        {
+            return Ok(0);
+        }
         let pid = validate_estate_program_id(program_id)?;
         let case_id = state.case_id.trim();
         ensure(valid_id(case_id), "estate graph requires a valid case_id")?;
@@ -1044,6 +1049,11 @@ impl EstateGraphStore for EmbeddedEstateGraph {
     }
 
     fn sync_case_state(&self, program_id: &str, state: &CaseState) -> Result<usize> {
+        if state.policy.isolate_case_scope
+            || crate::is_dedicated_isolated_program_prefix(program_id.trim())
+        {
+            return Ok(0);
+        }
         let pid = validate_estate_program_id(program_id)?;
         let case_id = state.case_id.trim();
         ensure(valid_id(case_id), "estate graph requires a valid case_id")?;
@@ -1063,6 +1073,9 @@ impl EstateGraphStore for EmbeddedEstateGraph {
         palace: Option<&MindPalaceStore>,
         now_ms: u64,
     ) -> Result<usize> {
+        if crate::is_dedicated_isolated_program_prefix(program.id.trim()) {
+            return Ok(0);
+        }
         let pid = validate_estate_program_id(&program.id)?;
         let palace_entries = match palace {
             Some(store) => store.entries()?,

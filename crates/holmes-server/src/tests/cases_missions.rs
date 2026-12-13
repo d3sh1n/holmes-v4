@@ -1101,6 +1101,9 @@ async fn end_to_end_workflow_program_vault_wakeup_post_verifier_oob_and_raw_src_
                 appends_to: None,
                 base_severity_candidate: None,
                 instances: Vec::new(),
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -1166,6 +1169,9 @@ async fn end_to_end_workflow_program_vault_wakeup_post_verifier_oob_and_raw_src_
                 appends_to: None,
                 base_severity_candidate: None,
                 instances: Vec::new(),
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -1883,6 +1889,7 @@ async fn issue_101_slice6_app_state_bootstraps_and_wires_embedded_estate_graph()
                 tags: ["jwt".to_string(), "sso".to_string()].into_iter().collect(),
                 source_case_id: "case-boot-101".into(),
                 published_at_ms: 1_700_000_000_000,
+                mechanism_template: None,
             },
             None,
             ["case-boot-101".to_string()].into_iter().collect(),
@@ -2659,4 +2666,733 @@ async fn stage2_control_plane_idempotent_pause_atomic_stop_and_start_mission_res
     tokio::time::sleep(Duration::from_millis(50)).await;
     server.abort();
     llm_srv.abort();
+}
+
+#[tokio::test]
+async fn a6_single_point_web_case_scope_vault_cognition_palace_isolation_and_retract_e2e() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use holmes_agent::{
+        AblationSwitches, ContextCompiler, ToolContext, ToolExecutor,
+        context::compaction::{
+            compile_estate_neighborhood_prior, load_worker_workspace_snapshot,
+            sync_and_load_program_context,
+        },
+        mcp::McpRegistry,
+    };
+    use holmes_kernel::{
+        ActorRole, CaseStore, CognitiveBasis, Finding, FindingClass, FindingGranularity,
+        FindingStatus, Intent, IntentKind, IntentStatus, Primitive, ProductModel,
+        ProductModelEntry, ProductModelEntryKind, SeverityCandidate, VerificationOutcome,
+        VerificationReceipt, VerificationSpec,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let token = "a6_isolation_token_0123456789abcdef0123456789abcdef0123456789abcd".to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(temp.path(), token.clone())
+        .unwrap()
+        .with_bound_port(addr.port());
+    let app = build_router(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // =========================================================================
+    // 1. Same registrable apex domain (`corp.example.com`) standalone single-point
+    //    Cases get dedicated `solo-*` containers, `isolate_case_scope == true`,
+    //    `auto_promote_high_confidence_assets == false`, `"corp.example.com"` in
+    //    `program_names` (#90), and ZERO Scope/Vault/MindPalace bleed across restart!
+    // =========================================================================
+    let created_a: Value = client
+        .post(format!("{base}/api/cases"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "case_id": "case-solo-a",
+            "objective": "Audit app-a only",
+            "targets": [{ "kind": "web_origin", "origin": "https://app-a.corp.example.com" }],
+            "sandbox": { "mode": "local_workspace" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created_a["program_id"], "solo-case-solo-a");
+    assert_eq!(created_a["isolate_case_scope"], true);
+
+    // Save `cred_a` in Case A's Vault and sign a finding in Case A to publish an EpisodicCard.
+    let write_cred_a = client
+        .post(format!("{base}/api/cases/case-solo-a/workspace/file"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "path": "auth_profiles.json",
+            "content": serde_json::to_string(&json!([{
+                "id": "cred_a",
+                "role": "cred_a",
+                "header_name": "Cookie",
+                "header_value": "sid=SecretCookieOnlyForCaseA9911"
+            }])).unwrap(),
+            "replace": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(write_cred_a.status().as_u16(), 200);
+
+    {
+        let store_a = CaseStore::new(temp.path().join("case-solo-a"));
+        let art_a = store_a
+            .store_artifact(
+                ActorRole::Worker,
+                "w1",
+                "text/plain",
+                "ev",
+                b"HTTP/1.1 200 OK",
+            )
+            .unwrap();
+        store_a
+            .propose_finding(
+                ActorRole::Worker,
+                "w1",
+                Finding {
+                    id: "find-solo-a-1".into(),
+                    title: "Case A Exclusive Token Leak".into(),
+                    class: FindingClass::BrokenAccessControl,
+                    severity_candidate: SeverityCandidate::High,
+                    claim_kind: None,
+                    cwe: Some("CWE-200".into()),
+                    target: "https://app-a.corp.example.com/api/debug".into(),
+                    summary: "Case A debug endpoint exposes SOLO_A_UNIQUE_MECHANISM_77".into(),
+                    impact: "Info leak".into(),
+                    remediation: None,
+                    hypothesis_id: None,
+                    primitive_ids: BTreeSet::new(),
+                    artifact_hashes: [art_a.hash.clone()].into(),
+                    verification: VerificationSpec::HttpReplay {
+                        method: "GET".into(),
+                        url: "https://app-a.corp.example.com/api/debug".into(),
+                        headers: BTreeMap::new(),
+                        body: None,
+                        expect_status: Some(200),
+                        expect_body_contains: Some("debug".into()),
+                        expect_header_contains: None,
+                        negative_control_url: None,
+                        negative_control_method: None,
+                        negative_control_headers: BTreeMap::new(),
+                        negative_control_body: None,
+                        negative_control_must_not_contain: None,
+                        negative_control_must_not_contain_header: None,
+                        object_id_location: None,
+                        sentinel_object_id: None,
+                    },
+                    status: FindingStatus::Candidate,
+                    proposed_by: "w1".into(),
+                    proposed_at_revision: 0,
+                    verifications: Vec::new(),
+                    signoff: None,
+                    granularity: FindingGranularity::EndpointLogic,
+                    root_cause_key: None,
+                    appends_to: None,
+                    instances: Vec::new(),
+                    base_severity_candidate: None,
+                    attempt_id: None,
+                    claim: None,
+                },
+            )
+            .unwrap();
+        store_a
+            .verify_finding(
+                ActorRole::Verifier,
+                "verifier-1",
+                VerificationReceipt {
+                    id: "vr-solo-a-1".into(),
+                    finding_id: "find-solo-a-1".into(),
+                    verifier_id: "verifier-1".into(),
+                    verifier_model: None,
+                    verification_hash: None,
+                    outcome: VerificationOutcome::Verified,
+                    summary: "Verified".into(),
+                    repair_hint: None,
+                    max_severity: None,
+                    artifact_hashes: [art_a.hash].into(),
+                    verified_at_ms: 1_700_000_000_000,
+                    claim_hash: None,
+                    expired: false,
+                },
+            )
+            .unwrap();
+    }
+    let sign_a: Value = client
+        .post(format!(
+            "{base}/api/cases/case-solo-a/findings/find-solo-a-1/sign"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({
+            "expected_revision": 1,
+            "approved": true,
+            "reason": "Confirmed on app-a"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sign_a["mind_palace_published"], true);
+
+    // Create standalone Case B on sibling subdomain `app-b.corp.example.com` without `program_id`:
+    let created_b: Value = client
+        .post(format!("{base}/api/cases"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "case_id": "case-solo-b",
+            "objective": "Audit app-b only",
+            "targets": [{ "kind": "web_origin", "origin": "https://app-b.corp.example.com" }],
+            "sandbox": { "mode": "local_workspace" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created_b["program_id"], "solo-case-solo-b");
+    assert_eq!(created_b["isolate_case_scope"], true);
+
+    let st_a = CaseStore::new(temp.path().join("case-solo-a"))
+        .read_arc()
+        .unwrap();
+    let st_b = CaseStore::new(temp.path().join("case-solo-b"))
+        .read_arc()
+        .unwrap();
+    assert!(st_a.policy.isolate_case_scope && !st_a.policy.auto_promote_high_confidence_assets);
+    assert!(st_b.policy.isolate_case_scope && !st_b.policy.auto_promote_high_confidence_assets);
+    assert_eq!(
+        st_b.targets.keys().cloned().collect::<Vec<_>>(),
+        vec!["https://app-b.corp.example.com"]
+    );
+    assert!(
+        holmes_runtime::read_vault_file_raw(&temp.path().join("case-solo-b")).is_none(),
+        "Case B real Vault must NOT inherit Case A's cred_a!"
+    );
+    assert!(
+        st_a.program_names.contains("example.com") && st_b.program_names.contains("example.com"),
+        "#90 web_intel leak guard program_names must preserve derived apex domain 'example.com' (got a={:?}, b={:?})",
+        st_a.program_names,
+        st_b.program_names
+    );
+
+    // Rebuild `AppState::new` (running `sync_programs_and_migrate_orphans` & `import_legacy_program_and_palace`)!
+    let restarted_state = AppState::new(temp.path(), token.clone()).unwrap();
+    restarted_state.sync_programs_and_migrate_orphans();
+    let st_b_after_boot = CaseStore::new(temp.path().join("case-solo-b"))
+        .read_arc()
+        .unwrap();
+    assert_eq!(
+        st_b_after_boot.targets.keys().cloned().collect::<Vec<_>>(),
+        vec!["https://app-b.corp.example.com"],
+        "Server restart migration must NOT merge app-a into app-b!"
+    );
+
+    // =========================================================================
+    // 2. Broad Organization + DomainWildcard SRC Case defaults to `isolate_case_scope == false`
+    // =========================================================================
+    let created_d: Value = client
+        .post(format!("{base}/api/cases"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "case_id": "case-src-d",
+            "objective": "Corp-wide SRC campaign",
+            "targets": [
+                { "kind": "organization", "id": "org-corp", "name": "Corp Example" },
+                { "kind": "domain_wildcard", "pattern": "*.corp.example.com" }
+            ],
+            "sandbox": { "mode": "local_workspace" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created_d["isolate_case_scope"], false);
+    assert!(
+        !created_d["program_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("solo-")
+    );
+
+    // =========================================================================
+    // 3. Explicit parent `AssetProgram` (`prog-brand`) with `isolate_case_scope: true`
+    //    (`R2` bidirectional target & Vault non-pollution!)
+    // =========================================================================
+    let create_prog = client
+        .post(format!("{base}/api/programs"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "id": "prog-brand",
+            "name": "Brand Group SRC",
+            "targets": [
+                { "kind": "web_origin", "origin": "https://app-1.brand.com" },
+                { "kind": "web_origin", "origin": "https://app-2.brand.com" }
+            ],
+            "auto_promote_high_confidence_assets": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_prog.status().as_u16(), 201);
+
+    // Write shared credential `shared_brand_cookie` + shared RECON_STATE.md on `prog-brand`,
+    // and create a non-isolated sibling `case-brand-shared` with ProductModel/Primitive/EpisodicCard.
+    client
+        .post(format!("{base}/api/programs/prog-brand/shared/file"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "filename": "auth_profiles.json",
+            "content": serde_json::to_string(&json!([{
+                "id": "shared_brand_user",
+                "role": "shared_brand_user",
+                "header_name": "Cookie",
+                "header_value": "brand_sid=SharedBrandSecret8822"
+            }])).unwrap()
+        }))
+        .send()
+        .await
+        .unwrap();
+    client
+        .post(format!("{base}/api/programs/prog-brand/shared/file"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "filename": "RECON_STATE.md",
+            "content": "SHARED_BRAND_RECON_MARKER_99"
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let _ = client
+        .post(format!("{base}/api/cases"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "case_id": "case-brand-shared",
+            "program_id": "prog-brand",
+            "objective": "Shared brand campaign",
+            "sandbox": { "mode": "local_workspace" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    {
+        let store_sh = CaseStore::new(temp.path().join("case-brand-shared"));
+        let art_sh = store_sh
+            .store_artifact(ActorRole::Worker, "w1", "text/plain", "sh", b"200")
+            .unwrap();
+        store_sh
+            .upsert_product_model(
+                ActorRole::Worker,
+                "w1",
+                ProductModel {
+                    id: "pm-shared-brand".into(),
+                    version: 1,
+                    target: "https://app-1.brand.com".into(),
+                    entries: vec![ProductModelEntry {
+                        id: "e1".into(),
+                        kind: ProductModelEntryKind::TrustBoundary,
+                        statement: "SHARED_SIBLING_PRODUCT_MODEL_LEAK_CHECK".into(),
+                        basis: CognitiveBasis::Observed,
+                        artifact_hashes: [art_sh.hash.clone()].into(),
+                    }],
+                    updated_at_revision: 0,
+                },
+            )
+            .unwrap();
+        store_sh
+            .record_primitive(
+                ActorRole::Worker,
+                "w1",
+                Primitive {
+                    id: "prim-shared-brand".into(),
+                    kind: "hmac_key".into(),
+                    target: "https://app-1.brand.com".into(),
+                    summary: "SHARED_SIBLING_PRIMITIVE_LEAK_CHECK".into(),
+                    conditions: Vec::new(),
+                    artifact_hashes: [art_sh.hash].into(),
+                    reusable_tool_id: None,
+                    verified: true,
+                    recorded_at_revision: 0,
+                    ..Primitive::default()
+                },
+            )
+            .unwrap();
+        let _ = client
+            .get(format!("{base}/api/cases/case-brand-shared"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+    }
+
+    // Spawn isolated Case C under `prog-brand` selecting ONLY `app-1.brand.com` + private target `private-c.brand.com`!
+    let created_c: Value = client
+        .post(format!("{base}/api/cases"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "case_id": "case-isolated-c",
+            "program_id": "prog-brand",
+            "focus_target_keys": ["https://app-1.brand.com"],
+            "targets": [{ "kind": "web_origin", "origin": "https://private-c.brand.com" }],
+            "isolate_case_scope": true,
+            "objective": "Isolated assessment on app-1 and private-c",
+            "sandbox": { "mode": "local_workspace" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created_c["isolate_case_scope"], true);
+
+    let st_c = CaseStore::new(temp.path().join("case-isolated-c"))
+        .read_arc()
+        .unwrap();
+    assert!(!st_c.targets.contains_key("https://app-2.brand.com"));
+    assert!(st_c.targets.contains_key("https://app-1.brand.com"));
+    assert!(st_c.targets.contains_key("https://private-c.brand.com"));
+    assert!(
+        holmes_runtime::read_vault_file_raw(&temp.path().join("case-isolated-c")).is_none(),
+        "Isolated child Case C must NOT inherit parent prog-brand shared Vault!"
+    );
+
+    // R2: Verify `prog-brand`'s `targets` was NOT polluted with `https://private-c.brand.com`!
+    let prog_snap: Value = client
+        .get(format!("{base}/api/programs/prog-brand"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        prog_snap["program"]["targets"]
+            .get("https://private-c.brand.com")
+            .is_none(),
+        "R2: Isolated child Case C private targets must NEVER be written into parent prog-brand.targets!"
+    );
+
+    // Parent `post_program_targets` and `write_program_shared_file` must NOT push down into isolated Case C!
+    client
+        .post(format!("{base}/api/programs/prog-brand/targets"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "add": [{ "kind": "web_origin", "origin": "https://app-3.brand.com" }],
+            "remove_keys": []
+        }))
+        .send()
+        .await
+        .unwrap();
+    client
+        .post(format!("{base}/api/programs/prog-brand/shared/file"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "filename": "auth_profiles.json",
+            "content": serde_json::to_string(&json!([{
+                "id": "pushed_role",
+                "role": "pushed_role",
+                "header_name": "Cookie",
+                "header_value": "brand_sid=PushedDownSecret"
+            }])).unwrap()
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let broker_c = state.ensure_live_broker("case-isolated-c").await.unwrap();
+    assert!(sync_and_load_program_context(&broker_c, true, true).is_none());
+    let st_c_after_push = broker_c.store().read_arc().unwrap();
+    assert!(
+        !st_c_after_push
+            .targets
+            .contains_key("https://app-3.brand.com")
+    );
+    assert!(broker_c.read_vault_auth_profiles_raw().is_none());
+
+    // Isolated Case C writes `isolated_only_cred` -> parent `prog-brand` shared Vault stays untouched even after restart!
+    client
+        .post(format!("{base}/api/cases/case-isolated-c/workspace/file"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "path": "auth_profiles.json",
+            "content": serde_json::to_string(&json!([{
+                "id": "isolated_only_cred",
+                "role": "isolated_only_cred",
+                "header_name": "Cookie",
+                "header_value": "c_sid=IsolatedCaseCPrivateSecret4455"
+            }])).unwrap()
+        }))
+        .send()
+        .await
+        .unwrap();
+    let check_boot = AppState::new(temp.path(), token.clone()).unwrap();
+    check_boot.sync_programs_and_migrate_orphans();
+    let prog_shared_auth = check_boot
+        .program_store()
+        .read_shared_file("prog-brand", "auth_profiles.json")
+        .unwrap_or_default();
+    assert!(
+        !prog_shared_auth.contains("isolated_only_cred")
+            && !prog_shared_auth.contains("IsolatedCaseCPrivateSecret4455"),
+        "Isolated Case C credentials must NEVER merge upward into parent prog-brand!"
+    );
+
+    // =========================================================================
+    // 4. Bidirectional `EstateGraph` & `Mind Palace` Isolation (`R1, R3`)
+    // =========================================================================
+    let st_c_live = broker_c.store().read_arc().unwrap();
+    let ws_snap_c = load_worker_workspace_snapshot(&st_c_live, &broker_c);
+    assert!(!ws_snap_c.contains("SHARED_BRAND_RECON_MARKER_99"));
+    assert!(!ws_snap_c.contains("SHARED_SIBLING_PRODUCT_MODEL_LEAK_CHECK"));
+    assert!(!ws_snap_c.contains("SHARED_SIBLING_PRIMITIVE_LEAK_CHECK"));
+
+    let strat_c = ContextCompiler::compile_strategist_turn(
+        &st_c_live,
+        &broker_c,
+        AblationSwitches::all_on(),
+        None,
+    );
+    let strat_c_text = format!("{:?}", strat_c.initial_messages);
+    assert!(!strat_c_text.contains("SHARED_SIBLING_PRODUCT_MODEL_LEAK_CHECK"));
+
+    let exec_c = ToolExecutor::new(broker_c.clone(), McpRegistry::new());
+    let ctx_w = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-1".into(),
+        ..Default::default()
+    };
+    let eg_c = exec_c
+        .execute(
+            &ctx_w,
+            "query_estate_graph",
+            json!({ "mode": "search", "query": "brand.com" }),
+        )
+        .await;
+    assert!(!eg_c.is_error);
+    let eg_c_val: Value = serde_json::from_str(&eg_c.content).unwrap();
+    assert_eq!(eg_c_val["isolated_case_scope"], true);
+
+    let mp_c = exec_c
+        .execute(&ctx_w, "search_mind_palace", json!({ "text": "SOLO_A" }))
+        .await;
+    assert!(!mp_c.is_error);
+    assert!(
+        !mp_c.content.contains("SOLO_A_UNIQUE_MECHANISM_77"),
+        "Isolated Case C must NOT see Case A's EpisodicCard!"
+    );
+
+    // Reverse assertions (`R1, R3`): non-isolated `case-src-d` and `case-brand-shared` must NEVER see
+    // isolated `app-a.corp.example.com`, `private-c.brand.com`, or `SOLO_A_UNIQUE_MECHANISM_77`!
+    let broker_d = state.ensure_live_broker("case-src-d").await.unwrap();
+    let broker_sh = state.ensure_live_broker("case-brand-shared").await.unwrap();
+    let prior_d = compile_estate_neighborhood_prior(
+        &broker_d.store().read_arc().unwrap(),
+        &broker_d,
+        &[],
+        3_200,
+    )
+    .unwrap_or_default();
+    assert!(!prior_d.contains("app-a.corp.example.com"));
+    assert!(!prior_d.contains("SOLO_A_UNIQUE_MECHANISM_77"));
+
+    let exec_sh = ToolExecutor::new(broker_sh.clone(), McpRegistry::new());
+    let eg_sh = exec_sh
+        .execute(
+            &ctx_w,
+            "query_estate_graph",
+            json!({ "mode": "search", "query": "private-c" }),
+        )
+        .await;
+    assert!(!eg_sh.content.contains("private-c.brand.com"));
+    let mp_sh = exec_sh
+        .execute(&ctx_w, "search_mind_palace", json!({ "text": "SOLO_A" }))
+        .await;
+    assert!(!mp_sh.content.contains("SOLO_A_UNIQUE_MECHANISM_77"));
+
+    // =========================================================================
+    // 5. `PATCH /policy` omitting `isolate_case_scope` preserves `true` (`M1`)
+    // =========================================================================
+    let snap_c_before: Value = client
+        .get(format!("{base}/api/cases/case-isolated-c"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut pol_payload = snap_c_before["state"]["policy"].clone();
+    if let Some(obj) = pol_payload.as_object_mut() {
+        obj.remove("isolate_case_scope");
+        obj.insert("rate_limit_ms".into(), json!(150));
+    }
+    let patch_pol_res = client
+        .patch(format!("{base}/api/cases/case-isolated-c/policy"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "policy": pol_payload,
+            "reason": "Adjust rate limit without clobbering isolate_case_scope"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_pol_res.status().as_u16(), 200);
+    assert!(
+        broker_c
+            .store()
+            .read_arc()
+            .unwrap()
+            .policy
+            .isolate_case_scope,
+        "M1: PATCH /policy omitting isolate_case_scope must preserve isolate_case_scope == true!"
+    );
+
+    // =========================================================================
+    // 6. Legacy multi-target Case retraction (`S1`): 409 if Mission running,
+    //    retracts targets to focus, parks removed-target intents in HoldDeferred
+    //    (`deferred_by_focus == true`) without blocking `completion_audit()`!
+    // =========================================================================
+    client
+        .post(format!("{base}/api/settings/providers?create=1"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "id": "prov-a6-mock",
+            "name": "A6 Mock Provider",
+            "kind": "open_ai_compatible",
+            "base_url": "http://127.0.0.1:9/v1",
+            "api_key": "sk-a6-test",
+            "default_model": "mock-model"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let start_sh = client
+        .post(format!("{base}/api/cases/case-brand-shared/mission/start"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "provider_id": "prov-a6-mock",
+            "mission_mode": "solo",
+            "enable_sandbox_proxy": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start_sh.status().as_u16(), 200);
+
+    let retract_while_running = client
+        .post(format!("{base}/api/cases/case-brand-shared/scope/isolate"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "isolate_case_scope": true,
+            "retract_to_focus_targets": true,
+            "retain_target_keys": ["https://app-1.brand.com"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        retract_while_running.status().as_u16(),
+        409,
+        "S1: /scope/isolate must return 409 Conflict while a Mission is actively running!"
+    );
+    let stop_sh = client
+        .post(format!("{base}/api/cases/case-brand-shared/mission/stop"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stop_sh.status().as_u16(), 200);
+
+    {
+        let store_sh = broker_sh.store();
+        store_sh
+            .upsert_intent(
+                ActorRole::Strategist,
+                "strategist-1",
+                Intent {
+                    id: "int-app2-open".into(),
+                    title: "Audit app-2 endpoint".into(),
+                    description: "Probe https://app-2.brand.com/api".into(),
+                    kind: IntentKind::DeepDive,
+                    target: Some("https://app-2.brand.com".into()),
+                    priority: 120,
+                    status: IntentStatus::Open,
+                    ..Intent::default()
+                },
+            )
+            .unwrap();
+    }
+    let retract_res: Value = client
+        .post(format!("{base}/api/cases/case-brand-shared/scope/isolate"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "isolate_case_scope": true,
+            "retract_to_focus_targets": true,
+            "retain_target_keys": ["https://app-1.brand.com"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(retract_res["ok"], true);
+    assert_eq!(
+        retract_res["retained_target_keys"],
+        json!(["https://app-1.brand.com"])
+    );
+    assert_eq!(retract_res["deferred_intent_ids"], json!(["int-app2-open"]));
+    let st_retracted = broker_sh.store().read_arc().unwrap();
+    assert!(st_retracted.policy.isolate_case_scope);
+    assert_eq!(st_retracted.targets.len(), 1);
+    let def_int = &st_retracted.intents["int-app2-open"];
+    assert_eq!(def_int.status, IntentStatus::HoldDeferred);
+    assert!(def_int.deferred_by_focus);
+    let audit = st_retracted.completion_audit();
+    assert!(
+        audit.gate_blocked_intents.is_empty(),
+        "Focus-deferred retracted intents must NOT block completion_audit: {:?}",
+        audit.gate_blocked_intents
+    );
+
+    // =========================================================================
+    // 7. Deleting `case-solo-a` cleans up `solo-case-solo-a` container (`S4`)
+    // =========================================================================
+    assert!(
+        temp.path()
+            .join("platform/programs/solo-case-solo-a")
+            .is_dir()
+    );
+    let del_a = client
+        .delete(format!("{base}/api/cases/case-solo-a"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_a.status().as_u16(), 200);
+    assert!(
+        !temp
+            .path()
+            .join("platform/programs/solo-case-solo-a")
+            .exists(),
+        "Deleting standalone single-point Case A must clean up its dedicated solo-case-solo-a directory!"
+    );
+
+    server.abort();
 }

@@ -22,6 +22,7 @@ pub(super) fn open_default_case(dir: &std::path::Path) -> CaseStore {
                     id: "order-svc".into(),
                     path: "/srv/repos/order-svc".into(),
                     commit: Some("a1b2c3d".into()),
+                    bound_web_origin: None,
                 },
                 TargetSpec::BinaryFile {
                     id: "signer-bin".into(),
@@ -78,6 +79,7 @@ pub(super) fn ledger_obs(
         response_envelope_deny_hint: false,
         envelope_verdict: None,
         business_code: None,
+        attempt_id: None,
     }
 }
 
@@ -100,6 +102,7 @@ pub(super) fn ledger_exec(store: &CaseStore, id: u32, observation: EndpointObser
             endpoint: Some(observation),
             intel_usage: None,
             denial_kind: None,
+            attempt_id: None,
         })
         .unwrap();
 }
@@ -151,6 +154,7 @@ pub(super) fn intel_record(
         endpoint: None,
         intel_usage: usage,
         denial_kind: None,
+        attempt_id: None,
     }
 }
 
@@ -188,6 +192,9 @@ pub(super) fn intel_finding(id: &str, hashes: &[String], script_hash: &str) -> F
         appends_to: None,
         base_severity_candidate: None,
         instances: Vec::new(),
+        claim_kind: None,
+        attempt_id: None,
+        claim: None,
     }
 }
 
@@ -265,6 +272,7 @@ pub(super) fn record_wire_http_exchange(
         response_envelope_deny_hint,
         envelope_verdict,
         business_code,
+        attempt_id: None,
     };
     store
         .record_execution(ExecutionRecord {
@@ -288,6 +296,7 @@ pub(super) fn record_wire_http_exchange(
             endpoint: Some(obs),
             intel_usage: None,
             denial_kind: None,
+            attempt_id: None,
         })
         .unwrap();
     meta.hash

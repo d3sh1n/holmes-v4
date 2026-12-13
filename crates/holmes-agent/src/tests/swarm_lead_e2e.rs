@@ -102,6 +102,7 @@ async fn end_to_end_lead_tool_loop_crystallizes_tool_proposes_finding_and_auto_v
                             "id": "f-tlv-1",
                             "title": "TLV parser overflow reproduced via crystallized helper",
                             "class": "memory_corruption",
+                            "claim_kind": "read",
                             "severity_candidate": "high",
                             "cwe": "CWE-122",
                             "target": "binary:parser",
@@ -806,6 +807,7 @@ async fn worker_crystallize_and_run_automated_enum_tool_plus_zero_ceremony_findi
                 "id": "kk-unauth-config",
                 "title": "Unauthenticated systemConfig leak on /k/mobile3/free",
                 "class": "sensitive_data_exposure",
+                "claim_kind": "read",
                 "severity_candidate": "medium",
                 "target": format!("{origin}/k/mobile3/free"),
                 "summary": "Exposed internal security configuration without authentication.",
@@ -987,6 +989,7 @@ async fn strategist_commit_turn_finding_dedup_lease_guard_and_workspace_symlink_
                 "id": "finding-captcha-not-enforced-login",
                 "title": "CAPTCHA not enforced on /sso/ajax/loginChecker",
                 "class": "authentication_bypass",
+                "claim_kind": "read",
                 "severity_candidate": "high",
                 "target": "https://sso-uat.corp.test/sso/ajax/loginChecker",
                 "summary": "12/12 loginChecker calls succeeded without captcha fields.",
@@ -1013,6 +1016,7 @@ async fn strategist_commit_turn_finding_dedup_lease_guard_and_workspace_symlink_
                 "id": "finding-captcha-not-enforced",
                 "title": "图形验证码未强制校验：loginChecker 可跳过验证码",
                 "class": "authentication_bypass",
+                "claim_kind": "read",
                 "severity_candidate": "medium",
                 "target": "https://sso-uat.corp.test",
                 "summary": "Duplicate post-compaction submission.",
@@ -1169,8 +1173,9 @@ async fn artex_cyberstrike_supervisor_isolation_backpressure_anti_census_playboo
         .await;
     assert!(!p0_intent.is_error, "p0_intent err: {}", p0_intent.content);
     assert!(
-        store.read_arc().unwrap().intents["int-op-graphql-batchexport"].priority >= 400,
-        "Lead-created Open intents must auto-preempt at priority >= 400!"
+        (120..=160)
+            .contains(&store.read_arc().unwrap().intents["int-op-graphql-batchexport"].priority),
+        "v4.2.3 P1.5: Lead-created DeepDive Open intents clamp uniformly into Band 3 (`120..=160`)!"
     );
 
     // 2. Single-Planner Authority: Worker does NOT have `upsert_intent` and cannot spawn sub-intents!
@@ -1288,6 +1293,7 @@ async fn artex_cyberstrike_supervisor_isolation_backpressure_anti_census_playboo
                 "id": "finding-sso-sms-code-gate-negative",
                 "title": "短信验证码登录腿确实被强校验（无 ATO）",
                 "class": "web_api",
+                "claim_kind": "read",
                 "severity_candidate": "low",
                 "is_security_defect": false,
                 "target": origin.clone(),

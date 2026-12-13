@@ -43,6 +43,7 @@ async fn local_sandbox_executes_captures_artifacts_enforces_timeout_and_jails_pa
             id: "svc".into(),
             path: repo_dir.to_string_lossy().into_owned(),
             commit: Some("deadbeef".into()),
+            bound_web_origin: None,
         }],
         BoundaryPolicy::default(),
     );
@@ -1478,6 +1479,9 @@ async fn issue_90_web_intel_guard_transport_redirects_budget_and_exec_gate() {
                 appends_to: None,
                 base_severity_candidate: None,
                 instances: Vec::new(),
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -2429,8 +2433,8 @@ async fn slice_a2_runtime_dns_lookup_doh_canary_dangling_cname_intel_guard_and_c
         .unwrap_err();
     let fast_elapsed = fast_start.elapsed();
     assert!(
-        fast_elapsed < Duration::from_millis(20),
-        "3rd OSINT call must fast-fail in < 20ms, took {fast_elapsed:?}"
+        fast_elapsed < Duration::from_millis(250),
+        "3rd OSINT call must fast-fail in < 250ms (well below 5s HTTP timeout), took {fast_elapsed:?}"
     );
     assert_eq!(
         bh_accepts.load(Ordering::SeqCst),

@@ -29,6 +29,108 @@ impl RuntimeBroker {
     // 2. Structured HTTP Probe (with Scope, Rate Limit, Slot Lock & Risk Gate)
     // -----------------------------------------------------------------------
 
+    /// Side-effect-free safe preflight probe (`GET | HEAD | OPTIONS`) for `web_surface_probe`
+    /// canary-differential `StaticConfirmed` promotion (`v4.2.2` `P4.1`).
+    ///
+    /// Enforces Case active state, `validate_effective_url_target` (Case Scope, Operator bans,
+    /// pending chat holds, DNS SSRF pinning), upstream proxy, and host rate limits, without
+    /// appending `ExecutionRecorded` wire observations that would prematurely mark static routes
+    /// as already probed.
+    pub async fn preflight_canary_probe(
+        &self,
+        actor: ActorRole,
+        method_str: &str,
+        url_str: &str,
+    ) -> Result<(u16, bool, u64)> {
+        self.preflight_canary_probe_with_headers(actor, method_str, url_str, &BTreeMap::new())
+            .await
+    }
+
+    pub async fn preflight_canary_probe_with_headers(
+        &self,
+        actor: ActorRole,
+        method_str: &str,
+        url_str: &str,
+        extra_headers: &BTreeMap<String, String>,
+    ) -> Result<(u16, bool, u64)> {
+        let state = self.ensure_runnable(actor)?;
+        let method_upper = method_str.trim().to_ascii_uppercase();
+        if !matches!(method_upper.as_str(), "GET" | "HEAD" | "OPTIONS") {
+            return Err(RuntimeError::Denied(
+                "preflight_canary_probe permits only GET, HEAD, or OPTIONS".into(),
+            ));
+        }
+        let method = Method::from_bytes(method_upper.as_bytes())
+            .map_err(|_| RuntimeError::Denied("invalid preflight HTTP method".into()))?;
+        let parsed = self.validate_effective_url_target(&state, url_str).await?;
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| RuntimeError::Denied("URL is missing host".into()))?
+            .to_string();
+        let port = parsed
+            .port_or_known_default()
+            .unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
+        let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]");
+        let up_cfg_opt = if is_loopback {
+            None
+        } else {
+            self.effective_upstream_proxy_config_checked(&state)?
+        };
+        let pinned_addrs = resolve_and_validate_target_addrs_with_proxy(
+            &state,
+            &host,
+            port,
+            &self.dns_overrides,
+            up_cfg_opt.as_ref(),
+        )
+        .await?;
+        self.enforce_rate_limit(&host, state.policy.rate_limit_ms)
+            .await;
+
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_millis(1_500))
+            .timeout(Duration::from_millis(2_500));
+        let bypassed = up_cfg_opt
+            .as_ref()
+            .is_none_or(|cfg| cfg.should_bypass_host(&host));
+        if !bypassed && let Some(ref up_cfg) = up_cfg_opt {
+            let px = Self::build_reqwest_proxy_from_config(up_cfg)?;
+            builder = builder
+                .danger_accept_invalid_certs(up_cfg.tls_insecure)
+                .proxy(px);
+            let use_remote_dns = up_cfg.trust_proxy_dns || up_cfg.normalized_scheme() == "socks5h";
+            if !use_remote_dns
+                && host.trim_matches(['[', ']']).parse::<IpAddr>().is_err()
+                && !pinned_addrs.is_empty()
+            {
+                builder = builder.resolve_to_addrs(host.trim_matches(['[', ']']), &pinned_addrs);
+            }
+        } else if host.trim_matches(['[', ']']).parse::<IpAddr>().is_err()
+            && !pinned_addrs.is_empty()
+        {
+            builder = builder.resolve_to_addrs(host.trim_matches(['[', ']']), &pinned_addrs);
+        }
+        let client = builder.build().map_err(RuntimeError::from)?;
+        let mut req_builder = client.request(method, parsed);
+        for (hk, hv) in extra_headers {
+            if let (Ok(hname), Ok(hval)) = (
+                reqwest::header::HeaderName::from_bytes(hk.trim().as_bytes()),
+                reqwest::header::HeaderValue::from_str(hv),
+            ) {
+                req_builder = req_builder.header(hname, hval);
+            }
+        }
+        let resp = req_builder.send().await.map_err(RuntimeError::from)?;
+        let status = resp.status().as_u16();
+        let has_allow = resp.headers().contains_key(reqwest::header::ALLOW)
+            || resp
+                .headers()
+                .contains_key(reqwest::header::ACCESS_CONTROL_ALLOW_METHODS);
+        let bytes = resp.bytes().await.unwrap_or_default();
+        Ok((status, has_allow, bytes.len() as u64))
+    }
+
     pub async fn http_request(
         &self,
         actor: ActorRole,
@@ -59,16 +161,18 @@ impl RuntimeBroker {
         if let Some(rule) = state.policy.denied_by(&host, parsed.path()) {
             let err = operator_ban_error(rule);
             let denied_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
-            let endpoint = denied_observation(
+            let endpoint = denied_observation_with_state(
+                Some(&state),
                 &denied_id,
                 &method_upper,
                 &parsed,
                 req.auth_role.as_deref(),
+                &req.headers,
                 req.body.as_deref(),
                 req.intent_id.clone(),
                 actor,
             );
-            let _ = self.store.record_execution(ExecutionRecord {
+            let _ = self.record_execution_attributed(ExecutionRecord {
                 id: denied_id,
                 actor,
                 actor_id: actor_id.to_string(),
@@ -85,22 +189,25 @@ impl RuntimeBroker {
                 endpoint,
                 intel_usage: None,
                 denial_kind: Some(DenialKind::HardDenyRule),
+                attempt_id: None,
             });
             return Err(err);
         }
         if let Some(hold) = state.policy.held_by(&host, parsed.path()) {
             let err = pending_chat_hold_error(hold);
             let denied_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
-            let endpoint = denied_observation(
+            let endpoint = denied_observation_with_state(
+                Some(&state),
                 &denied_id,
                 &method_upper,
                 &parsed,
                 req.auth_role.as_deref(),
+                &req.headers,
                 req.body.as_deref(),
                 req.intent_id.clone(),
                 actor,
             );
-            let _ = self.store.record_execution(ExecutionRecord {
+            let _ = self.record_execution_attributed(ExecutionRecord {
                 id: denied_id,
                 actor,
                 actor_id: actor_id.to_string(),
@@ -117,6 +224,7 @@ impl RuntimeBroker {
                 endpoint,
                 intel_usage: None,
                 denial_kind: Some(DenialKind::PendingChatHold),
+                attempt_id: None,
             });
             return Err(err);
         }
@@ -132,16 +240,18 @@ impl RuntimeBroker {
             )
         {
             let denied_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
-            let endpoint = denied_observation(
+            let endpoint = denied_observation_with_state(
+                Some(&state),
                 &denied_id,
                 &method_upper,
                 &parsed,
                 req.auth_role.as_deref(),
+                &req.headers,
                 req.body.as_deref(),
                 req.intent_id.clone(),
                 actor,
             );
-            let _ = self.store.record_execution(ExecutionRecord {
+            let _ = self.record_execution_attributed(ExecutionRecord {
                 id: denied_id,
                 actor,
                 actor_id: actor_id.to_string(),
@@ -158,6 +268,7 @@ impl RuntimeBroker {
                 endpoint,
                 intel_usage: None,
                 denial_kind: Some(DenialKind::RiskGateDenied),
+                attempt_id: None,
             });
             return Err(err);
         }
@@ -224,11 +335,13 @@ impl RuntimeBroker {
             )
             .await
         {
-            let endpoint = denied_observation(
+            let endpoint = denied_observation_with_state(
+                Some(&state),
                 &exec_id,
                 &method_upper,
                 &parsed,
                 req.auth_role.as_deref(),
+                &vault_injected_headers,
                 req.body.as_deref(),
                 req.intent_id.clone(),
                 actor,
@@ -238,7 +351,7 @@ impl RuntimeBroker {
             } else {
                 DenialKind::RiskGateDenied
             };
-            let _ = self.store.record_execution(ExecutionRecord {
+            let _ = self.record_execution_attributed(ExecutionRecord {
                 id: exec_id,
                 actor,
                 actor_id: actor_id.to_string(),
@@ -255,6 +368,7 @@ impl RuntimeBroker {
                 endpoint,
                 intel_usage: None,
                 denial_kind: Some(denial_kind),
+                attempt_id: None,
             });
             return Err(err);
         }
@@ -277,16 +391,18 @@ impl RuntimeBroker {
         }) {
             Ok(fresh) => fresh,
             Err((err, denial_kind)) => {
-                let endpoint = denied_observation(
+                let endpoint = denied_observation_with_state(
+                    Some(&state),
                     &exec_id,
                     &method_upper,
                     &parsed,
                     req.auth_role.as_deref(),
+                    &vault_injected_headers,
                     req.body.as_deref(),
                     req.intent_id.clone(),
                     actor,
                 );
-                let _ = self.store.record_execution(ExecutionRecord {
+                let _ = self.record_execution_attributed(ExecutionRecord {
                     id: exec_id,
                     actor,
                     actor_id: actor_id.to_string(),
@@ -303,6 +419,7 @@ impl RuntimeBroker {
                     endpoint,
                     intel_usage: None,
                     denial_kind: Some(denial_kind),
+                    attempt_id: None,
                 });
                 return Err(err);
             }
@@ -322,16 +439,18 @@ impl RuntimeBroker {
                 "OSINT host '{host}' is temporarily circuit-broken after {failures} consecutive transport timeouts/resets (cooldown remaining: {remaining_ms}ms); use native `dns_lookup` or reachable OSINT alternatives instead of retrying '{host}'"
             );
             let now = now_ms();
-            let endpoint = transport_error_observation(
+            let endpoint = transport_error_observation_with_state(
+                Some(&state),
                 &exec_id,
                 &method_upper,
                 &parsed,
                 req.auth_role.as_deref(),
+                &vault_injected_headers,
                 req.body.as_deref(),
                 req.intent_id.clone(),
                 actor,
             );
-            let _ = self.store.record_execution(ExecutionRecord {
+            let _ = self.record_execution_attributed(ExecutionRecord {
                 id: exec_id,
                 actor,
                 actor_id: actor_id.to_string(),
@@ -348,6 +467,7 @@ impl RuntimeBroker {
                 endpoint,
                 intel_usage: None,
                 denial_kind: None,
+                attempt_id: None,
             });
             return Err(RuntimeError::Http(msg));
         }
@@ -371,16 +491,18 @@ impl RuntimeBroker {
             Ok(addrs) => addrs,
             Err(RuntimeError::Denied(msg)) => {
                 let err = RuntimeError::Denied(msg);
-                let endpoint = denied_observation(
+                let endpoint = denied_observation_with_state(
+                    Some(&state),
                     &exec_id,
                     &method_upper,
                     &parsed,
                     req.auth_role.as_deref(),
+                    &vault_injected_headers,
                     req.body.as_deref(),
                     req.intent_id.clone(),
                     actor,
                 );
-                let _ = self.store.record_execution(ExecutionRecord {
+                let _ = self.record_execution_attributed(ExecutionRecord {
                     id: exec_id,
                     actor,
                     actor_id: actor_id.to_string(),
@@ -397,6 +519,7 @@ impl RuntimeBroker {
                     endpoint,
                     intel_usage: None,
                     denial_kind: Some(DenialKind::RiskGateDenied),
+                    attempt_id: None,
                 });
                 return Err(err);
             }
@@ -404,16 +527,18 @@ impl RuntimeBroker {
                 if !in_scope && is_osint && !is_loopback_literal {
                     self.record_osint_circuit_failure(&host);
                 }
-                let endpoint = transport_error_observation(
+                let endpoint = transport_error_observation_with_state(
+                    Some(&state),
                     &exec_id,
                     &method_upper,
                     &parsed,
                     req.auth_role.as_deref(),
+                    &vault_injected_headers,
                     req.body.as_deref(),
                     req.intent_id.clone(),
                     actor,
                 );
-                let _ = self.store.record_execution(ExecutionRecord {
+                let _ = self.record_execution_attributed(ExecutionRecord {
                     id: exec_id,
                     actor,
                     actor_id: actor_id.to_string(),
@@ -430,6 +555,7 @@ impl RuntimeBroker {
                     endpoint,
                     intel_usage: None,
                     denial_kind: None,
+                    attempt_id: None,
                 });
                 return Err(err);
             }
@@ -575,16 +701,18 @@ impl RuntimeBroker {
                         self.record_osint_circuit_failure(&cur_host_str);
                     }
                     let err_msg = e.to_string();
-                    let endpoint = transport_error_observation(
+                    let endpoint = transport_error_observation_with_state(
+                        Some(&state),
                         &exec_id,
                         current_method.as_str(),
                         &current_url,
                         req.auth_role.as_deref(),
+                        &current_headers,
                         current_body.as_deref(),
                         req.intent_id.clone(),
                         actor,
                     );
-                    let _ = self.store.record_execution(ExecutionRecord {
+                    let _ = self.record_execution_attributed(ExecutionRecord {
                         id: exec_id,
                         actor,
                         actor_id: actor_id.to_string(),
@@ -601,6 +729,7 @@ impl RuntimeBroker {
                         endpoint,
                         intel_usage: None,
                         denial_kind: None,
+                        attempt_id: None,
                     });
                     return Err(RuntimeError::Http(err_msg));
                 }
@@ -626,10 +755,15 @@ impl RuntimeBroker {
                     .or_insert(val);
             }
 
-            if let Some(ref slot) = req.session_slot
-                && !set_cookies.is_empty()
-            {
-                self.store_slot_cookies(&cur_host_str, slot, &set_cookies);
+            if let Some(ref slot) = req.session_slot {
+                self.store_slot_exchange_headers(
+                    &cur_host_str,
+                    slot,
+                    req.auth_role.as_deref(),
+                    &set_cookies,
+                    &resp_headers,
+                    Some(&exec_id),
+                );
             }
 
             // Follow redirects only when explicitly requested AND every hop passes full gates (#1, #8).
@@ -649,16 +783,18 @@ impl RuntimeBroker {
                     let err = operator_ban_error(rule);
                     let hop_denied_id =
                         format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
-                    let endpoint = denied_observation(
+                    let endpoint = denied_observation_with_state(
+                        Some(&fresh_state),
                         &hop_denied_id,
                         current_method.as_str(),
                         &next_url,
                         req.auth_role.as_deref(),
+                        &current_headers,
                         current_body.as_deref(),
                         req.intent_id.clone(),
                         actor,
                     );
-                    let _ = self.store.record_execution(ExecutionRecord {
+                    let _ = self.record_execution_attributed(ExecutionRecord {
                         id: hop_denied_id,
                         actor,
                         actor_id: actor_id.to_string(),
@@ -675,6 +811,7 @@ impl RuntimeBroker {
                         endpoint,
                         intel_usage: None,
                         denial_kind: Some(DenialKind::HardDenyRule),
+                        attempt_id: None,
                     });
                     return Err(err);
                 }
@@ -682,16 +819,18 @@ impl RuntimeBroker {
                     let err = pending_chat_hold_error(hold);
                     let hop_denied_id =
                         format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
-                    let endpoint = denied_observation(
+                    let endpoint = denied_observation_with_state(
+                        Some(&fresh_state),
                         &hop_denied_id,
                         current_method.as_str(),
                         &next_url,
                         req.auth_role.as_deref(),
+                        &current_headers,
                         current_body.as_deref(),
                         req.intent_id.clone(),
                         actor,
                     );
-                    let _ = self.store.record_execution(ExecutionRecord {
+                    let _ = self.record_execution_attributed(ExecutionRecord {
                         id: hop_denied_id,
                         actor,
                         actor_id: actor_id.to_string(),
@@ -708,6 +847,7 @@ impl RuntimeBroker {
                         endpoint,
                         intel_usage: None,
                         denial_kind: Some(DenialKind::PendingChatHold),
+                        attempt_id: None,
                     });
                     return Err(err);
                 }
@@ -741,7 +881,8 @@ impl RuntimeBroker {
                 // Out-of-scope hostname redirects stop cleanly at the 3xx response.
                 if next_in_scope || (is_osint && next_is_osint) {
                     // Record intermediate redirect hop observation before advancing (#8).
-                    if let Some(hop_obs) = wire_observation(
+                    if let Some(mut hop_obs) = wire_observation_with_state(
+                        Some(&fresh_state),
                         &exec_id,
                         current_method.as_str(),
                         &current_url,
@@ -760,6 +901,8 @@ impl RuntimeBroker {
                         &[],
                         None,
                     ) {
+                        hop_obs.attempt_id =
+                            self.resolve_effective_attempt_id(req.intent_id.as_deref());
                         let _ = self.store.append_latest(
                             ActorRole::Runtime,
                             "runtime-broker",
@@ -774,16 +917,18 @@ impl RuntimeBroker {
                     drop(resp);
 
                     let record_hop_denied = |err_msg: String, kind: DenialKind| {
-                        let endpoint = denied_observation(
+                        let endpoint = denied_observation_with_state(
+                            Some(&fresh_state),
                             &exec_id,
                             &next_method_upper,
                             &next_url,
                             req.auth_role.as_deref(),
+                            &current_headers,
                             next_body.as_deref(),
                             req.intent_id.clone(),
                             actor,
                         );
-                        let _ = self.store.record_execution(ExecutionRecord {
+                        let _ = self.record_execution_attributed(ExecutionRecord {
                             id: exec_id.clone(),
                             actor,
                             actor_id: actor_id.to_string(),
@@ -800,6 +945,7 @@ impl RuntimeBroker {
                             endpoint,
                             intel_usage: None,
                             denial_kind: Some(kind),
+                            attempt_id: None,
                         });
                     };
 
@@ -942,16 +1088,18 @@ impl RuntimeBroker {
                 match read_bounded_response_body(resp, capture_limit).await {
                     Ok(res) => res,
                     Err(e) => {
-                        let endpoint = transport_error_observation(
+                        let endpoint = transport_error_observation_with_state(
+                            Some(&state),
                             &exec_id,
                             current_method.as_str(),
                             &current_url,
                             req.auth_role.as_deref(),
+                            &current_headers,
                             current_body.as_deref(),
                             req.intent_id.clone(),
                             actor,
                         );
-                        let _ = self.store.record_execution(ExecutionRecord {
+                        let _ = self.record_execution_attributed(ExecutionRecord {
                             id: exec_id,
                             actor,
                             actor_id: actor_id.to_string(),
@@ -968,6 +1116,7 @@ impl RuntimeBroker {
                             endpoint,
                             intel_usage: None,
                             denial_kind: None,
+                            attempt_id: None,
                         });
                         return Err(RuntimeError::Http(e.to_string()));
                     }
@@ -1078,7 +1227,8 @@ impl RuntimeBroker {
                 &resp_headers,
                 &resp_bytes,
             );
-        let endpoint = wire_observation(
+        let endpoint = wire_observation_with_state(
+            Some(&latest_state_for_sig),
             &exec_id,
             &method_upper,
             &parsed,
@@ -1100,7 +1250,7 @@ impl RuntimeBroker {
         );
 
         let recorded_obs = endpoint.clone();
-        let mut updated = self.store.record_execution(ExecutionRecord {
+        let mut updated = self.record_execution_attributed(ExecutionRecord {
             id: exec_id.clone(),
             actor,
             actor_id: actor_id.to_string(),
@@ -1117,6 +1267,7 @@ impl RuntimeBroker {
             endpoint,
             intel_usage: None,
             denial_kind: None,
+            attempt_id: None,
         })?;
 
         if in_scope
@@ -1448,6 +1599,8 @@ impl RuntimeBroker {
                         body_len: 0,
                         artifact_hash: None,
                         execution_id: None,
+                        body_preview: None,
+                        redirect_location: None,
                         error: Some(reason),
                     });
                     continue;
@@ -1468,6 +1621,8 @@ impl RuntimeBroker {
                     body_len: 0,
                     artifact_hash: None,
                     execution_id: None,
+                    body_preview: None,
+                    redirect_location: None,
                     error: Some(reason),
                 });
                 continue;
@@ -1486,6 +1641,8 @@ impl RuntimeBroker {
                     body_len: 0,
                     artifact_hash: None,
                     execution_id: None,
+                    body_preview: None,
+                    redirect_location: None,
                     error: Some(reason),
                 });
                 continue;
@@ -1507,6 +1664,8 @@ impl RuntimeBroker {
                     body_len: 0,
                     artifact_hash: None,
                     execution_id: None,
+                    body_preview: None,
+                    redirect_location: None,
                     error: Some(reason),
                 });
                 continue;
@@ -1515,16 +1674,18 @@ impl RuntimeBroker {
                 let err = operator_ban_error(rule);
                 let reason = err.to_string();
                 let denied_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
-                let endpoint = denied_observation(
+                let endpoint = denied_observation_with_state(
+                    Some(&state),
                     &denied_id,
                     &method_upper,
                     &parsed,
                     item.auth_role.as_deref(),
+                    &item.headers,
                     item.body.as_deref(),
                     item.intent_id.clone(),
                     actor,
                 );
-                let _ = self.store.record_execution(ExecutionRecord {
+                let _ = self.record_execution_attributed(ExecutionRecord {
                     id: denied_id.clone(),
                     actor,
                     actor_id: actor_id.to_string(),
@@ -1541,6 +1702,7 @@ impl RuntimeBroker {
                     endpoint,
                     intel_usage: None,
                     denial_kind: Some(DenialKind::HardDenyRule),
+                    attempt_id: None,
                 });
                 first_reject_err.get_or_insert(err);
                 partitioned_outcomes.push(HttpBatchItemOutcome {
@@ -1554,6 +1716,8 @@ impl RuntimeBroker {
                     body_len: 0,
                     artifact_hash: None,
                     execution_id: Some(denied_id),
+                    body_preview: None,
+                    redirect_location: None,
                     error: Some(reason),
                 });
                 continue;
@@ -1562,16 +1726,18 @@ impl RuntimeBroker {
                 let err = pending_chat_hold_error(hold);
                 let reason = err.to_string();
                 let denied_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
-                let endpoint = denied_observation(
+                let endpoint = denied_observation_with_state(
+                    Some(&state),
                     &denied_id,
                     &method_upper,
                     &parsed,
                     item.auth_role.as_deref(),
+                    &item.headers,
                     item.body.as_deref(),
                     item.intent_id.clone(),
                     actor,
                 );
-                let _ = self.store.record_execution(ExecutionRecord {
+                let _ = self.record_execution_attributed(ExecutionRecord {
                     id: denied_id.clone(),
                     actor,
                     actor_id: actor_id.to_string(),
@@ -1588,6 +1754,7 @@ impl RuntimeBroker {
                     endpoint,
                     intel_usage: None,
                     denial_kind: Some(DenialKind::PendingChatHold),
+                    attempt_id: None,
                 });
                 first_reject_err.get_or_insert(err);
                 partitioned_outcomes.push(HttpBatchItemOutcome {
@@ -1601,6 +1768,8 @@ impl RuntimeBroker {
                     body_len: 0,
                     artifact_hash: None,
                     execution_id: Some(denied_id),
+                    body_preview: None,
+                    redirect_location: None,
                     error: Some(reason),
                 });
                 continue;
@@ -1637,6 +1806,8 @@ impl RuntimeBroker {
                         body_len: 0,
                         artifact_hash: None,
                         execution_id: None,
+                        body_preview: None,
+                        redirect_location: None,
                         error: Some(reason),
                     });
                     continue;
@@ -1667,6 +1838,8 @@ impl RuntimeBroker {
                         body_len: 0,
                         artifact_hash: None,
                         execution_id: None,
+                        body_preview: None,
+                        redirect_location: None,
                         error: Some(reason),
                     });
                     continue;
@@ -1702,6 +1875,8 @@ impl RuntimeBroker {
                             body_len: 0,
                             artifact_hash: None,
                             execution_id: None,
+                            body_preview: None,
+                            redirect_location: None,
                             error: Some(reason),
                         });
                         continue;
@@ -1787,6 +1962,21 @@ impl RuntimeBroker {
                                 hard_s404,
                             )
                         });
+                    let redirect_location = resp
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+                        .map(|(_, v)| v.trim().chars().take(180).collect::<String>())
+                        .filter(|s| !s.is_empty());
+                    let body_preview = if !resp.is_binary
+                        && !resp.body_preview.trim().is_empty()
+                        && !resp.body_preview.starts_with("[BINARY RESPONSE")
+                    {
+                        let clipped: String = resp.body_preview.trim().chars().take(240).collect();
+                        (!clipped.is_empty()).then_some(clipped)
+                    } else {
+                        None
+                    };
                     HttpBatchItemOutcome {
                         index,
                         label,
@@ -1798,6 +1988,8 @@ impl RuntimeBroker {
                         body_len: resp.body_len,
                         artifact_hash: Some(resp.artifact_hash),
                         execution_id: Some(resp.execution_id),
+                        body_preview,
+                        redirect_location,
                         error: None,
                     }
                 }
@@ -1812,6 +2004,8 @@ impl RuntimeBroker {
                     body_len: 0,
                     artifact_hash: None,
                     execution_id: None,
+                    body_preview: None,
+                    redirect_location: None,
                     error: Some(err.to_string()),
                 },
             };
@@ -1838,11 +2032,7 @@ impl RuntimeBroker {
     }
 
     fn inject_slot_cookies(&self, host: &str, slot: &str, headers: &mut BTreeMap<String, String>) {
-        let key = format!("{}:{slot}", host.to_ascii_lowercase());
-        let jar = {
-            let guard = self.slot_cookies.lock().unwrap_or_else(|e| e.into_inner());
-            guard.get(&key).cloned()
-        };
+        let jar = self.session_bus.slot_cookies(host, slot);
         let Some(mut merged) = jar.filter(|m| !m.is_empty()) else {
             return;
         };
@@ -1873,34 +2063,30 @@ impl RuntimeBroker {
         }
     }
 
-    fn store_slot_cookies(&self, host: &str, slot: &str, set_cookies: &[String]) {
-        let key = format!("{}:{slot}", host.to_ascii_lowercase());
-        let mut guard = self.slot_cookies.lock().unwrap_or_else(|e| e.into_inner());
-        let jar = guard.entry(key).or_default();
-        for raw in set_cookies {
-            let mut parts = raw.split(';');
-            let Some(nv) = parts.next() else {
-                continue;
-            };
-            let Some((ck, cv)) = nv.trim().split_once('=') else {
-                continue;
-            };
-            let ck = ck.trim();
-            let cv = cv.trim();
-            if ck.is_empty() {
-                continue;
-            }
-            let attrs_lc: Vec<String> = parts.map(|p| p.trim().to_ascii_lowercase()).collect();
-            let expired = cv.is_empty()
-                || attrs_lc
-                    .iter()
-                    .any(|a| a == "max-age=0" || a.starts_with("max-age=-"));
-            if expired {
-                jar.remove(ck);
-            } else {
-                jar.insert(ck.to_string(), cv.to_string());
-            }
-        }
+    #[allow(clippy::too_many_arguments)]
+    fn store_slot_exchange_headers(
+        &self,
+        host: &str,
+        slot: &str,
+        principal: Option<&str>,
+        set_cookies: &[String],
+        resp_headers: &BTreeMap<String, String>,
+        execution_id: Option<&str>,
+    ) {
+        let epoch = self
+            .store
+            .read_arc()
+            .map(|s| s.credential_epoch)
+            .unwrap_or(0);
+        let _ = self.sync_exchange_headers_to_session_bus(
+            host,
+            slot,
+            principal,
+            epoch,
+            set_cookies,
+            resp_headers,
+            execution_id,
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -2043,7 +2229,7 @@ impl RuntimeBroker {
         Ok(())
     }
 
-    fn inject_optional_vault_role_headers_for_url(
+    pub(crate) fn inject_optional_vault_role_headers_for_url(
         &self,
         role_or_profile: &str,
         target_url: &str,
@@ -2213,10 +2399,40 @@ pub fn endpoint_role(auth_role: Option<&str>, actor: ActorRole) -> String {
     }
 }
 
-/// Build an on-wire observation. `None` when the result could not be represented
-/// (exotic method, over-long path): coverage must never fail the request itself.
+pub fn non_auth_request_headers_map(
+    headers: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    headers
+        .iter()
+        .filter(|(k, _)| {
+            let trimmed = k.trim();
+            !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("proxy-authorization")
+                && !trimmed.eq_ignore_ascii_case("proxy-connection")
+                && !holmes_kernel::OperationExtractorRule::is_forbidden_auth_header(trimmed)
+                && !crate::redaction::is_sensitive_header_name(trimmed)
+        })
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.clone()))
+        .collect()
+}
+
+pub fn strict_physical_envelope_calibration(
+    state: Option<&CaseState>,
+    norm_origin: &str,
+) -> Option<holmes_kernel::OriginEnvelopeCalibration> {
+    let cal = state?.origin_envelope_calibrations.get(norm_origin)?;
+    let mut filtered = cal.clone();
+    filtered
+        .success_codes
+        .retain(|_, src| *src == holmes_kernel::CalibrationSource::PhysicalAnchor);
+    Some(filtered)
+}
+
+/// Build an on-wire observation using verified `OriginProtocolExtractors` and physical/calibrated
+/// envelope classification (`WP8` `14.2`). `None` when the result could not be represented.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn wire_observation(
+pub(crate) fn wire_observation_with_state(
+    state: Option<&CaseState>,
     exec_id: &str,
     method_upper: &str,
     parsed: &Url,
@@ -2235,34 +2451,51 @@ pub(crate) fn wire_observation(
     let req_header_names: BTreeSet<String> = req_headers
         .keys()
         .map(|k| k.trim().to_ascii_lowercase())
-        .filter(|k| !k.is_empty() && k.len() <= 128)
+        .filter(|k| {
+            !k.is_empty() && k.len() <= 128 && k != "proxy-authorization" && k != "proxy-connection"
+        })
         .take(64)
         .collect();
+    let non_auth_headers = non_auth_request_headers_map(req_headers);
+    let norm_origin = holmes_kernel::normalize_web_origin_url(parsed.as_str())
+        .unwrap_or_else(|| parsed.origin().ascii_serialization());
+    let proto_spec = state.and_then(|s| s.origin_protocol_extractors.get(&norm_origin));
+    let strict_cal = strict_physical_envelope_calibration(state, &norm_origin);
     let req_body_keys = EndpointObservation::extract_json_body_keys(body);
-    let response_envelope_deny_hint = status.is_some_and(|st| {
-        EndpointObservation::detect_response_envelope_deny_hint(
-            st,
-            content_type.as_deref(),
-            resp_body_bytes,
-        )
-    });
     let (envelope_verdict, business_code) = match status {
         Some(st) if (200..300).contains(&st) => {
-            let (v, code) = EndpointObservation::classify_envelope_physical(
+            let (v, code) = EndpointObservation::classify_envelope_with_spec(
                 st,
                 content_type.as_deref(),
                 resp_body_bytes,
+                proto_spec,
+                strict_cal.as_ref(),
             );
             (Some(v), code)
         }
         _ => (None, None),
     };
+    let response_envelope_deny_hint = envelope_verdict
+        == Some(holmes_kernel::EnvelopeVerdict::BusinessDenied)
+        || status.is_some_and(|st| {
+            EndpointObservation::detect_response_envelope_deny_hint(
+                st,
+                content_type.as_deref(),
+                resp_body_bytes,
+            )
+        });
     let observation = EndpointObservation {
         method: method_upper.to_string(),
         origin: parsed.origin().ascii_serialization(),
         path: parsed.path().to_string(),
         path_template: endpoint_path_template(parsed.path()),
-        operation: EndpointObservation::extract_operation(method_upper, parsed.as_str(), body),
+        operation: EndpointObservation::extract_operation_with_spec(
+            method_upper,
+            parsed.as_str(),
+            Some(&non_auth_headers),
+            body,
+            proto_spec,
+        ),
         role: endpoint_role(auth_role, actor),
         vector: endpoint_vector(parsed.path(), parsed.query().unwrap_or(""), body),
         status,
@@ -2280,27 +2513,31 @@ pub(crate) fn wire_observation(
         response_envelope_deny_hint,
         envelope_verdict,
         business_code,
+        attempt_id: None,
     };
     observation.validate().ok()?;
     Some(observation)
 }
 
-pub(crate) fn denied_observation(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn denied_observation_with_state(
+    state: Option<&CaseState>,
     exec_id: &str,
     method_upper: &str,
     parsed: &Url,
     auth_role: Option<&str>,
+    req_headers: &BTreeMap<String, String>,
     body: Option<&str>,
     intent_id: Option<String>,
     actor: ActorRole,
 ) -> Option<EndpointObservation> {
-    let empty_headers = BTreeMap::new();
-    let mut obs = wire_observation(
+    let mut obs = wire_observation_with_state(
+        state,
         exec_id,
         method_upper,
         parsed,
         auth_role,
-        &empty_headers,
+        req_headers,
         body,
         intent_id,
         actor,
@@ -2317,22 +2554,25 @@ pub(crate) fn denied_observation(
     Some(obs)
 }
 
-fn transport_error_observation(
+#[allow(clippy::too_many_arguments)]
+fn transport_error_observation_with_state(
+    state: Option<&CaseState>,
     exec_id: &str,
     method_upper: &str,
     parsed: &Url,
     auth_role: Option<&str>,
+    req_headers: &BTreeMap<String, String>,
     body: Option<&str>,
     intent_id: Option<String>,
     actor: ActorRole,
 ) -> Option<EndpointObservation> {
-    let empty_headers = BTreeMap::new();
-    let mut obs = wire_observation(
+    let mut obs = wire_observation_with_state(
+        state,
         exec_id,
         method_upper,
         parsed,
         auth_role,
-        &empty_headers,
+        req_headers,
         body,
         intent_id,
         actor,

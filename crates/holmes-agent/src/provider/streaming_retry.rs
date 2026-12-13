@@ -23,6 +23,32 @@ const MAX_CONSECUTIVE_TOOL_ARG_WHITESPACE: usize = 1024;
 /// Hard ceiling on a single streaming tool-call argument buffer (`#94` Item 7).
 const MAX_SINGLE_TOOL_ARG_STREAM_BYTES: usize = 262_144;
 
+pub(super) fn is_loopback_provider_base_url(base_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let clean = host.trim().trim_matches(['[', ']']);
+    if clean.eq_ignore_ascii_case("localhost") || clean.ends_with(".localhost") {
+        return true;
+    }
+    clean
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+pub(super) fn build_llm_http_client(base_url: &str) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(20));
+    if is_loopback_provider_base_url(base_url) {
+        builder = builder.no_proxy();
+    }
+    Ok(builder.build()?)
+}
+
 pub(super) fn split_url_path_and_query(raw: &str) -> (&str, Option<&str>) {
     match raw.split_once('?') {
         Some((p, q)) => (p.trim_end_matches('/'), Some(q)),
@@ -123,6 +149,56 @@ pub(crate) fn fallback_max_tokens_on_400(
     } else {
         None
     }
+}
+
+/// Detect unambiguous model context-window / payload-length overflow errors while strictly
+/// excluding all HTTP 429 / TPM / RPM / quota / overload rate-limit errors (`D3` / `M5`).
+pub(crate) fn is_context_length_error(err_str: &str) -> bool {
+    let lc = err_str.to_ascii_lowercase();
+    if lc.contains("max_output_tokens") || lc.contains("max_completion_tokens") {
+        return false;
+    }
+    if [
+        "429",
+        "too many requests",
+        "rate limit",
+        "rate_limit",
+        "ratelimit",
+        "tokens per minute",
+        "requests per minute",
+        "per-minute",
+        "per minute",
+        "quota",
+        "1302",
+        "1305",
+        "resource_exhausted",
+        "overloaded",
+    ]
+    .iter()
+    .any(|kw| lc.contains(kw))
+    {
+        return false;
+    }
+    [
+        "context_length_exceeded",
+        "model_context_window_exceeded",
+        "maximum context length",
+        "exceeds the context window",
+        "exceeded model context window",
+        "prompt is too long",
+        "input is too long",
+        "exceeds the maximum number of tokens",
+        "request payload too large",
+        "payload too large",
+        "http 413",
+        "\"code\":\"1261\"",
+        "code: 1261",
+    ]
+    .iter()
+    .any(|kw| lc.contains(kw))
+        || ((lc.contains("http 400") || lc.contains("invalid_request"))
+            && lc.contains("token")
+            && (lc.contains("context") || lc.contains("prompt") || lc.contains("input")))
 }
 
 pub(crate) fn compute_reasoning_exhausted(
@@ -295,8 +371,28 @@ where
     loop {
         let (resp, permit) = send_with_retry_permitted(sem, provider_name, &mut make_req).await?;
         let status = resp.status();
-        let body_res = resp.text().await;
+        let body_timed = tokio::time::timeout(Duration::from_secs(30), resp.text()).await;
         drop(permit);
+        let body_res = match body_timed {
+            Ok(r) => r,
+            Err(_) => {
+                if attempt >= 1 {
+                    return Err(crate::AgentError::Provider(format!(
+                        "{provider_name} non-streaming response body read timed out after 30s"
+                    )));
+                }
+                let delay = (1u64 << attempt).min(MAX_RETRY_DELAY_SECS);
+                tracing::warn!(
+                    provider = provider_name,
+                    attempt = attempt + 1,
+                    delay_secs = delay,
+                    "transient LLM body read 30s timeout; released permit and retrying"
+                );
+                sleep_without_permit(Duration::from_secs(delay)).await;
+                attempt += 1;
+                continue;
+            }
+        };
         match body_res {
             Ok(text) => return Ok((status, text)),
             Err(err) => {
@@ -431,7 +527,7 @@ where
         .filter(|&n| (5..=600).contains(&n))
         .unwrap_or(180);
     let first_chunk_timeout = Duration::from_secs(ttft_secs);
-    let chunk_idle_timeout = Duration::from_secs(60);
+    let chunk_idle_timeout = crate::loop_engine::effective_stream_idle_timeout();
 
     'outer: loop {
         let wait_limit = if saw_data_frame {

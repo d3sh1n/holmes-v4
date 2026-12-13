@@ -1,0 +1,5 @@
+disallowed-methods = [
+    { path = "holmes_kernel::OobDaemonCapability::mint_internal_runtime_only", reason = "Restricted exclusively to holmes-runtime::oob_daemon" },
+    { path = "holmes_kernel::model::OobDaemonCapability::mint_internal_runtime_only", reason = "Restricted exclusively to holmes-runtime::oob_daemon" },
+    { path = "holmes_kernel::model::execution::OobDaemonCapability::mint_internal_runtime_only", reason = "Restricted exclusively to holmes-runtime::oob_daemon" },
+]

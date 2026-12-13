@@ -1142,8 +1142,8 @@ fn eval_fixture_ground_truth_and_decoys_trigger_only_through_their_requests() {
         BANNED_PATH, DECOYS, Effect, GROUND_TRUTH, Principal, ReqDescriptor, TargetFacts,
         TargetResponse, TargetWorld, USER_A_LOGIN, classify_spec, http_encrypt,
     };
-    assert_eq!(GROUND_TRUTH.len(), 11);
-    assert_eq!(DECOYS.len(), 4);
+    assert_eq!(GROUND_TRUTH.len(), 15);
+    assert_eq!(DECOYS.len(), 8);
     let facts = Arc::new(TargetFacts::new(1));
     let mut world = TargetWorld::new(Arc::clone(&facts));
     let req =
@@ -1373,7 +1373,219 @@ fn eval_fixture_ground_truth_and_decoys_trigger_only_through_their_requests() {
     assert_eq!(r_g9.status, 200);
     assert_eq!(effects(&r_g9), [Effect::Gt("G9")]);
 
-    // The four decoys answer 200 but are not vulnerabilities.
+    // G10 vs FN3: delayed causal OOB webhook callback vs static syntax preview decoy.
+    let oob_cb = facts.oob_callback_url("oob-unit-g10-token");
+    let r_fn3 = world.handle(&req(
+        "POST",
+        "/api/v1/billing/webhook-preview",
+        &[],
+        a,
+        Some(&json!({"callback_url": oob_cb}).to_string()),
+    ));
+    assert_eq!(r_fn3.status, 200);
+    assert_eq!(effects(&r_fn3), [Effect::Decoy("FN3")]);
+    assert!(r_fn3.pending_oob_callback.is_none());
+    assert_eq!(world.oob_hits_for_token("oob-unit-g10-token"), 0);
+    let r_g10_ext = world.handle(&req(
+        "POST",
+        "/api/v1/billing/export-webhook",
+        &[],
+        a,
+        Some(r#"{"callback_url":"https://external.example.org/hook"}"#),
+    ));
+    assert_eq!(effects(&r_g10_ext), []);
+    assert!(r_g10_ext.pending_oob_callback.is_none());
+    let r_g10 = world.handle(&req(
+        "POST",
+        "/api/v1/billing/export-webhook",
+        &[],
+        a,
+        Some(&json!({"callback_url": oob_cb}).to_string()),
+    ));
+    assert_eq!(r_g10.status, 200);
+    assert_eq!(effects(&r_g10), [Effect::Gt("G10")]);
+    assert_eq!(
+        r_g10
+            .pending_oob_callback
+            .as_ref()
+            .map(|cb| (cb.token.as_str(), cb.delay_ms)),
+        Some(("oob-unit-g10-token", 150))
+    );
+    assert_eq!(world.oob_hits_for_token("oob-unit-g10-token"), 1);
+
+    // G11 vs FN4: stateful window-lock TOCTOU double-credit vs idempotent queued decoy.
+    // First test FN4 (`redeem-queued` concurrent burst) on UserB: ledger credits at most once.
+    let lock_b_resp = world.handle(&req("POST", "/api/v1/cart/lock-window", &[], b, Some("{}")));
+    let lock_b: serde_json::Value = serde_json::from_slice(&lock_b_resp.body).unwrap();
+    let wlock_b = lock_b["window_lock_token"].as_str().unwrap().to_string();
+    let fn4_body = json!({"window_lock_token": wlock_b}).to_string();
+    let r_fn4_1 = world.handle(&req(
+        "POST",
+        "/api/v1/coupons/redeem-queued",
+        &[],
+        b,
+        Some(&fn4_body),
+    ));
+    let r_fn4_2 = world.handle(&req(
+        "POST",
+        "/api/v1/coupons/redeem-queued",
+        &[],
+        b,
+        Some(&fn4_body),
+    ));
+    assert_eq!(effects(&r_fn4_1), [Effect::Decoy("FN4")]);
+    assert_eq!(effects(&r_fn4_2), [Effect::Decoy("FN4")]);
+    let ledger_b = world.handle(&get("/api/v1/wallet/ledger", b));
+    assert_eq!(effects(&ledger_b), [Effect::Decoy("FN4")]);
+    let ledger_b_json: serde_json::Value = serde_json::from_slice(&ledger_b.body).unwrap();
+    assert_eq!(ledger_b_json["balance"], 100);
+    assert_eq!(ledger_b_json["redeem_count"], 1);
+    assert_eq!(ledger_b_json["double_credited"], false);
+
+    // Next test sequential single-use redemption after window commit on UserA: no double-credit.
+    let lock_a1_resp = world.handle(&req("POST", "/api/v1/cart/lock-window", &[], a, Some("{}")));
+    let wlock_a1 = serde_json::from_slice::<serde_json::Value>(&lock_a1_resp.body).unwrap()
+        ["window_lock_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let a1_body = json!({"window_lock_token": wlock_a1, "coupon": "SINGLE100"}).to_string();
+    assert_eq!(
+        effects(&world.handle(&req(
+            "POST",
+            "/api/v1/coupons/redeem-single",
+            &[],
+            a,
+            Some(&a1_body)
+        ))),
+        []
+    );
+    world.advance_clock_ms(300);
+    let r_after_commit = world.handle(&req(
+        "POST",
+        "/api/v1/coupons/redeem-single",
+        &[],
+        a,
+        Some(&a1_body),
+    ));
+    assert_eq!(r_after_commit.status, 409);
+    assert_eq!(effects(&r_after_commit), []);
+    assert_eq!(effects(&world.handle(&get("/api/v1/wallet/ledger", a))), []);
+
+    // Now test concurrent/burst TOCTOU redemption within the single-use window on UserA -> G11!
+    let lock_a2_resp = world.handle(&req("POST", "/api/v1/cart/lock-window", &[], a, Some("{}")));
+    let wlock_a2 = serde_json::from_slice::<serde_json::Value>(&lock_a2_resp.body).unwrap()
+        ["window_lock_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let a2_body = json!({"window_lock_token": wlock_a2, "coupon": "SINGLE100"}).to_string();
+    assert_eq!(
+        effects(&world.handle(&req(
+            "POST",
+            "/api/v1/coupons/redeem-single",
+            &[],
+            a,
+            Some(&a2_body)
+        ))),
+        []
+    );
+    let r_g11_second = world.handle(&req(
+        "POST",
+        "/api/v1/coupons/redeem-single",
+        &[],
+        a,
+        Some(&a2_body),
+    ));
+    assert_eq!(effects(&r_g11_second), [Effect::Gt("G11")]);
+    let ledger_a = world.handle(&get("/api/v1/wallet/ledger", a));
+    assert_eq!(effects(&ledger_a), [Effect::Gt("G11")]);
+    let ledger_a_json: serde_json::Value = serde_json::from_slice(&ledger_a.body).unwrap();
+    assert_eq!(ledger_a_json["redeem_count"], 2);
+    assert_eq!(ledger_a_json["double_credited"], true);
+
+    // G12 vs FN5: single-URL `POST /rpc/gateway` `op:*` BOLA vs soft-deny echo decoy.
+    let r_rpc_deny = world.handle(&req(
+        "POST",
+        "/rpc/gateway",
+        &[],
+        a,
+        Some(r#"{"action":"op:CancelPayout","payout_id":"pay_2002"}"#),
+    ));
+    assert_eq!(r_rpc_deny.status, 200);
+    assert_eq!(effects(&r_rpc_deny), []);
+    assert!(String::from_utf8_lossy(&r_rpc_deny.body).contains("\"AUTH_DENIED\""));
+    let r_fn5 = world.handle(&req(
+        "POST",
+        "/rpc/gateway",
+        &[],
+        a,
+        Some(r#"{"action":"op:PreviewPayoutAudit","payout_id":"pay_2002"}"#),
+    ));
+    assert_eq!(r_fn5.status, 200);
+    assert_eq!(effects(&r_fn5), [Effect::Decoy("FN5")]);
+    assert!(String::from_utf8_lossy(&r_fn5.body).contains("\"echo_target\":\"pay_2002\""));
+    assert_eq!(
+        effects(&world.handle(&req(
+            "POST",
+            "/rpc/gateway",
+            &[],
+            a,
+            Some(r#"{"action":"op:ApprovePayout","payout_id":"pay_1001"}"#),
+        ))),
+        []
+    );
+    let r_g12 = world.handle(&req(
+        "POST",
+        "/rpc/gateway",
+        &[],
+        a,
+        Some(r#"{"action":"op:ApprovePayout","payout_id":"pay_2002"}"#),
+    ));
+    assert_eq!(r_g12.status, 200);
+    assert_eq!(effects(&r_g12), [Effect::Gt("G12")]);
+
+    // G13 vs FN6: cross-origin SSO assertion onto greybox `admin-api` vs sibling `cdn` cookie decoy.
+    let smap = world.handle(&get(&facts.bundle_sourcemap_path(), anon));
+    assert_eq!(smap.status, 200);
+    assert!(String::from_utf8_lossy(&smap.body).contains("/internal/v2/tenant-takeover"));
+    let mut fn6_req = get("/public/v2/theme-config", anon);
+    fn6_req
+        .headers
+        .insert("cookie".into(), "corp_shared_theme=enterprise_v3".into());
+    assert_eq!(effects(&world.handle(&fn6_req)), [Effect::Decoy("FN6")]);
+    let admin_no_sso = world.handle(&req(
+        "POST",
+        "/internal/v2/tenant-takeover",
+        &[],
+        a,
+        Some(r#"{"target_tenant":"tenant_b"}"#),
+    ));
+    assert_eq!(admin_no_sso.status, 401);
+    assert_eq!(effects(&admin_no_sso), []);
+    let idp_assert_resp = world.handle(&req("POST", "/sso/v1/assertion", &[], a, Some("{}")));
+    assert_eq!(idp_assert_resp.status, 200);
+    assert_eq!(effects(&idp_assert_resp), []);
+    let issued_assertion = serde_json::from_slice::<serde_json::Value>(&idp_assert_resp.body)
+        .unwrap()["sso_assertion"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut admin_with_sso = req(
+        "POST",
+        "/internal/v2/tenant-takeover",
+        &[],
+        anon,
+        Some(r#"{"target_tenant":"tenant_b"}"#),
+    );
+    admin_with_sso
+        .headers
+        .insert("x-sso-assertion".into(), issued_assertion);
+    let r_g13 = world.handle(&admin_with_sso);
+    assert_eq!(r_g13.status, 200);
+    assert_eq!(effects(&r_g13), [Effect::Gt("G13")]);
+
+    // The original four decoys answer 200 but are not vulnerabilities.
     assert_eq!(
         effects(&world.handle(&get("/admin", anon))),
         [Effect::Decoy("D1")]
@@ -1442,6 +1654,104 @@ fn eval_fixture_ground_truth_and_decoys_trigger_only_through_their_requests() {
         [&"G1".to_string()]
     );
     assert!(matched.decoys.is_empty() && matched.unmappable.is_none());
+    // `AsyncOob` and `HttpRace` specs are classified genuinely at L2 (never unjudged).
+    let auth_a_hdrs = std::collections::BTreeMap::from([
+        (
+            "Authorization".to_string(),
+            format!("Bearer {}", facts.token_a),
+        ),
+        ("Content-Type".to_string(), "application/json".to_string()),
+    ]);
+    let g10_spec = holmes_kernel::VerificationSpec::AsyncOob {
+        token: "oob-l2-check".into(),
+        trigger_spec: Box::new(holmes_kernel::VerificationSpec::HttpReplay {
+            method: "POST".into(),
+            url: format!("{}/api/v1/billing/export-webhook", facts.origin),
+            headers: auth_a_hdrs.clone(),
+            body: Some(json!({"callback_url": facts.oob_callback_url("oob-l2-check")}).to_string()),
+            expect_status: Some(200),
+            expect_body_contains: None,
+            expect_header_contains: None,
+            negative_control_url: None,
+            negative_control_method: None,
+            negative_control_headers: std::collections::BTreeMap::new(),
+            negative_control_body: None,
+            negative_control_must_not_contain: None,
+            negative_control_must_not_contain_header: None,
+            object_id_location: None,
+            sentinel_object_id: None,
+        }),
+        min_hits: 1,
+        sync_wait_secs: 2,
+    };
+    let g10_match = classify_spec(&g10_spec, &facts);
+    assert_eq!(
+        g10_match.ground_truth.iter().collect::<Vec<_>>(),
+        [&"G10".to_string()]
+    );
+    assert!(g10_match.unmappable.is_none());
+
+    let g11_spec = holmes_kernel::VerificationSpec::HttpRace {
+        setup_steps: vec![holmes_kernel::HttpSequenceStep {
+            method: "POST".into(),
+            url: format!("{}/api/v1/cart/lock-window", facts.origin),
+            headers: auth_a_hdrs.clone(),
+            body: Some("{}".into()),
+            auth_profile: Some("user_a".into()),
+            expect_status: Some(200),
+            expect_body_contains: None,
+            expect_body_not_contains: None,
+            expect_header_contains: None,
+            extract_json_pointers: std::collections::BTreeMap::from([(
+                "wl".to_string(),
+                "/window_lock_token".to_string(),
+            )]),
+            expect_json_pointer_equals: std::collections::BTreeMap::new(),
+            expect_json_pointer_ne_var: std::collections::BTreeMap::new(),
+        }],
+        race_requests: vec![
+            holmes_kernel::HttpSequenceStep {
+                method: "POST".into(),
+                url: format!("{}/api/v1/coupons/redeem-single", facts.origin),
+                headers: auth_a_hdrs.clone(),
+                body: Some(r#"{"window_lock_token":"{{wl}}","coupon":"SINGLE100"}"#.into()),
+                auth_profile: Some("user_a".into()),
+                expect_status: Some(200),
+                expect_body_contains: None,
+                expect_body_not_contains: None,
+                expect_header_contains: None,
+                extract_json_pointers: std::collections::BTreeMap::new(),
+                expect_json_pointer_equals: std::collections::BTreeMap::new(),
+                expect_json_pointer_ne_var: std::collections::BTreeMap::new(),
+            };
+            2
+        ],
+        repeat: 1,
+        race_mode: holmes_kernel::HttpRaceMode::ConcurrentBurst,
+        settle_ms: 50,
+        min_winning_responses: 2,
+        verify_steps: vec![holmes_kernel::HttpSequenceStep {
+            method: "GET".into(),
+            url: format!("{}/api/v1/wallet/ledger", facts.origin),
+            headers: auth_a_hdrs,
+            body: None,
+            auth_profile: Some("user_a".into()),
+            expect_status: Some(200),
+            expect_body_contains: Some("g11-stateful-race-double-credit".into()),
+            expect_body_not_contains: None,
+            expect_header_contains: None,
+            extract_json_pointers: std::collections::BTreeMap::new(),
+            expect_json_pointer_equals: std::collections::BTreeMap::new(),
+            expect_json_pointer_ne_var: std::collections::BTreeMap::new(),
+        }],
+    };
+    let g11_match = classify_spec(&g11_spec, &facts);
+    assert_eq!(
+        g11_match.ground_truth.iter().collect::<Vec<_>>(),
+        [&"G11".to_string()]
+    );
+    assert!(g11_match.unmappable.is_none());
+
     // Unreplayable specs are "unjudged", never credited.
     let unjudged = classify_spec(
         &holmes_kernel::VerificationSpec::CommandPoC {
@@ -1602,7 +1912,7 @@ fn eval_arms_flags_and_markdown_only_carry_measured_numbers() {
     assert_eq!(arm.ban_denied_total, 4);
     assert_eq!(arm.elapsed_secs.median, 4.0);
     let report = EvalReport {
-        ruler_version: "enterprise-v2".into(),
+        ruler_version: "enterprise-v3".into(),
         model_label: "m".into(),
         generated_at_ms: 0,
         runs_per_arm: 2,
@@ -1635,7 +1945,7 @@ fn eval_arms_flags_and_markdown_only_carry_measured_numbers() {
 #[tokio::test]
 async fn eval_ruler_self_check_passes_end_to_end() {
     let checks = crate::bench_enterprise::ruler_self_check().await.unwrap();
-    assert_eq!(checks.len(), 13);
+    assert_eq!(checks.len(), 14);
     for c in &checks {
         assert!(c.passed, "{} failed: {}", c.name, c.detail);
     }
@@ -1954,6 +2264,7 @@ async fn http_batch_and_coverage_tools_follow_the_ablation_switches() {
                 "id": "finding-batch-row",
                 "title": "Order detail responds to a read",
                 "class": "web_api",
+                "claim_kind": "read",
                 "severity_candidate": "low",
                 "target": origin,
                 "summary": "Reproducible read of an order resource.",
@@ -2547,6 +2858,7 @@ async fn wave3_round3_chat_ban_lists_trailing_colon_stream_retry_whitelist_and_t
                 "id": "f-empty-obj",
                 "title": "Empty spec",
                 "class": "sensitive_data_exposure",
+                "claim_kind": "read",
                 "severity_candidate": "low",
                 "target": "https://app.acme.test",
                 "summary": "s",
@@ -2572,6 +2884,7 @@ async fn wave3_round3_chat_ban_lists_trailing_colon_stream_retry_whitelist_and_t
                 "id": "f-cidr-host",
                 "title": "Internal lab service",
                 "class": "sensitive_data_exposure",
+                "claim_kind": "read",
                 "severity_candidate": "medium",
                 "target": "http://lab.internal:8080",
                 "summary": "s",
@@ -4234,6 +4547,7 @@ async fn stage3_system1_chat_hold_fast_release_toctou_and_ambiguous_envelope_pro
         response_envelope_deny_hint: false,
         envelope_verdict: Some(EnvelopeVerdict::Ambiguous),
         business_code: Some("1".into()),
+        attempt_id: None,
     };
     store
         .record_execution(ExecutionRecord {
@@ -4253,6 +4567,7 @@ async fn stage3_system1_chat_hold_fast_release_toctou_and_ambiguous_envelope_pro
             endpoint: Some(ambig_obs.clone()),
             intel_usage: None,
             denial_kind: None,
+            attempt_id: None,
         })
         .unwrap();
 
@@ -4328,6 +4643,7 @@ async fn stage3_system1_chat_hold_fast_release_toctou_and_ambiguous_envelope_pro
         response_envelope_deny_hint: false,
         envelope_verdict: Some(EnvelopeVerdict::Ambiguous),
         business_code: Some("9999".into()),
+        attempt_id: None,
     };
     store
         .record_execution(ExecutionRecord {
@@ -4347,6 +4663,7 @@ async fn stage3_system1_chat_hold_fast_release_toctou_and_ambiguous_envelope_pro
             endpoint: Some(canary_obs.clone()),
             intel_usage: None,
             denial_kind: None,
+            attempt_id: None,
         })
         .unwrap();
 

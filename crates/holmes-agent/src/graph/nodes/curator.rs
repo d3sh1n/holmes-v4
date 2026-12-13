@@ -1,7 +1,7 @@
 //! `CuratorNode` batch deduplication, spec repair, and job status tracking (`#101` Slice 3).
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
@@ -35,6 +35,10 @@ pub struct CuratorRunSummary {
     pub reverify_triggered: Vec<String>,
     pub active_findings_after: usize,
     pub curator_summary: String,
+    #[serde(default)]
+    pub had_batch_errors: bool,
+    #[serde(default)]
+    pub aborted_by_pause_or_cancel: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -51,10 +55,50 @@ pub struct CuratorJobStatus {
     pub updated_at_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CuratorPassMode {
+    #[default]
+    FullQuiescent,
+    ActiveVerifiedMergeOnly,
+}
+
+fn curation_job_mutex_slot(case_id: &str) -> Arc<AtomicBool> {
+    static MUTEX_MAP: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
+    let map = MUTEX_MAP.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(case_id.to_string())
+            .or_insert_with(|| Arc::new(AtomicBool::new(false))),
+    )
+}
+
+pub(crate) fn try_claim_curation_mutex(case_id: &str) -> bool {
+    curation_job_mutex_slot(case_id)
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+}
+
+pub(crate) fn release_curation_mutex(case_id: &str) {
+    curation_job_mutex_slot(case_id).store(false, Ordering::SeqCst);
+}
+
 pub(crate) fn curator_status_slot(case_id: &str) -> Arc<Mutex<CuratorJobStatus>> {
     static STATUS_MAP: OnceLock<Mutex<HashMap<String, Arc<Mutex<CuratorJobStatus>>>>> =
         OnceLock::new();
     let map = STATUS_MAP.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(case_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(CuratorJobStatus::default()))),
+    )
+}
+
+pub(crate) fn spec_repair_status_slot(case_id: &str) -> Arc<Mutex<CuratorJobStatus>> {
+    static REPAIR_STATUS_MAP: OnceLock<Mutex<HashMap<String, Arc<Mutex<CuratorJobStatus>>>>> =
+        OnceLock::new();
+    let map = REPAIR_STATUS_MAP.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     Arc::clone(
         guard
@@ -70,11 +114,44 @@ pub fn get_curator_status(case_id: &str) -> CuratorJobStatus {
     guard.clone()
 }
 
-/// Atomically claim a `Curator` run for `case_id`. Returns `false` if one is already running.
+/// Snapshot the live or most recent `Spec-Repair` job status for `case_id` (`v4.2.3` `P1.6`).
+pub fn get_spec_repair_status(case_id: &str) -> CuratorJobStatus {
+    let slot = spec_repair_status_slot(case_id);
+    let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    guard.clone()
+}
+
+/// Atomically claim a `Curator` run for `case_id` (acquiring the shared curation mutex while
+/// writing ONLY to `curator_status_slot`). Returns `false` if Curator or Spec-Repair is running.
 pub fn try_claim_curator_job(case_id: &str, initial_phase: impl Into<String>) -> bool {
+    if !try_claim_curation_mutex(case_id) {
+        return false;
+    }
     let slot = curator_status_slot(case_id);
     let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
     if guard.running {
+        release_curation_mutex(case_id);
+        return false;
+    }
+    *guard = CuratorJobStatus {
+        running: true,
+        phase: initial_phase.into(),
+        updated_at_ms: now_ms(),
+        ..CuratorJobStatus::default()
+    };
+    true
+}
+
+/// Atomically claim a `Spec-Repair` run for `case_id` (acquiring the shared curation mutex while
+/// writing ONLY to `spec_repair_status_slot`). Returns `false` if Curator or Spec-Repair is running.
+pub fn try_claim_spec_repair_job(case_id: &str, initial_phase: impl Into<String>) -> bool {
+    if !try_claim_curation_mutex(case_id) {
+        return false;
+    }
+    let slot = spec_repair_status_slot(case_id);
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.running {
+        release_curation_mutex(case_id);
         return false;
     }
     *guard = CuratorJobStatus {
@@ -92,21 +169,32 @@ pub(crate) fn abort_claimed_curator_job(case_id: &str, phase: impl Into<String>)
     g.running = false;
     g.phase = phase.into();
     g.updated_at_ms = now_ms();
+    release_curation_mutex(case_id);
 }
 
-struct CuratorJobGuard {
-    slot: Arc<Mutex<CuratorJobStatus>>,
-    finalized: bool,
+pub(crate) fn abort_claimed_spec_repair_job(case_id: &str, phase: impl Into<String>) {
+    let slot = spec_repair_status_slot(case_id);
+    let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
+    g.running = false;
+    g.phase = phase.into();
+    g.updated_at_ms = now_ms();
+    release_curation_mutex(case_id);
+}
+
+pub(super) struct CuratorJobGuard {
+    pub(super) case_id: String,
+    pub(super) slot: Arc<Mutex<CuratorJobStatus>>,
+    pub(super) finalized: bool,
 }
 
 impl CuratorJobGuard {
-    fn update<F: FnOnce(&mut CuratorJobStatus)>(&self, f: F) {
+    pub(super) fn update<F: FnOnce(&mut CuratorJobStatus)>(&self, f: F) {
         let mut g = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut g);
         g.updated_at_ms = now_ms();
     }
 
-    fn finish_ok(&mut self, summary: &CuratorRunSummary, warning: Option<String>) {
+    pub(super) fn finish_ok(&mut self, summary: &CuratorRunSummary, warning: Option<String>) {
         let mut g = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         g.running = false;
         g.batches_done = g.batches_total;
@@ -120,15 +208,17 @@ impl CuratorJobGuard {
         );
         g.last_error = warning;
         g.updated_at_ms = now_ms();
+        release_curation_mutex(&self.case_id);
         self.finalized = true;
     }
 
-    fn finish_err(&mut self, err_msg: String) {
+    pub(super) fn finish_err(&mut self, err_msg: String) {
         let mut g = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         g.running = false;
         g.phase = "编审执行中断".into();
         g.last_error = Some(err_msg);
         g.updated_at_ms = now_ms();
+        release_curation_mutex(&self.case_id);
         self.finalized = true;
     }
 }
@@ -142,6 +232,7 @@ impl Drop for CuratorJobGuard {
                 g.last_error = Some("Curator 任务被中止".into());
             }
             g.updated_at_ms = now_ms();
+            release_curation_mutex(&self.case_id);
         }
     }
 }
@@ -153,6 +244,7 @@ struct CuratorBatchHooks<'a> {
     executor: &'a ToolExecutor,
     ctx: &'a ToolContext,
     ablation: AblationSwitches,
+    pass_mode: CuratorPassMode,
     fallback_state: Arc<CaseState>,
     batch_num: usize,
     batches_total: usize,
@@ -230,6 +322,73 @@ impl TurnHooks for CuratorBatchHooks<'_> {
     }
 
     async fn execute_tool(&mut self, _phase: LoopPhase, tc: &ToolCall) -> ToolExecutionOutput {
+        if self.pass_mode == CuratorPassMode::ActiveVerifiedMergeOnly
+            && tc.name == "curate_findings"
+        {
+            let cur_st = self
+                .broker
+                .store()
+                .read_arc()
+                .unwrap_or_else(|_| Arc::clone(&self.fallback_state));
+            let mut sanitized_patches = Vec::new();
+            if let Some(arr) = tc
+                .arguments
+                .get("patches")
+                .and_then(serde_json::Value::as_array)
+            {
+                for item in arr {
+                    let Some(mut obj) = item.as_object().cloned() else {
+                        continue;
+                    };
+                    let Some(fid) = obj
+                        .get("finding_id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|id| {
+                            cur_st
+                                .findings
+                                .get(*id)
+                                .is_some_and(|f| f.status == FindingStatus::Verified)
+                        })
+                    else {
+                        continue;
+                    };
+                    let _ = fid;
+                    if let Some(target_id) = obj
+                        .get("merged_into")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        && !cur_st.findings.get(target_id).is_some_and(|tf| {
+                            matches!(tf.status, FindingStatus::Verified | FindingStatus::Signed)
+                        })
+                    {
+                        continue;
+                    }
+                    // ActiveVerifiedMergeOnly strictly forbids modifying verification specs
+                    // or rejecting/mutating status during active mission execution (`P1.7`).
+                    obj.remove("verification");
+                    obj.remove("status");
+                    obj.remove("reject_reason");
+                    sanitized_patches.push(serde_json::Value::Object(obj));
+                }
+            }
+            if sanitized_patches.is_empty() {
+                return ToolExecutionOutput {
+                    content: "{\"error\":\"ActiveVerifiedMergeOnly accepts only deduplication/merge/prose patches on `Verified` findings (cannot modify `Candidate` findings, `verification`, or `reject_reason`).\"}".into(),
+                    is_error: true,
+                    proposed_finding_id: None,
+                };
+            }
+            return self
+                .executor
+                .execute(
+                    self.ctx,
+                    "curate_findings",
+                    serde_json::json!({ "patches": sanitized_patches }),
+                )
+                .await;
+        }
         self.executor
             .execute(self.ctx, &tc.name, tc.arguments.clone())
             .await
@@ -403,6 +562,48 @@ pub(crate) async fn run_curator_pass_scoped(
     managed_by_reactor: bool,
     cancel_rx: Option<watch::Receiver<bool>>,
 ) -> Result<CuratorRunSummary> {
+    run_curator_pass_scoped_with_mode(
+        broker,
+        provider,
+        model,
+        fast_fallback,
+        verifier_model_label,
+        focus_instructions,
+        usage_tracker,
+        already_claimed,
+        claimed_case_id,
+        is_auto,
+        verifier_inflight,
+        only_finding_ids,
+        ablation,
+        managed_by_reactor,
+        CuratorPassMode::FullQuiescent,
+        cancel_rx,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_curator_pass_scoped_with_mode(
+    broker: RuntimeBroker,
+    provider: Arc<dyn LlmProvider>,
+    model: String,
+    fast_fallback: Option<(Arc<dyn LlmProvider>, String)>,
+    verifier_model_label: Option<String>,
+    focus_instructions: Option<String>,
+    usage_tracker: Option<Arc<UsageTracker>>,
+    already_claimed: bool,
+    claimed_case_id: Option<String>,
+    is_auto: bool,
+    verifier_inflight: Option<Arc<AtomicUsize>>,
+    only_finding_ids: Option<BTreeSet<String>>,
+    ablation: AblationSwitches,
+    managed_by_reactor: bool,
+    pass_mode: CuratorPassMode,
+    cancel_rx: Option<watch::Receiver<bool>>,
+) -> Result<CuratorRunSummary> {
+    let _ = verifier_model_label;
+    let _ = verifier_inflight;
     let fallback_case_id = claimed_case_id.or_else(|| {
         broker
             .store()
@@ -413,6 +614,7 @@ pub(crate) async fn run_curator_pass_scoped(
     });
     let mut pre_guard = if already_claimed {
         fallback_case_id.as_deref().map(|cid| CuratorJobGuard {
+            case_id: cid.to_string(),
             slot: curator_status_slot(cid),
             finalized: false,
         })
@@ -433,6 +635,7 @@ pub(crate) async fn run_curator_pass_scoped(
         g.finalized = true;
     }
     let mut job_guard = CuratorJobGuard {
+        case_id: case_id.clone(),
         slot: curator_status_slot(&case_id),
         finalized: false,
     };
@@ -477,7 +680,12 @@ pub(crate) async fn run_curator_pass_scoped(
         .findings
         .values()
         .filter(|f| {
-            f.status != FindingStatus::Rejected
+            let status_ok = if pass_mode == CuratorPassMode::ActiveVerifiedMergeOnly {
+                f.status == FindingStatus::Verified
+            } else {
+                f.status != FindingStatus::Rejected
+            };
+            status_ok
                 && only_finding_ids
                     .as_ref()
                     .is_none_or(|subset| subset.contains(&f.id))
@@ -521,13 +729,10 @@ pub(crate) async fn run_curator_pass_scoped(
         ..Default::default()
     };
 
-    let recon_excerpt = broker
+    let fallback_raw_recon = broker
         .fs_read("RECON_STATE.md", None, None)
         .ok()
-        .map(|r| {
-            crate::context::compile_scoped_recon_excerpt(r.trim(), &state0.focus_targets, 3_500)
-        })
-        .unwrap_or_default();
+        .filter(|r| !r.starts_with(holmes_kernel::RECON_VIEW_WATERMARK_PREFIX));
     let curator_system = build_curator_system_prompt();
     let focus_block = focus_instructions
         .as_deref()
@@ -554,10 +759,13 @@ pub(crate) async fn run_curator_pass_scoped(
         let active_batch_ids: Vec<String> = raw_batch_ids
             .iter()
             .filter(|id| {
-                cur_state
-                    .findings
-                    .get(*id)
-                    .is_some_and(|f| f.status != FindingStatus::Rejected)
+                cur_state.findings.get(*id).is_some_and(|f| {
+                    if pass_mode == CuratorPassMode::ActiveVerifiedMergeOnly {
+                        f.status == FindingStatus::Verified
+                    } else {
+                        f.status != FindingStatus::Rejected
+                    }
+                })
             })
             .cloned()
             .collect();
@@ -592,10 +800,27 @@ pub(crate) async fn run_curator_pass_scoped(
             revision: cur_state.revision,
         });
 
-        let batch_json = serde_json::to_string_pretty(
-            &crate::tools::build_compact_findings_batch_json(&cur_state, &active_batch_ids),
-        )
-        .unwrap_or_default();
+        let mut batch_val =
+            crate::tools::build_compact_findings_batch_json(&cur_state, &active_batch_ids);
+        if pass_mode == CuratorPassMode::ActiveVerifiedMergeOnly
+            && let Some(idx_arr) = batch_val
+                .get_mut("all_active_index")
+                .and_then(serde_json::Value::as_array_mut)
+        {
+            idx_arr.retain(|entry| {
+                entry
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|id| cur_state.findings.get(id))
+                    .is_some_and(|f| f.status == FindingStatus::Verified)
+            });
+        }
+        let batch_json = serde_json::to_string_pretty(&batch_val).unwrap_or_default();
+        let recon_excerpt = build_curator_targeted_recon_context(
+            &cur_state,
+            &active_batch_ids,
+            fallback_raw_recon.as_deref(),
+        );
 
         let mut messages = vec![LlmMessage::User {
             content: format!(
@@ -630,6 +855,7 @@ pub(crate) async fn run_curator_pass_scoped(
             executor: &executor,
             ctx: &ctx,
             ablation,
+            pass_mode,
             fallback_state: Arc::clone(&cur_state),
             batch_num: batch_idx + 1,
             batches_total,
@@ -661,6 +887,7 @@ pub(crate) async fn run_curator_pass_scoped(
             batch_cancel_error_json: "{\"error\":\"curator batch cancelled\"}",
             active_phase: PhaseSpec {
                 initial_turn_budget: 3,
+                token_budget: None,
                 temperature: Some(0.2),
                 token_policy: TokenEscalationPolicy::curator(),
                 rate_limit_retry: None,
@@ -673,6 +900,9 @@ pub(crate) async fn run_curator_pass_scoped(
         };
         let outcome =
             TurnRunner::run(runner_cfg, &mut messages, &mut batch_cancel_rx, &mut hooks).await;
+        if hooks.curate_had_error {
+            batch_errors.push(format!("第 {} 批存在补丁错误", batch_idx + 1));
+        }
         match outcome.active_stop {
             PhaseStopReason::Cancelled => {
                 cancelled_by_reactor = true;
@@ -772,6 +1002,7 @@ pub(crate) async fn run_curator_pass_scoped(
         }
     );
 
+    summary.had_batch_errors = !batch_errors.is_empty();
     let partial_warn = (!batch_errors.is_empty()).then(|| batch_errors.join("；"));
     job_guard.finish_ok(&summary, partial_warn);
     let _ = broker.events().send(RuntimeEvent::CaseUpdated {
@@ -790,4 +1021,135 @@ pub(crate) async fn run_curator_pass_scoped(
         ),
     );
     Ok(summary)
+}
+
+/// Target-filtered `<= 2_400`-char recon context for `Curator` batches (`A7` B5):
+/// injects only `note-op-recon` (`<= 1_000` Unicode chars) + `note-contract-*` matching the active
+/// batch's target origins (`<= 1_400` Unicode chars), omitting raw surface takeaways and live env
+/// transients; falls back to `compile_scoped_recon_excerpt` only for legacy unwatermarked files
+/// before any structured `note-op-recon` / `note-contract-*` ledger notes exist.
+pub(crate) fn build_curator_targeted_recon_context(
+    state: &CaseState,
+    batch_finding_ids: &[String],
+    fallback_unwatermarked_recon: Option<&str>,
+) -> String {
+    let tombstones = state.active_recon_tombstones(&BTreeSet::new());
+    let mut batch_origins: BTreeSet<String> = BTreeSet::new();
+    let mut batch_targets_lc: Vec<String> = Vec::new();
+    for fid in batch_finding_ids {
+        if let Some(f) = state.findings.get(fid) {
+            for orig in holmes_kernel::extract_finding_origins(f) {
+                batch_origins.insert(orig.to_ascii_lowercase());
+            }
+            let trimmed = f.target.trim();
+            if !trimmed.is_empty() {
+                if let Some(norm) = holmes_kernel::normalize_web_origin_url(trimmed) {
+                    batch_origins.insert(norm.to_ascii_lowercase());
+                }
+                batch_targets_lc.push(trimmed.to_ascii_lowercase());
+            }
+        }
+    }
+
+    let mut has_structured_recon = false;
+    let mut sections: Vec<String> = Vec::new();
+
+    if let Some(op_note) = state
+        .notes
+        .get(holmes_kernel::OPERATOR_RECON_NOTE_ID)
+        .filter(|n| {
+            !n.taint_carrying && !tombstones.contains(&n.id) && !n.content.trim().is_empty()
+        })
+    {
+        has_structured_recon = true;
+        let filtered_lines: Vec<&str> = op_note
+            .content
+            .lines()
+            .map(str::trim)
+            .filter(|l| {
+                !l.is_empty()
+                    && !tombstones.contains(&holmes_kernel::operator_line_tombstone_key(l))
+            })
+            .collect();
+        if !filtered_lines.is_empty() {
+            let joined = filtered_lines.join("\n");
+            sections.push(format!(
+                "[Operator Pinned Recon]\n{}",
+                holmes_kernel::clip_unicode_chars(&joined, 1_000)
+            ));
+        }
+    }
+
+    let mut contracts: Vec<&holmes_kernel::CognitionNote> = state
+        .notes
+        .values()
+        .filter(|n| {
+            n.id.starts_with("note-contract-")
+                && !n.taint_carrying
+                && !tombstones.contains(&n.id)
+                && !n.content.trim().is_empty()
+        })
+        .collect();
+    if !contracts.is_empty() {
+        has_structured_recon = true;
+    }
+    contracts.sort_by(|a, b| {
+        b.recorded_at_revision
+            .cmp(&a.recorded_at_revision)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut contract_lines: Vec<String> = Vec::new();
+    let mut contract_chars = 0usize;
+    for note in &contracts {
+        let matches_batch = if batch_origins.is_empty() && batch_targets_lc.is_empty() {
+            true
+        } else if let Some(ref nt) = note.target {
+            let nt_lc = nt.trim().to_ascii_lowercase();
+            let nt_orig =
+                holmes_kernel::normalize_web_origin_url(nt.trim()).map(|o| o.to_ascii_lowercase());
+            nt_orig.as_ref().is_some_and(|o| batch_origins.contains(o))
+                || batch_origins.contains(&nt_lc)
+                || batch_targets_lc
+                    .iter()
+                    .any(|bt| bt.contains(&nt_lc) || nt_lc.contains(bt))
+        } else {
+            true
+        };
+        if !matches_batch {
+            continue;
+        }
+        let line = match note.target.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(t) => format!("- [{t}] {}", note.content.trim()),
+            None => format!("- {}", note.content.trim()),
+        };
+        let clipped = holmes_kernel::clip_unicode_chars(&line, 360);
+        let add_chars = clipped.chars().count() + 1;
+        if contract_chars + add_chars > 1_400 {
+            break;
+        }
+        contract_chars += add_chars;
+        contract_lines.push(clipped);
+    }
+    if !contract_lines.is_empty() {
+        sections.push(format!(
+            "[Target Architecture & Verification Contracts]\n{}",
+            contract_lines.join("\n")
+        ));
+    }
+
+    if !sections.is_empty() {
+        return holmes_kernel::clip_unicode_chars(&sections.join("\n\n"), 2_400);
+    }
+    if !has_structured_recon
+        && let Some(raw) = fallback_unwatermarked_recon
+        && !raw.trim().is_empty()
+    {
+        return crate::context::compaction::compile_scoped_recon_excerpt(
+            raw,
+            &state.focus_targets,
+            2_400,
+        );
+    }
+    "（暂无匹配的架构/鉴权契约摘录）".to_string()
 }

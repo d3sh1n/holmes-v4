@@ -1598,6 +1598,9 @@ async fn issue_100_reasoning_exhausted_recovery_in_worker_and_settlement_and_str
                 appends_to: None,
                 instances: Vec::new(),
                 base_severity_candidate: None,
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -1650,16 +1653,18 @@ async fn issue_100_reasoning_exhausted_recovery_in_worker_and_settlement_and_str
         }
     }
 
-    crate::engine::set_test_stream_watchdog_overrides_ms(140, 3000);
-    let cur_res = crate::engine::run_curator_pass(
-        broker.clone(),
-        Arc::new(SlowActiveStreamingCurator),
-        "glm-5.4".into(),
-        None,
-        None,
+    let cur_res = crate::engine::with_test_stream_watchdog_overrides_ms(
+        140,
+        3000,
+        crate::engine::run_curator_pass(
+            broker.clone(),
+            Arc::new(SlowActiveStreamingCurator),
+            "glm-5.4".into(),
+            None,
+            None,
+        ),
     )
     .await;
-    crate::engine::set_test_stream_watchdog_overrides_ms(0, 0);
 
     let cur_summary =
         cur_res.expect("Active streaming Curator must NOT time out while chunks arrive");
@@ -1822,14 +1827,43 @@ async fn issue_102_slice1_kv_cache_breakpoints_frozen_tools_and_cached_token_met
             let Ok((mut sock, _)) = fb_listener.accept().await else {
                 break;
             };
-            let mut buf = vec![0u8; 16384];
-            let n = sock.read(&mut buf).await.unwrap_or(0);
-            let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
-            let (_, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+            let mut buf = Vec::with_capacity(16384);
+            let mut tmp = [0u8; 4096];
+            let mut content_len = 0usize;
+            let mut hdr_end_opt = None;
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if hdr_end_opt.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    hdr_end_opt = Some(pos + 4);
+                    let head = String::from_utf8_lossy(&buf[..pos]);
+                    for line in head.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse::<usize>().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(hend) = hdr_end_opt
+                    && buf.len() >= hend + content_len
+                {
+                    break;
+                }
+            }
+            let body = hdr_end_opt
+                .and_then(|hend| buf.get(hend..hend.saturating_add(content_len).min(buf.len())))
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_default();
             seen_clone
                 .lock()
                 .unwrap()
-                .push(serde_json::from_str(body).unwrap_or(Value::Null));
+                .push(serde_json::from_str(&body).unwrap_or(Value::Null));
             let (status, resp_body) = if attempt == 0 {
                 (
                     "400 Bad Request",
@@ -2082,6 +2116,9 @@ async fn issue_102_slice1_kv_cache_breakpoints_frozen_tools_and_cached_token_met
         original_wire_artifacts: Vec::new(),
         command_poc_audit: None,
         origin_fault_baselines: Vec::new(),
+        claim_kind: None,
+        tier1_witness_audit: None,
+        origin_auth_transport: None,
     };
     let _ = holmes_runtime::SemanticTruthJudge::judge(&judge, &pkt)
         .await

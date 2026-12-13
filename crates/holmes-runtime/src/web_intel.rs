@@ -1072,7 +1072,7 @@ impl RuntimeBroker {
         } else {
             None
         };
-        let _ = self.store().record_execution(ExecutionRecord {
+        let _ = self.record_execution_attributed(ExecutionRecord {
             id: exec_id.to_string(),
             actor,
             actor_id: actor_id.to_string(),
@@ -1093,6 +1093,7 @@ impl RuntimeBroker {
             endpoint: None,
             intel_usage: usage,
             denial_kind,
+            attempt_id: None,
         });
     }
 

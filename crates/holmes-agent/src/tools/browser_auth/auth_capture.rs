@@ -233,6 +233,12 @@ impl ToolExecutor {
         entry_obj.insert("source".into(), Value::String(eff_source));
         entry_obj.insert("verified".into(), Value::Bool(is_verified));
         entry_obj.insert("notes".into(), Value::String(notes));
+        if let Some(ref ph) = valid_proof_hash {
+            entry_obj.insert("source_artifact_hash".into(), Value::String(ph.clone()));
+        }
+        let token_structure = holmes_runtime::describe_vault_entry_structure(&entry_obj);
+        entry_obj.insert("token_structure".into(), Value::String(token_structure));
+        let envelope_prov = holmes_runtime::format_vault_envelope_provenance(&entry_obj);
 
         let meta = self
             .broker
@@ -253,7 +259,7 @@ impl ToolExecutor {
             kind: "auth_session".into(),
             target: prim_target.clone(),
             summary: format!(
-                "Credential profile `{role}` ({label_kind}, verified={is_verified}) stored in externalized Case vault for `{prim_target}`"
+                "[{envelope_prov}] Credential profile `{role}` ({label_kind}, verified={is_verified}) stored in externalized Case vault for `{prim_target}`"
             ),
             conditions: Vec::new(),
             artifact_hashes: prim_arts,

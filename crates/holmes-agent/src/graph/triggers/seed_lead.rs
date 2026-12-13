@@ -167,8 +167,7 @@ pub fn evaluate_e0_origin_baseline_seed_with_options(
     }
     state.intents.values().any(|i| {
         i.status == IntentStatus::Open
-            && (crate::tools::operator_ban_reason_for_intent(state, i).is_some()
-                || (i.goal_id.is_some() && i.priority < 95))
+            && crate::tools::operator_ban_reason_for_intent(state, i).is_some()
     })
 }
 

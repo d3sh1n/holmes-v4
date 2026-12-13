@@ -5,11 +5,11 @@ use super::leads::clip_utf8_state;
 use crate::cognition::{HypothesisStatus, Intent, StaleReference};
 use crate::model::{
     ActorRole, AssetPromotionStatus, BoundaryPolicy, EndpointObservation, EndpointSignal,
-    ExecutionRecord, ExecutionStatus, Finding, FindingGranularity, MAX_RISK_COVERAGE_ENTRIES,
-    OriginFaultSignature, RiskActionClass, RiskCoverageEntry, RiskCoverageOutcome, RiskTier,
-    SandboxMode, TargetSpec, VerificationSpec, endpoint_path_template,
-    extract_single_finding_origin, host_matches_domain_rule, is_non_concrete_origin_target,
-    normalize_web_origin_url, upsert_target_deduping_origin,
+    ExecutionRecord, ExecutionStatus, Finding, FindingGranularity, FindingStatus,
+    MAX_RISK_COVERAGE_ENTRIES, OriginFaultSignature, RiskActionClass, RiskCoverageEntry,
+    RiskCoverageOutcome, RiskTier, SandboxMode, TargetSpec, extract_single_finding_origin,
+    host_matches_domain_rule, is_non_concrete_origin_target, normalize_web_origin_url,
+    upsert_target_deduping_origin,
 };
 use crate::{MAX_CASE_TARGETS, MAX_SUMMARY_BYTES, Result, ensure, valid_text};
 
@@ -244,20 +244,16 @@ impl CaseState {
                 .is_some_and(|h| self.matches_focus_targets(&h))
     }
 
-    /// True when `self.focus_targets` is non-empty AND `intent` carries a concrete target
-    /// (`host` / `origin` / specific asset) that falls outside `self.focus_targets` (`#100` Item 5).
-    pub fn is_intent_out_of_focus(&self, intent: &Intent) -> bool {
+    /// True when `self.focus_targets` is non-empty AND `raw_target` carries a concrete target
+    /// (`host` / `origin` / specific asset) that falls outside `self.focus_targets`.
+    pub fn is_target_str_out_of_focus(&self, raw_target: &str) -> bool {
         if self.focus_targets.is_empty() {
             return false;
         }
-        let Some(raw_t) = intent
-            .target
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
+        let raw_t = raw_target.trim();
+        if raw_t.is_empty() {
             return false;
-        };
+        }
         if self.matches_focus_targets(raw_t) {
             return false;
         }
@@ -296,6 +292,15 @@ impl CaseState {
             false
         });
         !any_broad_in_focus
+    }
+
+    /// True when `self.focus_targets` is non-empty AND `intent` carries a concrete target
+    /// (`host` / `origin` / specific asset) that falls outside `self.focus_targets` (`#100` Item 5).
+    pub fn is_intent_out_of_focus(&self, intent: &Intent) -> bool {
+        intent
+            .target
+            .as_deref()
+            .is_some_and(|raw_t| self.is_target_str_out_of_focus(raw_t))
     }
 
     /// True when `intent` explicitly targets one of `self.focus_targets`.
@@ -622,51 +627,109 @@ impl CaseState {
         if is_non_concrete_origin_target(&finding.target) {
             return;
         }
-        let surface_opt: Option<String> = if finding.granularity
-            != FindingGranularity::EndpointLogic
+        let is_cors = finding
+            .cwe
+            .as_deref()
+            .is_some_and(|c| c.trim().eq_ignore_ascii_case("CWE-942"))
+            || finding.root_cause_key.as_deref().is_some_and(|k| {
+                let lc = k.to_ascii_lowercase();
+                lc.contains("#cors") || lc.contains("#cwe-942")
+            });
+        let primary_area = if is_cors {
+            "cors_misconfig"
+        } else {
+            finding.class.mapped_risk_areas()[0]
+        };
+
+        let mut surfaces = finding.covered_concrete_operation_surfaces();
+        if finding.granularity != FindingGranularity::EndpointLogic
             && let Some(ref rck) = finding.root_cause_key
             && let Some((url_part, _)) = rck.split_once('#')
+            && valid_text(url_part, 256)
+            && !url_part.contains('#')
         {
-            Some(url_part.to_string())
-        } else if let VerificationSpec::HttpReplay { method, url, .. } = &finding.verification
-            && let Ok(parsed) = url::Url::parse(url)
-            && let Some(orig) = normalize_web_origin_url(url)
-        {
-            Some(format!(
-                "{} {orig}{}",
-                method.trim().to_ascii_uppercase(),
-                endpoint_path_template(parsed.path())
-            ))
-        } else {
-            extract_single_finding_origin(finding)
-        };
-        let Some(surface_key) = surface_opt.filter(|s| valid_text(s, 256) && !s.contains('#'))
-        else {
-            return;
-        };
-        let risk_area = serde_json::to_value(finding.class)
-            .ok()
-            .and_then(|v| v.as_str().map(ToOwned::to_owned))
-            .unwrap_or_else(|| "custom".into());
-        let cov = RiskCoverageEntry {
-            surface_key,
-            risk_area,
-            outcome: RiskCoverageOutcome::Reported,
-            reason: clip_utf8_state(&finding.title, MAX_SUMMARY_BYTES),
-            artifact_hashes: finding.artifact_hashes.iter().take(8).cloned().collect(),
-            finding_id: Some(finding.id.clone()),
-            owner_control_artifact_hash: None,
-            readback_artifact_hash: None,
-            inferred_guard_mechanism: None,
-            recorded_by: actor_id.to_string(),
-            updated_at_revision: revision,
-        };
-        let key = cov.canonical_key();
-        if self.risk_coverage.contains_key(&key)
-            || self.risk_coverage.len() < MAX_RISK_COVERAGE_ENTRIES
-        {
-            self.risk_coverage.insert(key, cov);
+            surfaces.insert(url_part.to_string());
         }
+        if surfaces.is_empty()
+            && let Some(orig) = extract_single_finding_origin(finding)
+        {
+            surfaces.insert(orig);
+        }
+
+        let sample_arts: std::collections::BTreeSet<String> =
+            finding.artifact_hashes.iter().take(8).cloned().collect();
+        for surface_key in surfaces {
+            if !valid_text(&surface_key, 256) || surface_key.contains('#') {
+                continue;
+            }
+            let cov = RiskCoverageEntry {
+                surface_key,
+                risk_area: primary_area.to_string(),
+                outcome: RiskCoverageOutcome::Reported,
+                reason: clip_utf8_state(&finding.title, MAX_SUMMARY_BYTES),
+                artifact_hashes: sample_arts.clone(),
+                finding_id: Some(finding.id.clone()),
+                owner_control_artifact_hash: None,
+                readback_artifact_hash: None,
+                inferred_guard_mechanism: None,
+                recorded_by: actor_id.to_string(),
+                updated_at_revision: revision,
+            };
+            let key = cov.canonical_key();
+            if self.risk_coverage.contains_key(&key)
+                || self.risk_coverage.len() < MAX_RISK_COVERAGE_ENTRIES
+            {
+                self.risk_coverage.insert(key, cov.clone());
+                self.fold_risk_coverage_into_penetration_axes(&cov);
+            }
+        }
+    }
+
+    /// True when at least one non-`Rejected` active `Finding` covers the concrete `(origin, path_template)`
+    /// (and method, if specified) of `surface_key` under `risk_area` (`v4.2.3` `P0.1`).
+    /// Never treats a bare-origin `surface_key` or bare-origin `Finding` as locking unrelated endpoints.
+    pub fn has_active_finding_covering_risk_surface(
+        &self,
+        surface_key: &str,
+        risk_area: &str,
+    ) -> bool {
+        let Some((q_method, q_orig, q_pt)) = parse_concrete_surface_key_triplet(surface_key) else {
+            return false;
+        };
+        let norm_area = crate::model::normalize_risk_area(risk_area)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| risk_area.trim().to_ascii_lowercase().replace('-', "_"));
+
+        self.findings.values().any(|f| {
+            if f.status == FindingStatus::Rejected {
+                return false;
+            }
+            let is_cors_finding = f
+                .cwe
+                .as_deref()
+                .is_some_and(|c| c.trim().eq_ignore_ascii_case("CWE-942"))
+                || f.root_cause_key.as_deref().is_some_and(|k| {
+                    let lc = k.to_ascii_lowercase();
+                    lc.contains("#cors") || lc.contains("#cwe-942")
+                });
+            let area_matches = f.class.matches_risk_area(risk_area)
+                || (norm_area == "cors_misconfig" && is_cors_finding);
+            if !area_matches {
+                return false;
+            }
+            f.covered_concrete_operation_surfaces()
+                .iter()
+                .filter_map(|sk| parse_concrete_surface_key_triplet(sk))
+                .any(|(f_method, f_orig, f_pt)| {
+                    if !f_orig.eq_ignore_ascii_case(&q_orig) || f_pt != q_pt {
+                        return false;
+                    }
+                    match (q_method.as_deref(), f_method.as_deref()) {
+                        (_, Some("*")) | (Some("*"), _) | (None, _) | (_, None) => true,
+                        (Some(qm), Some(fm)) => qm.eq_ignore_ascii_case(fm),
+                    }
+                })
+        })
     }
 
     /// Fold the `#90` / `#94` intel counters, scoped taint sets, proxy-correlated target-evidence
@@ -1052,4 +1115,31 @@ fn parse_focus_network_endpoint(raw: &str) -> Option<(String, Option<u16>, Optio
         ));
     }
     None
+}
+
+pub(crate) fn parse_concrete_surface_key_triplet(
+    raw_surface: &str,
+) -> Option<(Option<String>, String, String)> {
+    let trimmed = raw_surface.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_op = if let Some(rest) = trimmed.strip_suffix(']')
+        && let Some((head, _)) = rest.rsplit_once(" [")
+    {
+        head.trim()
+    } else {
+        trimmed
+    };
+    let (opt_method, url_part) = if let Some((m, rest)) = without_op.split_once(' ')
+        && matches!(
+            m.trim().to_ascii_uppercase().as_str(),
+            "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "*"
+        ) {
+        (Some(m.trim().to_ascii_uppercase()), rest.trim())
+    } else {
+        (None, without_op)
+    };
+    let (orig, pt) = crate::model::url_has_explicit_non_empty_path(url_part)?;
+    Some((opt_method, orig, pt))
 }

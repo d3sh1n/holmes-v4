@@ -9,13 +9,17 @@ use url::Url;
 
 use crate::{Result, RuntimeError};
 
-/// Maximum exchanges retained per browser slot.
-pub const MAX_SLOT_NETWORK_EXCHANGES: usize = 256;
+/// Maximum exchanges retained per browser slot (`v4.3` §4.1).
+pub const MAX_SLOT_NETWORK_EXCHANGES: usize = 512;
 /// Maximum response body preview stored in memory per exchange (`128 KiB`).
 pub const MAX_CAPTURED_RESPONSE_BODY_BYTES: usize = 128 * 1024;
+/// Maximum time (`3.5s`) to await asynchronous CDP `Network.getResponseBody` attachment before fallback.
+pub const BROWSER_BODY_WAIT_TIMEOUT_MS: u64 = 3_500;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CapturedNetworkExchange {
+    #[serde(default)]
+    pub seq: u64,
     pub id: String,
     pub cdp_request_id: String,
     pub method: String,
@@ -52,10 +56,102 @@ pub struct ResolvedReplaySpec {
     pub body: Option<String>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct BoundedSeqCursor {
+    watermark_seq: u64,
+    consumed_above_watermark: BTreeSet<u64>,
+}
+
+impl BoundedSeqCursor {
+    pub fn is_consumed(&self, seq: u64) -> bool {
+        seq <= self.watermark_seq || self.consumed_above_watermark.contains(&seq)
+    }
+
+    pub fn mark_consumed(&mut self, seq: u64) {
+        if seq <= self.watermark_seq {
+            return;
+        }
+        self.consumed_above_watermark.insert(seq);
+        while self
+            .consumed_above_watermark
+            .remove(&(self.watermark_seq + 1))
+        {
+            self.watermark_seq += 1;
+        }
+    }
+
+    pub fn advance_evicted(&mut self, evicted_seq: u64) {
+        if evicted_seq > self.watermark_seq {
+            self.watermark_seq = evicted_seq;
+            self.consumed_above_watermark = self
+                .consumed_above_watermark
+                .split_off(&(self.watermark_seq + 1));
+        }
+        while self
+            .consumed_above_watermark
+            .remove(&(self.watermark_seq + 1))
+        {
+            self.watermark_seq += 1;
+        }
+    }
+}
+
+/// True iff `ex` is a pure static asset load (never `XHR`/`Fetch`, never mutating verb, never
+/// setting cookies or returning JSON/GraphQL/XML), ignoring cache-busting query strings (`?v=...`)
+/// on static resource loads (`v4.3` §4.1 & ZCode Round-3 Must-Do #1).
+pub fn is_pure_static_browser_asset_exchange(ex: &CapturedNetworkExchange, parsed: &Url) -> bool {
+    if !matches!(ex.method.as_str(), "GET" | "HEAD") {
+        return false;
+    }
+    if matches!(ex.resource_type.as_str(), "XHR" | "Fetch") {
+        return false;
+    }
+    let path = parsed.path();
+    if !holmes_kernel::is_static_asset_path(path) && !path.starts_with("/cdn-cgi/") {
+        return false;
+    }
+    if !ex.request_body.as_deref().unwrap_or("").is_empty() {
+        return false;
+    }
+    if ex
+        .response_headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("set-cookie"))
+    {
+        return false;
+    }
+    let is_structured_api_ct = |ct: &str| -> bool {
+        let lc = ct.to_ascii_lowercase();
+        lc.contains("json") || lc.contains("graphql") || lc.contains("xml")
+    };
+    if ex.mime_type.as_deref().is_some_and(is_structured_api_ct) {
+        return false;
+    }
+    if ex
+        .response_headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("content-type") && is_structured_api_ct(v))
+    {
+        return false;
+    }
+    true
+}
+
+fn is_protocol_zero_body_exchange(ex: &CapturedNetworkExchange, status: u16) -> bool {
+    if ex.method.eq_ignore_ascii_case("HEAD") || matches!(status, 204 | 304) {
+        return true;
+    }
+    ex.response_headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("content-length") && v.trim() == "0")
+}
+
 pub struct NetworkCaptureRing {
     capacity: usize,
     next_seq: u64,
     entries: VecDeque<CapturedNetworkExchange>,
+    wire_cursor: BoundedSeqCursor,
+    body_cursor: BoundedSeqCursor,
 }
 
 impl Default for NetworkCaptureRing {
@@ -70,6 +166,8 @@ impl NetworkCaptureRing {
             capacity: capacity.max(16),
             next_seq: 1,
             entries: VecDeque::new(),
+            wire_cursor: BoundedSeqCursor::default(),
+            body_cursor: BoundedSeqCursor::default(),
         }
     }
 
@@ -109,12 +207,17 @@ impl NetworkCaptureRing {
             return existing.id.clone();
         }
 
-        let id = format!("ev-{:04}", self.next_seq);
+        let seq = self.next_seq;
+        let id = format!("ev-{:04}", seq);
         self.next_seq += 1;
-        if self.entries.len() >= self.capacity {
-            self.entries.pop_front();
+        if self.entries.len() >= self.capacity
+            && let Some(evicted) = self.entries.pop_front()
+        {
+            self.wire_cursor.advance_evicted(evicted.seq);
+            self.body_cursor.advance_evicted(evicted.seq);
         }
         self.entries.push_back(CapturedNetworkExchange {
+            seq,
             id: id.clone(),
             cdp_request_id: cdp_request_id.to_string(),
             method: method.trim().to_ascii_uppercase(),
@@ -149,12 +252,17 @@ impl NetworkCaptureRing {
             existing.blocked_reason = Some(reason.to_string());
             return;
         }
-        let id = format!("ev-{:04}", self.next_seq);
+        let seq = self.next_seq;
+        let id = format!("ev-{:04}", seq);
         self.next_seq += 1;
-        if self.entries.len() >= self.capacity {
-            self.entries.pop_front();
+        if self.entries.len() >= self.capacity
+            && let Some(evicted) = self.entries.pop_front()
+        {
+            self.wire_cursor.advance_evicted(evicted.seq);
+            self.body_cursor.advance_evicted(evicted.seq);
         }
         self.entries.push_back(CapturedNetworkExchange {
+            seq,
             id,
             cdp_request_id: cdp_request_id.to_string(),
             method: method.trim().to_ascii_uppercase(),
@@ -212,6 +320,128 @@ impl NetworkCaptureRing {
 
     pub fn entries(&self) -> &VecDeque<CapturedNetworkExchange> {
         &self.entries
+    }
+
+    /// True if any unconsumed in-flight exchange is still awaiting `Network.getResponseBody`
+    /// within the `BROWSER_BODY_WAIT_TIMEOUT_MS` window (`v4.3` §4.1).
+    pub fn has_inflight_ledger_bodies(&self, now_ms: u64) -> bool {
+        for ex in &self.entries {
+            if ex.blocked_reason.is_some() || ex.response_body.is_some() {
+                continue;
+            }
+            let Some(st) = ex.status else {
+                continue;
+            };
+            if now_ms.saturating_sub(ex.timestamp_ms) >= BROWSER_BODY_WAIT_TIMEOUT_MS {
+                continue;
+            }
+            let Ok(parsed) = Url::parse(&ex.url) else {
+                continue;
+            };
+            if !matches!(parsed.scheme(), "http" | "https") {
+                continue;
+            }
+            if !self.wire_cursor.is_consumed(ex.seq)
+                && !is_pure_static_browser_asset_exchange(ex, &parsed)
+                && !is_protocol_zero_body_exchange(ex, st)
+            {
+                return true;
+            }
+            if !self.body_cursor.is_consumed(ex.seq)
+                && st == 200
+                && matches!(ex.resource_type.as_str(), "Script" | "Document")
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Drain Path-1 wire business exchanges ready for ledger + content-addressed artifact capture.
+    /// Returns `(exchange, should_register_artifact)`: `should_register_artifact` is `true` only
+    /// when `response_body` has arrived or the exchange is protocol-level zero-body (`HEAD/204/304/CL:0`),
+    /// and `false` on timeout/force-flush without a body so zero empty fake artifacts are ever stored (`R3`).
+    pub fn drain_ready_for_wire_ledger(
+        &mut self,
+        now_ms: u64,
+        force_flush: bool,
+    ) -> Vec<(CapturedNetworkExchange, bool)> {
+        let mut ready = Vec::new();
+        let mut to_consume = Vec::new();
+        for ex in &self.entries {
+            if self.wire_cursor.is_consumed(ex.seq) {
+                continue;
+            }
+            if ex.blocked_reason.is_some() {
+                to_consume.push(ex.seq);
+                continue;
+            }
+            let Some(st) = ex.status else {
+                continue;
+            };
+            let Ok(parsed) = Url::parse(&ex.url) else {
+                to_consume.push(ex.seq);
+                continue;
+            };
+            if !matches!(parsed.scheme(), "http" | "https")
+                || is_pure_static_browser_asset_exchange(ex, &parsed)
+            {
+                to_consume.push(ex.seq);
+                continue;
+            }
+            if ex.response_body.is_some() || is_protocol_zero_body_exchange(ex, st) {
+                to_consume.push(ex.seq);
+                ready.push((ex.clone(), true));
+            } else if force_flush
+                || now_ms.saturating_sub(ex.timestamp_ms) >= BROWSER_BODY_WAIT_TIMEOUT_MS
+            {
+                to_consume.push(ex.seq);
+                ready.push((ex.clone(), false));
+            }
+        }
+        for seq in to_consume {
+            self.wire_cursor.mark_consumed(seq);
+        }
+        ready
+    }
+
+    /// Drain Path-2 `200 OK` `Script` & `Document` exchanges whose `response_body` has arrived
+    /// for zero-extra-traffic static JS/HTML route & contract harvesting (`v4.3` §4.1).
+    pub fn drain_ready_for_body_harvest(
+        &mut self,
+        now_ms: u64,
+        force_flush: bool,
+    ) -> Vec<CapturedNetworkExchange> {
+        let mut ready = Vec::new();
+        let mut to_consume = Vec::new();
+        for ex in &self.entries {
+            if self.body_cursor.is_consumed(ex.seq) {
+                continue;
+            }
+            if ex.blocked_reason.is_some() {
+                to_consume.push(ex.seq);
+                continue;
+            }
+            let Some(st) = ex.status else {
+                continue;
+            };
+            if st != 200 || !matches!(ex.resource_type.as_str(), "Script" | "Document") {
+                to_consume.push(ex.seq);
+                continue;
+            }
+            if ex.response_body.is_some() {
+                to_consume.push(ex.seq);
+                ready.push(ex.clone());
+            } else if force_flush
+                || now_ms.saturating_sub(ex.timestamp_ms) >= BROWSER_BODY_WAIT_TIMEOUT_MS
+            {
+                to_consume.push(ex.seq);
+            }
+        }
+        for seq in to_consume {
+            self.body_cursor.mark_consumed(seq);
+        }
+        ready
     }
 
     /// Build a compact SPA sitemap grouping origins, document routes, and API endpoints.

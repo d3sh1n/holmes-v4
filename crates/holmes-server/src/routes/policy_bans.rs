@@ -267,6 +267,12 @@ pub(super) async fn release_case_hold(
 }
 
 fn core_policy_fields_match(a: &BoundaryPolicy, b: &BoundaryPolicy) -> bool {
+    if a.origin_session_peers != b.origin_session_peers
+        || a.allow_http_race != b.allow_http_race
+        || a.accept_pending_async_oob_risk != b.accept_pending_async_oob_risk
+    {
+        return false;
+    }
     let mut ca = a.clone();
     let mut cb = b.clone();
     ca.deny_rules.clear();
@@ -276,6 +282,50 @@ fn core_policy_fields_match(a: &BoundaryPolicy, b: &BoundaryPolicy) -> bool {
     ca.approved_patterns.clear();
     cb.approved_patterns.clear();
     serde_json::to_value(&ca).ok() == serde_json::to_value(&cb).ok()
+}
+
+fn is_origin_in_case_focus_targets(st: &holmes_kernel::CaseState, orig: &str) -> bool {
+    let Some(norm_orig) = holmes_kernel::normalize_web_origin_url(orig) else {
+        return false;
+    };
+    let Ok(parsed) = url::Url::parse(&norm_orig) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let port = parsed.port_or_known_default();
+    if !st.is_network_in_scope(host, port) {
+        return false;
+    }
+    let probe_spec = TargetSpec::WebOrigin {
+        origin: norm_orig.clone(),
+        notes: None,
+    };
+    st.is_target_spec_in_focus(&probe_spec) && !st.is_target_str_out_of_focus(&norm_orig)
+}
+
+fn prune_origin_session_peers_for_state(
+    st: &holmes_kernel::CaseState,
+    peers: &mut std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+) -> bool {
+    let before = peers.clone();
+    let mut pruned = std::collections::BTreeMap::new();
+    for (orig, peer_set) in peers.iter() {
+        if !is_origin_in_case_focus_targets(st, orig) {
+            continue;
+        }
+        let retained_peers: std::collections::BTreeSet<String> = peer_set
+            .iter()
+            .filter(|peer| is_origin_in_case_focus_targets(st, peer))
+            .cloned()
+            .collect();
+        if !retained_peers.is_empty() {
+            pruned.insert(orig.clone(), retained_peers);
+        }
+    }
+    *peers = pruned;
+    *peers != before
 }
 
 #[derive(Deserialize)]
@@ -302,11 +352,22 @@ pub(super) async fn patch_policy(
     let Some(broker) = state.ensure_live_broker(&id).await else {
         return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
     };
-    let has_explicit_pending_holds = raw
-        .get("policy")
-        .and_then(|p| p.get("pending_chat_holds"))
-        .is_some()
-        || raw.get("pending_chat_holds").is_some();
+    let pol_json = raw.get("policy").unwrap_or(&raw);
+    let base_pol_json = raw.get("base_policy");
+    let has_explicit_pending_holds = pol_json.get("pending_chat_holds").is_some();
+    let has_explicit_origin_session_peers = pol_json.get("origin_session_peers").is_some();
+    let has_explicit_allow_http_race = pol_json.get("allow_http_race").is_some();
+    let has_explicit_accept_pending_async_oob_risk =
+        pol_json.get("accept_pending_async_oob_risk").is_some();
+    let base_has_origin_session_peers = base_pol_json
+        .and_then(|b| b.get("origin_session_peers"))
+        .is_some();
+    let base_has_allow_http_race = base_pol_json
+        .and_then(|b| b.get("allow_http_race"))
+        .is_some();
+    let base_has_accept_pending_async_oob_risk = base_pol_json
+        .and_then(|b| b.get("accept_pending_async_oob_risk"))
+        .is_some();
     let req: PatchPolicyReq = if raw.get("policy").is_some() {
         serde_json::from_value(raw).map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?
     } else {
@@ -334,6 +395,18 @@ pub(super) async fn patch_policy(
     let req_baseline_raw = req.base_policy;
     let mut base_policy = req_policy_raw.clone();
     base_policy.restore_masked_proxy_secrets_from(&latest_initial.policy);
+    // M1: Never clobber `isolate_case_scope` via generic PUT/PATCH `/policy`; use `/scope/isolate`.
+    base_policy.isolate_case_scope = latest_initial.policy.isolate_case_scope;
+    if !has_explicit_origin_session_peers {
+        base_policy.origin_session_peers = latest_initial.policy.origin_session_peers.clone();
+    }
+    if !has_explicit_allow_http_race {
+        base_policy.allow_http_race = latest_initial.policy.allow_http_race;
+    }
+    if !has_explicit_accept_pending_async_oob_risk {
+        base_policy.accept_pending_async_oob_risk =
+            latest_initial.policy.accept_pending_async_oob_risk;
+    }
     if !has_explicit_pending_holds {
         base_policy.pending_chat_holds = latest_initial.policy.pending_chat_holds.clone();
     } else {
@@ -360,6 +433,17 @@ pub(super) async fn patch_policy(
     let mut baseline = req_baseline_raw.clone();
     if let Some(ref mut orig) = baseline {
         orig.restore_masked_proxy_secrets_from(&latest_initial.policy);
+        orig.isolate_case_scope = latest_initial.policy.isolate_case_scope;
+        if !base_has_origin_session_peers && !has_explicit_origin_session_peers {
+            orig.origin_session_peers = latest_initial.policy.origin_session_peers.clone();
+        }
+        if !base_has_allow_http_race && !has_explicit_allow_http_race {
+            orig.allow_http_race = latest_initial.policy.allow_http_race;
+        }
+        if !base_has_accept_pending_async_oob_risk && !has_explicit_accept_pending_async_oob_risk {
+            orig.accept_pending_async_oob_risk =
+                latest_initial.policy.accept_pending_async_oob_risk;
+        }
     }
     let reason = req.reason;
     let replace_patterns = req.replace_approved_patterns;
@@ -383,9 +467,33 @@ pub(super) async fn patch_policy(
                 let mut retry_orig = req_baseline_raw.clone();
                 if let Some(ref mut orig) = retry_orig {
                     orig.restore_masked_proxy_secrets_from(&latest.policy);
+                    orig.isolate_case_scope = latest.policy.isolate_case_scope;
+                    if !base_has_origin_session_peers && !has_explicit_origin_session_peers {
+                        orig.origin_session_peers = latest.policy.origin_session_peers.clone();
+                    }
+                    if !base_has_allow_http_race && !has_explicit_allow_http_race {
+                        orig.allow_http_race = latest.policy.allow_http_race;
+                    }
+                    if !base_has_accept_pending_async_oob_risk
+                        && !has_explicit_accept_pending_async_oob_risk
+                    {
+                        orig.accept_pending_async_oob_risk =
+                            latest.policy.accept_pending_async_oob_risk;
+                    }
                 }
                 let mut retry_target = req_policy_raw.clone();
                 retry_target.restore_masked_proxy_secrets_from(&latest.policy);
+                retry_target.isolate_case_scope = latest.policy.isolate_case_scope;
+                if !has_explicit_origin_session_peers {
+                    retry_target.origin_session_peers = latest.policy.origin_session_peers.clone();
+                }
+                if !has_explicit_allow_http_race {
+                    retry_target.allow_http_race = latest.policy.allow_http_race;
+                }
+                if !has_explicit_accept_pending_async_oob_risk {
+                    retry_target.accept_pending_async_oob_risk =
+                        latest.policy.accept_pending_async_oob_risk;
+                }
                 if let Some(ref orig) = retry_orig
                     && !core_policy_fields_match(&latest.policy, orig)
                     && !core_policy_fields_match(&latest.policy, &retry_target)
@@ -400,6 +508,17 @@ pub(super) async fn patch_policy(
                 let latest = broker.store().read_arc()?;
                 let mut merged = req_policy_raw.clone();
                 merged.restore_masked_proxy_secrets_from(&latest.policy);
+                merged.isolate_case_scope = latest.policy.isolate_case_scope;
+                if !has_explicit_origin_session_peers {
+                    merged.origin_session_peers = latest.policy.origin_session_peers.clone();
+                }
+                if !has_explicit_allow_http_race {
+                    merged.allow_http_race = latest.policy.allow_http_race;
+                }
+                if !has_explicit_accept_pending_async_oob_risk {
+                    merged.accept_pending_async_oob_risk =
+                        latest.policy.accept_pending_async_oob_risk;
+                }
                 for live_rule in &latest.policy.deny_rules {
                     if let Some(pos) = merged.deny_rules.iter().position(|r| r.id == live_rule.id) {
                         // Preserve newly added active status if timestamps show live_rule is newer.
@@ -640,4 +759,233 @@ pub(super) async fn resolve_approval(
         )
         .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
     Ok(Json(json!({ "revision": updated.revision })))
+}
+
+fn default_isolate_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+pub(super) struct IsolateCaseScopeReq {
+    #[serde(default = "default_isolate_true")]
+    isolate_case_scope: bool,
+    #[serde(default = "default_isolate_true")]
+    retract_to_focus_targets: bool,
+    #[serde(default, alias = "keep_targets")]
+    retain_target_keys: Vec<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// Toggle single-point isolated Scope (`v4.4 A6` `S1, S2`) and optionally retract inherited
+/// multi-target Scope down to the active focus/retained targets while parking out-of-scope
+/// `Open | Parked | Claimed` intents into `IntentStatus::HoldDeferred(deferred_by_focus = true)`.
+pub(super) async fn isolate_case_scope(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<IsolateCaseScopeReq>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    {
+        let guard = state.live_cases.lock().await;
+        if guard
+            .get(&id)
+            .and_then(|live| live.mission.as_ref())
+            .is_some_and(|m| !m.is_stopped())
+        {
+            return Err(api_err(
+                StatusCode::CONFLICT,
+                "任务运行中无法收缩或切换单点独立 Scope，请先暂停或停止当前任务 / Cannot change isolated Scope while a Mission is running; pause or stop the Mission first.",
+            ));
+        }
+    }
+    let Some(broker) = state.ensure_live_broker(&id).await else {
+        return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
+    };
+    let cur_initial = broker
+        .store()
+        .read_arc()
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let mut retained_keys: Vec<String> = Vec::new();
+    if req.isolate_case_scope && req.retract_to_focus_targets {
+        if !req.retain_target_keys.is_empty() {
+            for k in cur_initial.targets.keys() {
+                if req.retain_target_keys.iter().any(|rk| rk.trim() == k) {
+                    retained_keys.push(k.clone());
+                }
+            }
+        } else if !cur_initial.focus_targets.is_empty() {
+            for (k, spec) in &cur_initial.targets {
+                if cur_initial.focus_targets.iter().any(|fk| fk == k)
+                    || cur_initial.is_target_spec_in_focus(spec)
+                {
+                    retained_keys.push(k.clone());
+                }
+            }
+        } else if cur_initial.targets.len() == 1
+            && let Some(only_k) = cur_initial.targets.keys().next()
+        {
+            retained_keys.push(only_k.clone());
+        }
+        if retained_keys.is_empty() {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "收缩为单点独立 Scope 至少需要保留 1 个有效目标（请先选择保留目标或设置 focus_targets）/ Retracting to isolated Scope requires at least 1 retained target.",
+            ));
+        }
+    }
+
+    let reason = req
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if req.isolate_case_scope {
+            "Operator enabled single-point isolated Case Scope"
+        } else {
+            "Operator disabled single-point isolated Case Scope"
+        })
+        .to_string();
+
+    let target_isolate = req.isolate_case_scope;
+    let reason_pol = reason.clone();
+    let mut latest = edit_policy_with_retry(&broker, |rev| {
+        let st = broker.store().read_arc()?;
+        let mut next_pol = st.policy.clone();
+        next_pol.isolate_case_scope = target_isolate;
+        if target_isolate {
+            next_pol.auto_promote_high_confidence_assets = false;
+        }
+        broker
+            .store()
+            .update_policy(rev, next_pol, reason_pol.clone())
+    })
+    .await
+    .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
+
+    let mut removed_target_keys: Vec<String> = Vec::new();
+    let mut deferred_intent_ids: Vec<String> = Vec::new();
+    if req.isolate_case_scope && req.retract_to_focus_targets {
+        let remove_keys: Vec<String> = latest
+            .targets
+            .keys()
+            .filter(|k| !retained_keys.contains(*k))
+            .cloned()
+            .collect();
+        if !remove_keys.is_empty() {
+            let _ = broker
+                .store()
+                .update_targets_latest(
+                    Vec::new(),
+                    remove_keys.clone(),
+                    format!("{reason} (retracted inherited targets)"),
+                )
+                .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
+            removed_target_keys = remove_keys;
+        }
+        latest = broker
+            .store()
+            .update_focus_targets(
+                ActorRole::Operator,
+                "operator",
+                retained_keys.clone(),
+                format!("{reason} (aligned focus_targets)"),
+            )
+            .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
+
+        let to_defer: Vec<holmes_kernel::Intent> = latest
+            .intents
+            .values()
+            .filter(|i| {
+                matches!(
+                    i.status,
+                    holmes_kernel::IntentStatus::Open
+                        | holmes_kernel::IntentStatus::Parked
+                        | holmes_kernel::IntentStatus::Claimed
+                ) && (latest.is_intent_out_of_focus(i)
+                    || i.target.as_deref().is_some_and(|t| {
+                        let tk = t.trim();
+                        !tk.is_empty()
+                            && tk != "*"
+                            && !latest.targets.contains_key(tk)
+                            && latest
+                                .resolve_target_in_scope_web_origin(Some(tk))
+                                .is_none()
+                    }))
+            })
+            .cloned()
+            .collect();
+        for mut intent in to_defer {
+            intent.status = holmes_kernel::IntentStatus::HoldDeferred;
+            intent.claimed_by = None;
+            intent.lease_expires_at_ms = None;
+            intent.deferred_by_focus = true;
+            intent.prune_reason = None;
+            intent.hold_reason = Some(truncate_utf8_bytes(
+                &format!(
+                    "Deferred by single-point Scope retraction ({reason}): target outside isolated Scope [{}]",
+                    retained_keys.join(", ")
+                ),
+                480,
+            ));
+            if let Ok(next_st) =
+                broker
+                    .store()
+                    .upsert_intent(ActorRole::Operator, "operator", intent.clone())
+            {
+                deferred_intent_ids.push(intent.id);
+                latest = next_st;
+            }
+        }
+    }
+
+    if !latest.policy.origin_session_peers.is_empty() {
+        let mut check_peers = latest.policy.origin_session_peers.clone();
+        if prune_origin_session_peers_for_state(&latest, &mut check_peers) {
+            let reason_prune = format!("{reason} (pruned out-of-focus origin_session_peers)");
+            latest = edit_policy_with_retry(&broker, |rev| {
+                let st = broker.store().read_arc()?;
+                let mut next_pol = st.policy.clone();
+                let _ =
+                    prune_origin_session_peers_for_state(&st, &mut next_pol.origin_session_peers);
+                broker
+                    .store()
+                    .update_policy(rev, next_pol, reason_prune.clone())
+            })
+            .await
+            .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
+        }
+    }
+
+    let container_note = match latest.program_id.as_deref() {
+        Some(pid)
+            if !req.isolate_case_scope
+                && holmes_kernel::is_dedicated_isolated_program_prefix(pid) =>
+        {
+            format!(
+                "Case remains mounted in dedicated container '{pid}'; call POST /api/cases/{id}/program to join a shared AssetProgram."
+            )
+        }
+        Some(pid) if req.isolate_case_scope => {
+            format!(
+                "Single-point isolated Scope active (program container '{pid}' shared sync disabled)."
+            )
+        }
+        _ => "Case Scope isolation updated.".to_string(),
+    };
+
+    let _ = broker.events().send(RuntimeEvent::CaseUpdated {
+        case_id: latest.case_id.clone(),
+        revision: latest.revision,
+    });
+    Ok(Json(json!({
+        "ok": true,
+        "case_id": latest.case_id,
+        "revision": latest.revision,
+        "isolate_case_scope": latest.policy.isolate_case_scope,
+        "retained_target_keys": latest.targets.keys().cloned().collect::<Vec<_>>(),
+        "removed_target_keys": removed_target_keys,
+        "deferred_intent_ids": deferred_intent_ids,
+        "container_note": container_note,
+    })))
 }

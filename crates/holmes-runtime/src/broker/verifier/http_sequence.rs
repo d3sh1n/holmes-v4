@@ -85,7 +85,57 @@ impl RuntimeBroker {
             (VerificationOutcome, String, serde_json::Value),
         >,
     > {
-        let mut vars: BTreeMap<String, String> = BTreeMap::new();
+        match self
+            .run_http_sequence_verification_with_vars(
+                verifier_id,
+                verifier_model,
+                finding_id,
+                spec_hash,
+                finding,
+                steps,
+                None,
+                true,
+            )
+            .await?
+        {
+            std::ops::ControlFlow::Break(rec) => Ok(std::ops::ControlFlow::Break(rec)),
+            std::ops::ControlFlow::Continue((out, sum, rep, _vars)) => {
+                Ok(std::ops::ControlFlow::Continue((out, sum, rep)))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_http_sequence_verification_with_vars(
+        &self,
+        verifier_id: &str,
+        verifier_model: &Option<String>,
+        finding_id: (&str, Option<&str>),
+        spec_hash: &str,
+        finding: &holmes_kernel::Finding,
+        steps: &[holmes_kernel::HttpSequenceStep],
+        initial_vars: Option<BTreeMap<String, String>>,
+        enforce_anti_vacuous: bool,
+    ) -> Result<
+        std::ops::ControlFlow<
+            VerificationReceipt,
+            (
+                VerificationOutcome,
+                String,
+                serde_json::Value,
+                BTreeMap<String, String>,
+            ),
+        >,
+    > {
+        let mut vars: BTreeMap<String, String> =
+            initial_vars.unwrap_or_else(seed_run_scoped_random_vars);
+        for (rk, rv) in seed_run_scoped_random_vars() {
+            vars.entry(rk).or_insert(rv);
+        }
+        let mut extracted_json_vars: BTreeMap<String, serde_json::Value> = vars
+            .iter()
+            .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+            .collect();
         let mut notes: Vec<String> = Vec::new();
         let mut step_reports: Vec<serde_json::Value> = Vec::new();
         let mut step_artifacts: Vec<String> = Vec::new();
@@ -375,28 +425,184 @@ impl RuntimeBroker {
                 ));
             }
 
-            if ok && !step.extract_json_pointers.is_empty() {
+            if ok
+                && (!step.expect_json_pointer_equals.is_empty()
+                    || !step.expect_json_pointer_ne_var.is_empty())
+            {
+                has_strong_assertion = true;
                 match serde_json::from_str::<serde_json::Value>(&full_body) {
                     Ok(jval) => {
-                        for (var_name, raw_ptr) in &step.extract_json_pointers {
-                            if let Some(extracted) = extract_json_scalar_by_pointer(&jval, raw_ptr)
-                            {
-                                vars.insert(var_name.clone(), extracted.clone());
-                                vars.insert(format!("step{idx}.{var_name}"), extracted);
-                            } else {
-                                ok = false;
-                                notes.push(format!(
-                                    "step {idx}: JSON pointer '{raw_ptr}' missing or non-scalar in response"
-                                ));
-                                break;
+                        for (raw_ptr, raw_expected) in &step.expect_json_pointer_equals {
+                            let expected_val = match raw_expected {
+                                serde_json::Value::String(s) => {
+                                    match interpolate_sequence_vars(s, &vars) {
+                                        Ok(rendered) => serde_json::Value::String(rendered),
+                                        Err(missing) => {
+                                            ok = false;
+                                            notes.push(format!(
+                                                "step {idx}: unresolved template variable '{{{{{missing}}}}}' in expect_json_pointer_equals['{raw_ptr}']"
+                                            ));
+                                            break;
+                                        }
+                                    }
+                                }
+                                other => other.clone(),
+                            };
+                            match lookup_json_by_pointer(&jval, raw_ptr) {
+                                Some(actual)
+                                    if json_values_canonically_equal(actual, &expected_val) => {}
+                                Some(actual) => {
+                                    ok = false;
+                                    notes.push(format!(
+                                        "step {idx}: JSON pointer '{raw_ptr}' expected {expected_val}, got {actual}"
+                                    ));
+                                    break;
+                                }
+                                None => {
+                                    ok = false;
+                                    notes.push(format!(
+                                        "step {idx}: JSON pointer '{raw_ptr}' missing in response"
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                        if ok {
+                            for (raw_ptr, var_name) in &step.expect_json_pointer_ne_var {
+                                let Some(prev_val) = extracted_json_vars.get(var_name.trim())
+                                else {
+                                    ok = false;
+                                    notes.push(format!(
+                                        "step {idx}: unresolved baseline variable '{var_name}' in expect_json_pointer_ne_var['{raw_ptr}']"
+                                    ));
+                                    break;
+                                };
+                                match lookup_json_by_pointer(&jval, raw_ptr) {
+                                    Some(actual)
+                                        if !json_values_canonically_equal(actual, prev_val) => {}
+                                    Some(actual) => {
+                                        ok = false;
+                                        notes.push(format!(
+                                            "step {idx}: JSON pointer '{raw_ptr}' remained equal to baseline '{var_name}' ({actual})"
+                                        ));
+                                        break;
+                                    }
+                                    None => {
+                                        ok = false;
+                                        notes.push(format!(
+                                            "step {idx}: JSON pointer '{raw_ptr}' missing in response for expect_json_pointer_ne_var"
+                                        ));
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
                     Err(_) => {
                         ok = false;
                         notes.push(format!(
-                            "step {idx}: expected JSON response for extract_json_pointers"
+                            "step {idx}: expected JSON response for expect_json_pointer assertions"
                         ));
+                    }
+                }
+            }
+
+            if ok && !step.extract_json_pointers.is_empty() {
+                let mut json_ptrs: Vec<(&String, &String)> = Vec::new();
+                for (var_name, raw_expr) in &step.extract_json_pointers {
+                    let expr = raw_expr.trim();
+                    if let Some(sel) = expr.strip_prefix("html_csrf:") {
+                        if let Some(tok) = holmes_kernel::extract_html_csrf_token(&full_body, sel) {
+                            extracted_json_vars
+                                .insert(var_name.clone(), serde_json::Value::String(tok.clone()));
+                            extracted_json_vars.insert(
+                                format!("step{idx}.{var_name}"),
+                                serde_json::Value::String(tok.clone()),
+                            );
+                            vars.insert(var_name.clone(), tok.clone());
+                            vars.insert(format!("step{idx}.{var_name}"), tok);
+                        } else {
+                            ok = false;
+                            notes.push(format!(
+                                "step {idx}: html_csrf '{sel}' missing in HTML response"
+                            ));
+                            break;
+                        }
+                    } else if let Some(hdr) = expr.strip_prefix("header:") {
+                        if let Some(hval) =
+                            holmes_kernel::extract_header_value_case_insensitive(&resp.headers, hdr)
+                        {
+                            extracted_json_vars
+                                .insert(var_name.clone(), serde_json::Value::String(hval.clone()));
+                            extracted_json_vars.insert(
+                                format!("step{idx}.{var_name}"),
+                                serde_json::Value::String(hval.clone()),
+                            );
+                            vars.insert(var_name.clone(), hval.clone());
+                            vars.insert(format!("step{idx}.{var_name}"), hval);
+                        } else {
+                            ok = false;
+                            notes.push(format!("step {idx}: response header '{hdr}' missing"));
+                            break;
+                        }
+                    } else if let Some(ck) = expr.strip_prefix("cookie:") {
+                        if let Some(cval) =
+                            holmes_kernel::extract_cookie_from_headers(&resp.headers, ck)
+                        {
+                            extracted_json_vars
+                                .insert(var_name.clone(), serde_json::Value::String(cval.clone()));
+                            extracted_json_vars.insert(
+                                format!("step{idx}.{var_name}"),
+                                serde_json::Value::String(cval.clone()),
+                            );
+                            vars.insert(var_name.clone(), cval.clone());
+                            vars.insert(format!("step{idx}.{var_name}"), cval);
+                        } else {
+                            ok = false;
+                            notes.push(format!(
+                                "step {idx}: Set-Cookie '{ck}' missing in response headers"
+                            ));
+                            break;
+                        }
+                    } else {
+                        json_ptrs.push((var_name, raw_expr));
+                    }
+                }
+                if ok && !json_ptrs.is_empty() {
+                    match serde_json::from_str::<serde_json::Value>(&full_body) {
+                        Ok(jval) => {
+                            for (var_name, raw_ptr) in json_ptrs {
+                                if let Some(raw_val) = lookup_json_by_pointer(&jval, raw_ptr) {
+                                    extracted_json_vars.insert(var_name.clone(), raw_val.clone());
+                                    extracted_json_vars
+                                        .insert(format!("step{idx}.{var_name}"), raw_val.clone());
+                                }
+                                if let Some(extracted) =
+                                    extract_json_scalar_by_pointer(&jval, raw_ptr)
+                                {
+                                    vars.insert(var_name.clone(), extracted.clone());
+                                    vars.insert(format!("step{idx}.{var_name}"), extracted);
+                                } else if lookup_json_by_pointer(&jval, raw_ptr).is_none() {
+                                    ok = false;
+                                    notes.push(format!(
+                                        "step {idx}: JSON pointer '{raw_ptr}' missing in response"
+                                    ));
+                                    break;
+                                } else if let Some(raw_val) = lookup_json_by_pointer(&jval, raw_ptr)
+                                {
+                                    let compact =
+                                        serde_json::to_string(raw_val).unwrap_or_default();
+                                    vars.insert(var_name.clone(), compact.clone());
+                                    vars.insert(format!("step{idx}.{var_name}"), compact);
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            ok = false;
+                            notes.push(format!(
+                                "step {idx}: expected JSON response for extract_json_pointers"
+                            ));
+                        }
                     }
                 }
             }
@@ -422,7 +628,7 @@ impl RuntimeBroker {
         let has_distinct_statuses = observed_statuses
             .first()
             .is_some_and(|first| observed_statuses.iter().any(|s| s != first));
-        if ok && !has_strong_assertion && !has_distinct_statuses {
+        if enforce_anti_vacuous && ok && !has_strong_assertion && !has_distinct_statuses {
             ok = false;
             notes.push(
                 "falsified: vacuous status-only http_sequence without body/header assertion or cross-step status differential"
@@ -447,6 +653,7 @@ impl RuntimeBroker {
                 "step_artifacts": step_artifacts,
                 "artifact": primary_artifact,
             }),
+            vars,
         )))
     }
 }
@@ -506,6 +713,42 @@ pub(crate) fn response_headers_contain(headers: &BTreeMap<String, String>, needl
     false
 }
 
+pub(crate) fn seed_run_scoped_random_vars() -> BTreeMap<String, String> {
+    let mut vars = BTreeMap::new();
+    vars.insert("random_uuid".to_string(), uuid::Uuid::new_v4().to_string());
+    let hex10 = &uuid::Uuid::new_v4().simple().to_string()[..10];
+    vars.insert("random_slug".to_string(), format!("hlm{hex10}"));
+    vars
+}
+
+pub(crate) fn interpolate_known_vars_lossless(
+    raw: &str,
+    vars: &BTreeMap<String, String>,
+) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 2..];
+        let Some(close) = after.find("}}") else {
+            out.push_str("{{");
+            rest = after;
+            break;
+        };
+        let key = after[..close].trim();
+        if let Some(val) = vars.get(key) {
+            out.push_str(val);
+        } else {
+            out.push_str("{{");
+            out.push_str(&after[..close]);
+            out.push_str("}}");
+        }
+        rest = &after[close + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
 pub(crate) fn interpolate_sequence_vars(
     raw: &str,
     vars: &BTreeMap<String, String>,
@@ -529,7 +772,10 @@ pub(crate) fn interpolate_sequence_vars(
     Ok(out)
 }
 
-fn extract_json_scalar_by_pointer(val: &serde_json::Value, raw_ptr: &str) -> Option<String> {
+pub(crate) fn lookup_json_by_pointer<'a>(
+    val: &'a serde_json::Value,
+    raw_ptr: &str,
+) -> Option<&'a serde_json::Value> {
     let trimmed = raw_ptr.trim();
     if trimmed.is_empty() {
         return None;
@@ -539,7 +785,43 @@ fn extract_json_scalar_by_pointer(val: &serde_json::Value, raw_ptr: &str) -> Opt
     } else {
         format!("/{trimmed}")
     };
-    let target = val.pointer(&ptr)?;
+    val.pointer(&ptr)
+}
+
+pub(crate) fn json_values_canonically_equal(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    match (a, b) {
+        (serde_json::Value::Number(na), serde_json::Value::Number(nb)) => {
+            if na == nb {
+                return true;
+            }
+            match (na.as_f64(), nb.as_f64()) {
+                (Some(fa), Some(fb)) => (fa - fb).abs() <= f64::EPSILON,
+                _ => false,
+            }
+        }
+        (serde_json::Value::Array(aa), serde_json::Value::Array(ab)) => {
+            aa.len() == ab.len()
+                && aa
+                    .iter()
+                    .zip(ab.iter())
+                    .all(|(va, vb)| json_values_canonically_equal(va, vb))
+        }
+        (serde_json::Value::Object(ma), serde_json::Value::Object(mb)) => {
+            ma.len() == mb.len()
+                && ma.iter().all(|(k, va)| {
+                    mb.get(k)
+                        .is_some_and(|vb| json_values_canonically_equal(va, vb))
+                })
+        }
+        _ => a == b,
+    }
+}
+
+pub(crate) fn extract_json_scalar_by_pointer(
+    val: &serde_json::Value,
+    raw_ptr: &str,
+) -> Option<String> {
+    let target = lookup_json_by_pointer(val, raw_ptr)?;
     match target {
         serde_json::Value::String(s) => Some(s.clone()),
         serde_json::Value::Number(n) => Some(n.to_string()),

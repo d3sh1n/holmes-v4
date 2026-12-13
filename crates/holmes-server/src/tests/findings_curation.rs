@@ -266,6 +266,9 @@ async fn stale_cas_report_redaction_mind_palace_desensitization_large_artifact_a
                 appends_to: None,
                 base_severity_candidate: None,
                 instances: Vec::new(),
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -284,6 +287,9 @@ async fn stale_cas_report_redaction_mind_palace_desensitization_large_artifact_a
                 artifact_hashes: [art_meta.hash.clone()].into(),
                 verification_hash: Some(v_hash),
                 verified_at_ms: 1700000000000,
+                max_severity: None,
+                claim_hash: None,
+                expired: false,
             },
         )
         .unwrap();
@@ -315,6 +321,9 @@ async fn stale_cas_report_redaction_mind_palace_desensitization_large_artifact_a
                 appends_to: None,
                 base_severity_candidate: None,
                 instances: Vec::new(),
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -914,6 +923,9 @@ async fn wave4_round2_mind_palace_utf8_three_way_recon_role_delete_workspace_gua
                 appends_to: None,
                 base_severity_candidate: None,
                 instances: Vec::new(),
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -932,6 +944,9 @@ async fn wave4_round2_mind_palace_utf8_three_way_recon_role_delete_workspace_gua
                 repair_hint: None,
                 artifact_hashes: [http_art.hash].into_iter().collect(),
                 verified_at_ms: 1000,
+                max_severity: None,
+                claim_hash: None,
+                expired: false,
             },
         )
         .unwrap();
@@ -1086,6 +1101,9 @@ async fn issue84_instance_report_status_redaction_mind_palace_and_detach_routes(
                 appends_to: None,
                 base_severity_candidate: None,
                 instances: Vec::new(),
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -1104,6 +1122,9 @@ async fn issue84_instance_report_status_redaction_mind_palace_and_detach_routes(
                 repair_hint: None,
                 artifact_hashes: [ver_art.hash.clone()].into(),
                 verified_at_ms: 1,
+                max_severity: None,
+                claim_hash: None,
+                expired: false,
             },
         )
         .unwrap();
@@ -1163,6 +1184,9 @@ async fn issue84_instance_report_status_redaction_mind_palace_and_detach_routes(
                 repair_hint: None,
                 artifact_hashes: [ver_art.hash.clone()].into(),
                 verified_at_ms: 2,
+                max_severity: None,
+                claim_hash: None,
+                expired: false,
             },
         )
         .unwrap();
@@ -1318,6 +1342,9 @@ async fn issue84_instance_report_status_redaction_mind_palace_and_detach_routes(
                 appends_to: Some("f-root-cors".into()),
                 base_severity_candidate: None,
                 instances: Vec::new(),
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -1348,6 +1375,9 @@ async fn issue84_instance_report_status_redaction_mind_palace_and_detach_routes(
                 repair_hint: None,
                 artifact_hashes: [ver_art.hash].into(),
                 verified_at_ms: 1,
+                max_severity: None,
+                claim_hash: None,
+                expired: false,
             },
         )
         .unwrap();
@@ -1608,6 +1638,9 @@ async fn slice_a1_report_6_redaction_gaps_vault_scrub_signed_409_preflight_neste
                         verifications: Vec::new(),
                     },
                 ],
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -1627,6 +1660,9 @@ async fn slice_a1_report_6_redaction_gaps_vault_scrub_signed_409_preflight_neste
                 repair_hint: None,
                 artifact_hashes: [art.hash.clone()].into(),
                 verified_at_ms: 1,
+                max_severity: None,
+                claim_hash: None,
+                expired: false,
             },
         )
         .unwrap();
@@ -1647,6 +1683,9 @@ async fn slice_a1_report_6_redaction_gaps_vault_scrub_signed_409_preflight_neste
                 repair_hint: None,
                 artifact_hashes: [art.hash.clone()].into(),
                 verified_at_ms: 2,
+                max_severity: None,
+                claim_hash: None,
+                expired: false,
             },
         )
         .unwrap();
@@ -1798,6 +1837,9 @@ async fn slice_a1_report_6_redaction_gaps_vault_scrub_signed_409_preflight_neste
                     proposed_at_ms: 0,
                     verifications: Vec::new(),
                 }],
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -1834,6 +1876,9 @@ async fn slice_a1_report_6_redaction_gaps_vault_scrub_signed_409_preflight_neste
                 repair_hint: None,
                 artifact_hashes: [art.hash].into(),
                 verified_at_ms: 3,
+                max_severity: None,
+                claim_hash: None,
+                expired: false,
             },
         )
         .unwrap();
@@ -2294,6 +2339,9 @@ async fn stage4_pending_hold_rest_routes_system1_telemetry_and_verified_only_rep
                     appends_to: None,
                     base_severity_candidate: None,
                     instances: Vec::new(),
+                    claim_kind: None,
+                    attempt_id: None,
+                    claim: None,
                 },
             )
             .unwrap();
@@ -2316,6 +2364,9 @@ async fn stage4_pending_hold_rest_routes_system1_telemetry_and_verified_only_rep
                 repair_hint: None,
                 artifact_hashes: [art.hash.clone()].into(),
                 verified_at_ms: 10,
+                max_severity: None,
+                claim_hash: None,
+                expired: false,
             },
         )
         .unwrap();
@@ -2341,6 +2392,9 @@ async fn stage4_pending_hold_rest_routes_system1_telemetry_and_verified_only_rep
                     repair_hint: None,
                     artifact_hashes: [art.hash.clone()].into(),
                     verified_at_ms: 20,
+                    max_severity: None,
+                    claim_hash: None,
+                    expired: false,
                 },
             )
             .unwrap();

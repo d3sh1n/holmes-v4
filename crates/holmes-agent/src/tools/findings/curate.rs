@@ -1,6 +1,7 @@
 use super::dedup::normalize_agent_root_cause_key;
 use super::normalize_spec::{
-    normalize_verification_spec_json, validate_http_replay_truth_gate_precheck,
+    normalize_verification_spec_json, sanitize_finding_target_input,
+    validate_http_replay_truth_gate_precheck,
 };
 use crate::tools::{
     ToolContext, ToolExecutor, clip_utf8_bytes, opt_str, opt_str_set, req_str,
@@ -62,8 +63,12 @@ impl ToolExecutor {
                 errors.push(format!("unknown finding_id '{fid}'"));
                 continue;
             };
-            let target_for_ver =
-                opt_str(&item, "target").unwrap_or_else(|| existing.target.clone());
+            let sanitized_item_target = opt_str(&item, "target")
+                .map(|t| sanitize_finding_target_input(&t))
+                .filter(|t| !t.is_empty());
+            let target_for_ver = sanitized_item_target
+                .clone()
+                .unwrap_or_else(|| existing.target.clone());
             let parsed_ver = match item.get("verification").cloned() {
                 Some(v) if !v.is_null() => {
                     match normalize_verification_spec_json(
@@ -85,9 +90,14 @@ impl ToolExecutor {
                 .get("class")
                 .cloned()
                 .and_then(|v| serde_json::from_value::<FindingClass>(v).ok());
+            let parsed_claim_kind = item
+                .get("claim_kind")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<holmes_kernel::FindingClaimKind>(v).ok());
             if let Some(ref spec) = parsed_ver
                 && let Err(e) = validate_http_replay_truth_gate_precheck(
                     parsed_class.unwrap_or(existing.class),
+                    parsed_claim_kind.or(existing.claim_kind),
                     spec,
                 )
             {
@@ -157,8 +167,8 @@ impl ToolExecutor {
                     }
                     let eff_gran = effective_granularity.unwrap_or(existing.granularity);
                     let mut probe_f = existing.clone();
-                    if let Some(t) = opt_str(&item, "target") {
-                        probe_f.target = clip_utf8_bytes(&t, 250);
+                    if let Some(ref t) = sanitized_item_target {
+                        probe_f.target = clip_utf8_bytes(t, 250);
                     }
                     if let Some(ref pv) = parsed_ver {
                         probe_f.verification = pv.clone();
@@ -175,15 +185,42 @@ impl ToolExecutor {
                 None => None,
             };
 
-            // Guard: prevent non-Operator Curator from escalating a Verified finding's severity directly!
+            // Guard & idempotence on independently `Verified` findings (`v4.2.2` `P2.1`):
+            // - non-Operator Curator never alters `severity_candidate`;
+            // - unchanged `verification` (by equality or canonical hash), established `granularity` /
+            //   `root_cause_key`, and unchanged `target` pass through idempotently as `None` so prose
+            //   polishing or artifact attachment never fails or demotes `Verified -> Candidate`!
             let effective_sev =
                 if ctx.actor != ActorRole::Operator && existing.status == FindingStatus::Verified {
                     None
                 } else {
                     parsed_sev
                 };
+            let mut effective_ver = parsed_ver;
+            let mut effective_rck = parsed_root_cause_key;
+            if ctx.actor != ActorRole::Operator && existing.status == FindingStatus::Verified {
+                if effective_ver.as_ref().is_some_and(|nv| {
+                    nv == &existing.verification
+                        || nv.canonical_hash() == existing.verification.canonical_hash()
+                }) {
+                    effective_ver = None;
+                }
+                if existing.root_cause_key.is_some() {
+                    effective_granularity = None;
+                    effective_rck = None;
+                } else if effective_rck.is_none() {
+                    effective_granularity = None;
+                }
+            }
+            let effective_target = sanitized_item_target
+                .map(|t| clip_utf8_bytes(&t, 250))
+                .filter(|t| {
+                    !(ctx.actor != ActorRole::Operator
+                        && existing.status == FindingStatus::Verified
+                        && t == &existing.target)
+                });
 
-            let ver_changed = parsed_ver
+            let ver_changed = effective_ver
                 .as_ref()
                 .is_some_and(|nv| nv != &existing.verification);
 
@@ -193,18 +230,20 @@ impl ToolExecutor {
                 class: parsed_class,
                 severity_candidate: effective_sev,
                 cwe: opt_str(&item, "cwe").map(|c| clip_utf8_bytes(&c, 64)),
-                target: opt_str(&item, "target").map(|t| clip_utf8_bytes(&t, 250)),
+                target: effective_target,
                 summary: opt_str(&item, "summary").map(|s| clip_utf8_bytes(&s, 4000)),
                 impact: opt_str(&item, "impact").map(|i| clip_utf8_bytes(&i, 4000)),
                 remediation: opt_str(&item, "remediation").map(|r| clip_utf8_bytes(&r, 4000)),
                 add_artifact_hashes: add_hashes,
                 add_primitive_ids: opt_str_set(&item, "add_primitive_ids"),
-                verification: parsed_ver,
+                verification: effective_ver,
                 merged_into: merged_into.clone(),
                 archive_reason: archive_reason.clone(),
                 granularity: effective_granularity,
-                root_cause_key: parsed_root_cause_key,
+                root_cause_key: effective_rck,
                 appends_to: appends_to.clone(),
+                claim_kind: parsed_claim_kind,
+                claim: None,
             };
 
             match store.curate_finding_cas(cur_state.revision, ctx.actor, &ctx.actor_id, patch) {
@@ -230,9 +269,9 @@ impl ToolExecutor {
                     } else if archive_reason.is_some() {
                         archived_ids.push(fid);
                     } else {
-                        if (ver_changed
-                            || (existing.status == FindingStatus::Candidate
-                                && item.get("verification").is_some()))
+                        let pending_spec_verification = item.get("verification").is_some()
+                            && existing.needs_verification_for_current_spec().is_some();
+                        if (ver_changed || pending_spec_verification)
                             && committed.is_some_and(|cf| cf.status == FindingStatus::Candidate)
                         {
                             reverify_ids.insert(fid.clone());
@@ -264,6 +303,19 @@ impl ToolExecutor {
                         .await;
                 });
             }
+        }
+
+        if updated_ids.is_empty()
+            && merged_pairs.is_empty()
+            && pending_appends.is_empty()
+            && archived_ids.is_empty()
+            && !errors.is_empty()
+        {
+            return Err(format!(
+                "curate_findings failed across all {} patch(es): {}",
+                errors.len(),
+                errors.join("; ")
+            ));
         }
 
         let final_rev = store.read_arc().map(|s| s.revision).unwrap_or(0);

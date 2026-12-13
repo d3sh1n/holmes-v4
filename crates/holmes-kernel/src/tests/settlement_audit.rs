@@ -62,6 +62,9 @@ fn truth_gate_enforces_artifact_grounding_independent_verifier_and_operator_sign
         appends_to: None,
         base_severity_candidate: None,
         instances: Vec::new(),
+        claim_kind: None,
+        attempt_id: None,
+        claim: None,
     };
     assert!(
         store
@@ -105,6 +108,9 @@ fn truth_gate_enforces_artifact_grounding_independent_verifier_and_operator_sign
         appends_to: None,
         base_severity_candidate: None,
         instances: Vec::new(),
+        claim_kind: None,
+        attempt_id: None,
+        claim: None,
     };
     let state = store
         .propose_finding(ActorRole::Lead, "lead-1", finding)
@@ -139,6 +145,9 @@ fn truth_gate_enforces_artifact_grounding_independent_verifier_and_operator_sign
         repair_hint: None,
         artifact_hashes: [verify_art.hash.clone()].into(),
         verified_at_ms: unix_millis(),
+        max_severity: None,
+        claim_hash: None,
+        expired: false,
     };
     assert!(
         store
@@ -163,6 +172,9 @@ fn truth_gate_enforces_artifact_grounding_independent_verifier_and_operator_sign
         repair_hint: None,
         artifact_hashes: [verify_art.hash.clone()].into(),
         verified_at_ms: unix_millis(),
+        max_severity: None,
+        claim_hash: None,
+        expired: false,
     };
     let state = store
         .verify_finding(ActorRole::Verifier, "verifier-clean-1", ok_receipt)
@@ -226,6 +238,9 @@ fn truth_gate_enforces_artifact_grounding_independent_verifier_and_operator_sign
         appends_to: None,
         base_severity_candidate: None,
         instances: Vec::new(),
+        claim_kind: None,
+        attempt_id: None,
+        claim: None,
     };
     let state = store
         .propose_finding(ActorRole::Worker, "worker-re", crash_finding)
@@ -323,6 +338,9 @@ fn issue84_root_cause_consolidation_signed_immutability_truth_gate_detach_and_re
         appends_to: None,
         base_severity_candidate: None,
         instances: Vec::new(),
+        claim_kind: None,
+        attempt_id: None,
+        claim: None,
     };
 
     let f_3333_a = mk_finding(
@@ -430,6 +448,9 @@ fn issue84_root_cause_consolidation_signed_immutability_truth_gate_detach_and_re
                 repair_hint: None,
                 artifact_hashes: [ver_art.hash.clone()].into(),
                 verified_at_ms: 10,
+                max_severity: None,
+                claim_hash: None,
+                expired: false,
             },
         )
         .unwrap();
@@ -495,6 +516,9 @@ fn issue84_root_cause_consolidation_signed_immutability_truth_gate_detach_and_re
                     repair_hint: None,
                     artifact_hashes: [ver_art.hash.clone()].into(),
                     verified_at_ms: 11,
+                    max_severity: None,
+                    claim_hash: None,
+                    expired: false,
                 },
             )
             .is_err()
@@ -516,6 +540,9 @@ fn issue84_root_cause_consolidation_signed_immutability_truth_gate_detach_and_re
                 repair_hint: None,
                 artifact_hashes: [ver_art.hash.clone()].into(),
                 verified_at_ms: 12,
+                max_severity: None,
+                claim_hash: None,
+                expired: false,
             },
         )
         .unwrap();
@@ -807,6 +834,9 @@ fn slice_a1_issue84_review_guards_severity_cap_child_merge_64_cap_root_cause_loc
                 appends_to: None,
                 base_severity_candidate: None,
                 instances: Vec::new(),
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -846,6 +876,9 @@ fn slice_a1_issue84_review_guards_severity_cap_child_merge_64_cap_root_cause_loc
                 repair_hint: None,
                 artifact_hashes: [art1.hash.clone()].into(),
                 verified_at_ms: 10,
+                max_severity: None,
+                claim_hash: None,
+                expired: false,
             },
         )
         .unwrap();
@@ -890,6 +923,9 @@ fn slice_a1_issue84_review_guards_severity_cap_child_merge_64_cap_root_cause_loc
                 repair_hint: None,
                 artifact_hashes: [art1.hash.clone()].into(),
                 verified_at_ms: 10,
+                max_severity: None,
+                claim_hash: None,
+                expired: false,
             },
         )
         .unwrap();
@@ -1013,6 +1049,9 @@ fn slice_a1_issue84_review_guards_severity_cap_child_merge_64_cap_root_cause_loc
                 repair_hint: None,
                 artifact_hashes: [art2.hash.clone()].into(),
                 verified_at_ms: 11,
+                max_severity: None,
+                claim_hash: None,
+                expired: false,
             },
         )
         .unwrap();
@@ -1053,6 +1092,9 @@ fn slice_a1_issue84_review_guards_severity_cap_child_merge_64_cap_root_cause_loc
                 repair_hint: None,
                 artifact_hashes: [art3.hash.clone()].into(),
                 verified_at_ms: 12,
+                max_severity: None,
+                claim_hash: None,
+                expired: false,
             },
         )
         .unwrap();
@@ -1148,6 +1190,9 @@ fn slice_a1_issue84_review_guards_severity_cap_child_merge_64_cap_root_cause_loc
                         verifications: Vec::new(),
                     },
                 ],
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -1243,6 +1288,9 @@ fn slice_a1_issue84_review_guards_severity_cap_child_merge_64_cap_root_cause_loc
                     proposed_at_ms: 0,
                     verifications: Vec::new(),
                 }],
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -1630,6 +1678,7 @@ fn issue_106_completion_audit_write_debt_and_needs_operator_review() {
         response_envelope_deny_hint: false,
         envelope_verdict: None,
         business_code: None,
+        attempt_id: None,
     };
     store
         .append_latest(
@@ -1795,6 +1844,7 @@ fn issue_106_completion_audit_write_debt_and_needs_operator_review() {
                 content: "Gate check".into(),
                 artifact_hashes: BTreeSet::new(),
                 calibrated_confirmed: None,
+                taint_carrying: false,
                 recorded_at_revision: 0,
             },
         )
@@ -1863,6 +1913,7 @@ fn issue_106_completion_audit_write_debt_and_needs_operator_review() {
                 content: "E8 critic timed out before sampling".into(),
                 artifact_hashes: BTreeSet::new(),
                 calibrated_confirmed: None,
+                taint_carrying: false,
                 recorded_at_revision: 0,
             },
         )
@@ -1878,6 +1929,7 @@ fn issue_106_completion_audit_write_debt_and_needs_operator_review() {
                 content: "Partial completion".into(),
                 artifact_hashes: BTreeSet::new(),
                 calibrated_confirmed: None,
+                taint_carrying: false,
                 recorded_at_revision: 0,
             },
         )
@@ -2010,9 +2062,11 @@ fn wave1_module_map_recon_mapped_and_narrowed_csrf_strictness() {
                 response_envelope_deny_hint: false,
                 envelope_verdict: None,
                 business_code: None,
+                attempt_id: None,
             }),
             intel_usage: None,
             denial_kind: None,
+            attempt_id: None,
         })
         .unwrap();
 
@@ -2054,9 +2108,11 @@ fn wave1_module_map_recon_mapped_and_narrowed_csrf_strictness() {
                 response_envelope_deny_hint: false,
                 envelope_verdict: None,
                 business_code: None,
+                attempt_id: None,
             }),
             intel_usage: None,
             denial_kind: None,
+            attempt_id: None,
         })
         .unwrap();
 

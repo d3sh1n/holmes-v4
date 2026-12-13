@@ -151,6 +151,7 @@ export function ProgramWorkbench({
   const [webIntel, setWebIntel] = useState<WebIntelPolicy | null>(null);
   const [webIntelAsDefault, setWebIntelAsDefault] = useState(false);
   const [spawnIgnoreRisk, setSpawnIgnoreRisk] = useState<boolean | null>(null);
+  const [spawnIsolateScope, setSpawnIsolateScope] = useState<boolean | null>(null);
 
   // Add Scope target state
   const [addKind, setAddKind] = useState<TargetSpec["kind"]>("domain_wildcard");
@@ -225,6 +226,7 @@ export function ProgramWorkbench({
     setNewObj("");
     setExtraTargetVal("");
     setSpawnIgnoreRisk(null);
+    setSpawnIsolateScope(null);
     void refresh();
   }, [programId, refresh]);
 
@@ -248,6 +250,27 @@ export function ProgramWorkbench({
 
   const { program, overview, cases, findings } = snap;
   const targetEntries = Object.entries(program.targets);
+  const autoSinglePointDefault = (() => {
+    const pickedSpecs =
+      selectedFocusKeys.length > 0
+        ? selectedFocusKeys
+            .map((k) => program.targets[k])
+            .filter((s): s is TargetSpec => Boolean(s))
+        : targetEntries.length === 1
+          ? [targetEntries[0][1]]
+          : [];
+    const extraIsSinglePoint =
+      !extraTargetVal.trim() || extraTargetKind !== "domain_wildcard";
+    if (extraTargetVal.trim() && selectedFocusKeys.length === 0) {
+      return extraIsSinglePoint;
+    }
+    return (
+      pickedSpecs.length > 0 &&
+      pickedSpecs.every((s) => s.kind !== "organization" && s.kind !== "domain_wildcard") &&
+      extraIsSinglePoint
+    );
+  })();
+  const effectiveSpawnIsolate = spawnIsolateScope ?? autoSinglePointDefault;
   const discoveredList = Object.values(program.discovered_assets || {}).sort(
     (a, b) => b.discovered_at_revision - a.discovered_at_revision
   );
@@ -309,6 +332,7 @@ export function ProgramWorkbench({
         initial_goals: initialGoals,
         web_intel: webIntel ?? undefined,
         ignore_risk_approvals: effectiveIgnoreRisk,
+        isolate_case_scope: effectiveSpawnIsolate,
       });
       setCustomInitialGoal("");
       if (webIntelAsDefault && webIntel) {
@@ -873,7 +897,21 @@ export function ProgramWorkbench({
                   </div>
                 )}
 
-                <div className="row" style={{ marginTop: 10 }}>
+                <div className="row" style={{ marginTop: 10, flexWrap: "wrap", gap: 16 }}>
+                  <Switch
+                    checked={effectiveSpawnIsolate}
+                    onChange={(next) => setSpawnIsolateScope(next)}
+                    label={
+                      lang === "zh"
+                        ? "单点独立 Scope（仅授权所选目标，不继承本项目其他 Case 资产、共享凭证与跨案先验）"
+                        : "Isolated Single-Point Scope (authorize only selected targets; no cross-Case Scope/Vault/prior inheritance)"
+                    }
+                    title={
+                      lang === "zh"
+                        ? "如需跨子站 SSO 联合越权或共享项目级登录态，可关闭此开关"
+                        : "Turn off if you need cross-subdomain SSO chaining or shared Program credentials"
+                    }
+                  />
                   <Switch
                     checked={spawnIgnoreRisk ?? Boolean(program.ignore_risk_approvals)}
                     onChange={(next) => setSpawnIgnoreRisk(next)}
@@ -937,6 +975,11 @@ export function ProgramWorkbench({
                               <span className="row mono" style={{ gap: 6, flexWrap: "nowrap" }}>
                                 <span className={`pulse-dot ${running ? "live" : ""}`} />
                                 <strong>{c.case_id}</strong>
+                                {c.isolate_case_scope && (
+                                  <span className="badge b-cyan" style={{ fontSize: 10.5 }}>
+                                    {lang === "zh" ? "单点独立 Scope" : "Isolated Scope"}
+                                  </span>
+                                )}
                               </span>
                             </td>
                             <td className="mono td-cmd text-secondary" style={{ maxWidth: 220 }}>

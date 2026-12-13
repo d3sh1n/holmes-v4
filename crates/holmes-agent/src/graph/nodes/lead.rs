@@ -519,6 +519,16 @@ pub async fn maybe_auto_release_single_path_chat_holds(
     released_paths
 }
 
+pub type SharedLeadRx = Arc<tokio::sync::Mutex<mpsc::Receiver<String>>>;
+
+#[derive(Clone, Debug)]
+pub struct UncommittedLeadChat {
+    pub absorbed_at_turn: usize,
+    pub consumed_by_llm: bool,
+    pub history_msg_index: Option<usize>,
+    pub text: String,
+}
+
 /// Persistent Lead Investigator conversational state across reactive `GraphReactor` turns.
 pub struct LeadSession {
     pub history: Vec<LlmMessage>,
@@ -529,8 +539,8 @@ pub struct LeadSession {
     pub last_injected_recon_len: usize,
     pub has_engaged: bool,
     pub paused_inbox: Vec<String>,
-    pub chat_rx: mpsc::Receiver<String>,
-    pub steer_rx: mpsc::Receiver<String>,
+    pub chat_rx: SharedLeadRx,
+    pub steer_rx: SharedLeadRx,
 }
 
 impl LeadSession {
@@ -540,6 +550,22 @@ impl LeadSession {
         config: &MissionConfig,
         chat_rx: mpsc::Receiver<String>,
         steer_rx: mpsc::Receiver<String>,
+    ) -> Self {
+        Self::new_shared(
+            broker,
+            executor,
+            config,
+            Arc::new(tokio::sync::Mutex::new(chat_rx)),
+            Arc::new(tokio::sync::Mutex::new(steer_rx)),
+        )
+    }
+
+    pub fn new_shared(
+        broker: &RuntimeBroker,
+        executor: &ToolExecutor,
+        config: &MissionConfig,
+        chat_rx: SharedLeadRx,
+        steer_rx: SharedLeadRx,
     ) -> Self {
         let history: Vec<LlmMessage> = broker
             .store()
@@ -599,12 +625,22 @@ impl LeadSession {
             steer_rx,
         }
     }
+
+    pub fn try_recv_chat(&self) -> Option<String> {
+        self.chat_rx.try_lock().ok()?.try_recv().ok()
+    }
+
+    pub fn try_recv_steer(&self) -> Option<String> {
+        self.steer_rx.try_lock().ok()?.try_recv().ok()
+    }
 }
 
 pub struct LeadRunOutcome {
     pub session: LeadSession,
     pub reset_auto_wakeups: bool,
     pub ran_llm_turn: bool,
+    pub ended_with_llm_error: bool,
+    pub ended_with_empty_exhausted: bool,
 }
 
 struct LeadTurnHooks<'a> {
@@ -615,8 +651,9 @@ struct LeadTurnHooks<'a> {
     lead_inflight: &'a Arc<AtomicUsize>,
     resume_pending: &'a Arc<AtomicBool>,
     cmd_tx: &'a mpsc::UnboundedSender<GraphCommand>,
-    steer_rx: &'a mut mpsc::Receiver<String>,
-    chat_rx: &'a mut mpsc::Receiver<String>,
+    steer_rx: &'a SharedLeadRx,
+    chat_rx: &'a SharedLeadRx,
+    uncommitted_chats: Option<Arc<std::sync::Mutex<Vec<UncommittedLeadChat>>>>,
     paused_inbox: &'a mut Vec<String>,
     last_injected_recon: &'a mut String,
     last_injected_revision: &'a mut u64,
@@ -647,24 +684,39 @@ impl TurnHooks for LeadTurnHooks<'_> {
                 .store()
                 .read_arc()
                 .is_ok_and(|s| s.operational_state == CaseOperationalState::Paused);
-            while let Ok(steer) = self.steer_rx.try_recv() {
-                self.reset_auto_wakeups = true;
-                messages.push(LlmMessage::User {
-                    content: format!("[MID-RUN OPERATOR STEERING] {steer}"),
-                });
-            }
-            while let Ok(chat_mid) = self.chat_rx.try_recv() {
-                self.absorbed_chat_guards
-                    .push(InFlightGuard::from_acquired(Arc::clone(self.lead_inflight)));
-                if chat_mid == RESUME_SIGNAL_TOKEN {
-                    self.resume_pending.store(false, Ordering::SeqCst);
-                    continue;
+            if let Ok(mut steer_guard) = self.steer_rx.try_lock() {
+                while let Ok(steer) = steer_guard.try_recv() {
+                    self.reset_auto_wakeups = true;
+                    messages.push(LlmMessage::User {
+                        content: format!("[MID-RUN OPERATOR STEERING] {steer}"),
+                    });
                 }
-                self.reset_auto_wakeups = true;
-                bt.turn_budget = bt.turn_budget.max((bt.turn_index + 1).saturating_add(8));
-                messages.push(LlmMessage::User {
-                    content: format!("[LIVE OPERATOR MESSAGE] {chat_mid}"),
-                });
+            }
+            if let Ok(mut chat_guard) = self.chat_rx.try_lock() {
+                while let Ok(chat_mid) = chat_guard.try_recv() {
+                    self.absorbed_chat_guards
+                        .push(InFlightGuard::from_acquired(Arc::clone(self.lead_inflight)));
+                    if chat_mid == RESUME_SIGNAL_TOKEN {
+                        self.resume_pending.store(false, Ordering::SeqCst);
+                        continue;
+                    }
+                    let hist_idx = messages.len();
+                    if let Some(ref uc) = self.uncommitted_chats {
+                        uc.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(UncommittedLeadChat {
+                                absorbed_at_turn: bt.turn_index,
+                                consumed_by_llm: false,
+                                history_msg_index: Some(hist_idx),
+                                text: chat_mid.clone(),
+                            });
+                    }
+                    self.reset_auto_wakeups = true;
+                    bt.turn_budget = bt.turn_budget.max((bt.turn_index + 1).saturating_add(8));
+                    messages.push(LlmMessage::User {
+                        content: format!("[LIVE OPERATOR MESSAGE] {chat_mid}"),
+                    });
+                }
             }
             if is_paused_now {
                 bt.turn_budget = bt.turn_budget.min(4);
@@ -699,6 +751,7 @@ impl TurnHooks for LeadTurnHooks<'_> {
             anchor_json: anchor,
             state_digest_json: compact,
             shared_recon,
+            initial_mandate: None,
         })
     }
 
@@ -774,6 +827,27 @@ impl TurnHooks for LeadTurnHooks<'_> {
                 );
             }
             self.lead_replied_or_aborted = true;
+            if let Some(ref uc) = self.uncommitted_chats {
+                uc.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            }
+        }
+    }
+
+    fn on_llm_success(
+        &mut self,
+        phase: LoopPhase,
+        turn_index: usize,
+        _resp: &crate::provider::LlmResponse,
+        _used_model: &str,
+    ) {
+        if phase == LoopPhase::Active
+            && let Some(ref uc) = self.uncommitted_chats
+        {
+            for c in uc.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+                if c.absorbed_at_turn <= turn_index {
+                    c.consumed_by_llm = true;
+                }
+            }
         }
     }
 
@@ -814,6 +888,9 @@ impl TurnHooks for LeadTurnHooks<'_> {
                     self.is_periodic_sitrep_turn,
                 );
                 self.lead_replied_or_aborted = true;
+                if let Some(ref uc) = self.uncommitted_chats {
+                    uc.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                }
             }
             LoopPhase::Settlement => {
                 let txt = resp.text.trim().to_string();
@@ -824,6 +901,9 @@ impl TurnHooks for LeadTurnHooks<'_> {
                     });
                     record_lead_reply_with_sitrep(self.broker, txt, true);
                     self.settled_with_summary = true;
+                    if let Some(ref uc) = self.uncommitted_chats {
+                        uc.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    }
                 }
             }
         }
@@ -964,6 +1044,36 @@ impl TurnHooks for LeadTurnHooks<'_> {
 /// Execute ONE Lead Investigator turn batch inside `GraphReactor`'s `JoinSet`.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_lead_invocation(
+    session: LeadSession,
+    incoming: String,
+    is_auto_checkpoint: bool,
+    executor: ToolExecutor,
+    config: MissionConfig,
+    cancel_rx: watch::Receiver<bool>,
+    usage: Arc<UsageTracker>,
+    lead_inflight: Arc<AtomicUsize>,
+    resume_pending: Arc<AtomicBool>,
+    cmd_tx: mpsc::UnboundedSender<GraphCommand>,
+) -> LeadRunOutcome {
+    execute_lead_invocation_tracked(
+        session,
+        incoming,
+        is_auto_checkpoint,
+        executor,
+        config,
+        cancel_rx,
+        usage,
+        lead_inflight,
+        resume_pending,
+        cmd_tx,
+        None,
+    )
+    .await
+}
+
+/// Execute ONE Lead Investigator turn batch with `UncommittedLeadChat` turn-consumption tracking (`D1`).
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_lead_invocation_tracked(
     mut session: LeadSession,
     incoming: String,
     is_auto_checkpoint: bool,
@@ -974,6 +1084,7 @@ pub async fn execute_lead_invocation(
     lead_inflight: Arc<AtomicUsize>,
     resume_pending: Arc<AtomicBool>,
     cmd_tx: mpsc::UnboundedSender<GraphCommand>,
+    uncommitted_chats: Option<Arc<std::sync::Mutex<Vec<UncommittedLeadChat>>>>,
 ) -> LeadRunOutcome {
     session.has_engaged = true;
     let _inflight_guard = InFlightGuard::from_acquired(Arc::clone(&lead_inflight));
@@ -994,6 +1105,8 @@ pub async fn execute_lead_invocation(
             session,
             reset_auto_wakeups,
             ran_llm_turn: false,
+            ended_with_llm_error: false,
+            ended_with_empty_exhausted: false,
         };
     }
 
@@ -1071,6 +1184,16 @@ pub async fn execute_lead_invocation(
     } else {
         turn_msg
     };
+    let initial_hist_idx = session.history.len();
+    if let Some(ref uc) = uncommitted_chats {
+        let mut guard = uc.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(first) = guard.first_mut()
+            && first.absorbed_at_turn == 0
+            && first.history_msg_index.is_none()
+        {
+            first.history_msg_index = Some(initial_hist_idx);
+        }
+    }
     session.history.push(LlmMessage::User { content: turn_msg });
 
     let _ = executor.mcp().all_tools().await;
@@ -1137,8 +1260,9 @@ pub async fn execute_lead_invocation(
         lead_inflight: &lead_inflight,
         resume_pending: &resume_pending,
         cmd_tx: &cmd_tx,
-        steer_rx: &mut session.steer_rx,
-        chat_rx: &mut session.chat_rx,
+        steer_rx: &session.steer_rx,
+        chat_rx: &session.chat_rx,
+        uncommitted_chats,
         paused_inbox: &mut session.paused_inbox,
         last_injected_recon: &mut session.last_injected_recon,
         last_injected_revision: &mut session.last_injected_revision,
@@ -1174,6 +1298,7 @@ pub async fn execute_lead_invocation(
         batch_cancel_error_json: "{\"error\":\"mission stopped before tool execution\"}",
         active_phase: PhaseSpec {
             initial_turn_budget,
+            token_budget: None,
             temperature: Some(0.2),
             token_policy: TokenEscalationPolicy::lead_active(),
             rate_limit_retry: Some(RateLimitRetryPolicy::lead_default()),
@@ -1196,6 +1321,9 @@ pub async fn execute_lead_invocation(
         TurnRunner::run(runner_cfg, &mut session.history, &mut cancel_rx, &mut hooks).await;
     if matches!(outcome.active_stop, PhaseStopReason::Cancelled) {
         hooks.lead_replied_or_aborted = true;
+        if let Some(ref uc) = hooks.uncommitted_chats {
+            uc.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
     }
     if !hooks.lead_replied_or_aborted && !hooks.settled_with_summary {
         let fallback_reply = if broker
@@ -1214,6 +1342,9 @@ pub async fn execute_lead_invocation(
             )
         };
         record_lead_reply_with_sitrep(&broker, fallback_reply, true);
+        if let Some(ref uc) = hooks.uncommitted_chats {
+            uc.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
     }
     let final_reset = hooks.reset_auto_wakeups;
     drop(hooks);
@@ -1226,9 +1357,15 @@ pub async fn execute_lead_invocation(
             .max(1);
     }
 
+    let ended_with_llm_error = matches!(outcome.active_stop, PhaseStopReason::LlmError(_));
+    let ended_with_empty_exhausted =
+        matches!(outcome.active_stop, PhaseStopReason::EmptyRetriesExhausted);
+
     LeadRunOutcome {
         session,
         reset_auto_wakeups: final_reset,
         ran_llm_turn: true,
+        ended_with_llm_error,
+        ended_with_empty_exhausted,
     }
 }

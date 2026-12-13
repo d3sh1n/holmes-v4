@@ -5,6 +5,72 @@ use holmes_kernel::{
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+/// Match a concrete fuzz path (e.g. `http://host/v1/users/'OR'1'='1`) onto a registered `{id}`
+/// template on the same origin **only** when the path is NOT itself a verbatim registered static
+/// route (`/v1/users/me`, `/v1/users/verify-email`) (`v4.2.2` `P2.1`).
+fn fold_fuzz_surface_onto_registered_template(state: &CaseState, canon: &str) -> String {
+    let (method_prefix, url_part) = match canon.split_once(' ') {
+        Some((m, rest)) => (Some(m), rest.trim()),
+        None => (None, canon),
+    };
+    let Some(scheme_idx) = url_part.find("://") else {
+        return canon.to_string();
+    };
+    let after_scheme = &url_part[scheme_idx + 3..];
+    let Some(path_rel) = after_scheme.find('/') else {
+        return canon.to_string();
+    };
+    let split_at = scheme_idx + 3 + path_rel;
+    let orig = &url_part[..split_at];
+    let path = &url_part[split_at..];
+    if path.contains('{') || path.contains("::") {
+        return canon.to_string();
+    }
+    // 1. Verbatim registered static route always wins!
+    if state
+        .endpoints
+        .values()
+        .any(|n| n.origin.eq_ignore_ascii_case(orig) && n.path_template.eq_ignore_ascii_case(path))
+    {
+        return canon.to_string();
+    }
+    // 2. Fold fuzz-tainted segment(s) onto a matching `{id}` sibling template on the same origin.
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
+        return canon.to_string();
+    }
+    let has_fuzz_segment = segs.iter().any(|seg| {
+        !seg.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    });
+    if !has_fuzz_segment {
+        return canon.to_string();
+    }
+    for node in state.endpoints.values() {
+        if !node.origin.eq_ignore_ascii_case(orig) || !node.path_template.contains('{') {
+            continue;
+        }
+        let n_segs: Vec<&str> = node
+            .path_template
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if n_segs.len() != segs.len() {
+            continue;
+        }
+        let matches_template = n_segs.iter().zip(segs.iter()).all(|(ns, ps)| {
+            (ns.starts_with('{') && ns.ends_with('}')) || ns.eq_ignore_ascii_case(ps)
+        });
+        if matches_template {
+            return match method_prefix {
+                Some(m) => format!("{m} {orig}{}", node.path_template),
+                None => format!("{orig}{}", node.path_template),
+            };
+        }
+    }
+    canon.to_string()
+}
+
 pub(super) fn resolve_or_canonicalize_risk_surface_key(
     state: &CaseState,
     raw_surface_key: &str,
@@ -15,7 +81,7 @@ pub(super) fn resolve_or_canonicalize_risk_surface_key(
         return Err("record_risk_coverage requires a non-empty `surface_key`".into());
     }
     if let Some(canon) = state.canonicalize_surface_spec(trimmed, None) {
-        return Ok(canon);
+        return Ok(fold_fuzz_surface_onto_registered_template(state, &canon));
     }
     // Auto-snap from cited wire observation(s) when all cited artifacts point to one endpoint!
     let mut obs_surfaces: BTreeSet<String> = BTreeSet::new();
@@ -403,6 +469,92 @@ pub fn build_risk_coverage_summary_json(state: &CaseState, origin_filter: Option
         }
     }
 
+    let mut eligible_business_ops = 0usize;
+    let mut handler_evaluated_ops = 0usize;
+    let mut fully_axis_closed_ops = 0usize;
+    let mut closed_required_axes = 0usize;
+    let mut total_required_axes = 0usize;
+    for rec in state.penetration_ledger.values() {
+        if rec.key.credential_epoch != state.credential_epoch
+            || !matches_origin(&rec.key.origin)
+            || !state.is_business_operation_eligible_for_axes(&rec.key)
+        {
+            continue;
+        }
+        eligible_business_ops += 1;
+        total_required_axes += rec.required_axes.len();
+        closed_required_axes += rec.required_axes.intersection(&rec.evaluated_axes).count();
+        if matches!(
+            rec.depth,
+            holmes_kernel::PenetrationDepth::HandlerReached
+                | holmes_kernel::PenetrationDepth::Evaluated
+        ) {
+            handler_evaluated_ops += 1;
+        }
+        if rec.depth == holmes_kernel::PenetrationDepth::Evaluated {
+            fully_axis_closed_ops += 1;
+        }
+    }
+
+    let mut coverage_level_counts = std::collections::BTreeMap::<String, usize>::new();
+    let mut seen_level_surfaces = BTreeSet::<(String, String, String, String)>::new();
+    for node in state.endpoints.values() {
+        if !matches_origin(&node.origin) {
+            continue;
+        }
+        for (method, cov) in &node.methods {
+            if method.eq_ignore_ascii_case("OPTIONS") {
+                continue;
+            }
+            if method == EndpointCoverageNode::DISCOVERED_METHOD {
+                if seen_level_surfaces.insert((
+                    node.origin.clone(),
+                    node.path_template.clone(),
+                    "*".into(),
+                    "*".into(),
+                )) {
+                    let lvl = state.evaluate_surface_coverage_level(
+                        &node.origin,
+                        &node.path_template,
+                        "*",
+                        "*",
+                        None,
+                    );
+                    *coverage_level_counts
+                        .entry(lvl.as_str().to_string())
+                        .or_insert(0) += 1;
+                }
+                continue;
+            }
+            let ops: Vec<&str> = cov
+                .vectors
+                .keys()
+                .filter(|v| v.starts_with("op:") || v.starts_with("act:"))
+                .map(String::as_str)
+                .collect();
+            let op_list = if ops.is_empty() { vec!["*"] } else { ops };
+            for op in op_list {
+                if seen_level_surfaces.insert((
+                    node.origin.clone(),
+                    node.path_template.clone(),
+                    method.clone(),
+                    op.to_string(),
+                )) {
+                    let lvl = state.evaluate_surface_coverage_level(
+                        &node.origin,
+                        &node.path_template,
+                        method,
+                        op,
+                        None,
+                    );
+                    *coverage_level_counts
+                        .entry(lvl.as_str().to_string())
+                        .or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
     let mut high_value_unexamined = Vec::new();
     for node in state.endpoints.values() {
         if !matches_origin(&node.origin) {
@@ -410,7 +562,9 @@ pub fn build_risk_coverage_summary_json(state: &CaseState, origin_filter: Option
         }
         let mut wire_methods: Vec<&str> = Vec::new();
         for (method, cov) in &node.methods {
-            if method == EndpointCoverageNode::DISCOVERED_METHOD {
+            if method == EndpointCoverageNode::DISCOVERED_METHOD
+                || method.eq_ignore_ascii_case("OPTIONS")
+            {
                 continue;
             }
             let has_substantive_wire = cov.vectors.values().any(|vec_cov| {
@@ -432,6 +586,36 @@ pub fn build_risk_coverage_summary_json(state: &CaseState, origin_filter: Option
         if wire_methods.is_empty() {
             continue;
         }
+        let all_wire_methods_evaluated = wire_methods.iter().all(|m| {
+            let level = state.evaluate_surface_coverage_level(
+                &node.origin,
+                &node.path_template,
+                m,
+                "*",
+                None,
+            );
+            if matches!(
+                level,
+                holmes_kernel::CoverageEvidenceLevel::RuledOut
+                    | holmes_kernel::CoverageEvidenceLevel::NotApplicable
+            ) {
+                return true;
+            }
+            let k = holmes_kernel::FiveDimOperationKey::new(
+                &node.origin,
+                &node.path_template,
+                *m,
+                "*",
+                state.credential_epoch,
+            );
+            state
+                .penetration_ledger
+                .get(&k)
+                .is_some_and(|r| r.depth == holmes_kernel::PenetrationDepth::Evaluated)
+        });
+        if all_wire_methods_evaluated {
+            continue;
+        }
         let is_high_value = wire_methods
             .iter()
             .any(|m| matches!(*m, "POST" | "PUT" | "PATCH" | "DELETE"))
@@ -444,13 +628,27 @@ pub fn build_risk_coverage_summary_json(state: &CaseState, origin_filter: Option
         let unexamined: Vec<&str> = priority_areas
             .into_iter()
             .filter(|area| {
-                !surface_has_recorded_risk_area(
-                    state,
-                    &node.origin,
-                    &node.path_template,
-                    &wire_methods,
-                    area,
-                )
+                let area_closed_by_authority = wire_methods.iter().all(|m| {
+                    matches!(
+                        state.evaluate_surface_coverage_level(
+                            &node.origin,
+                            &node.path_template,
+                            m,
+                            "*",
+                            Some(area),
+                        ),
+                        holmes_kernel::CoverageEvidenceLevel::RuledOut
+                            | holmes_kernel::CoverageEvidenceLevel::NotApplicable
+                    )
+                });
+                !area_closed_by_authority
+                    && !surface_has_recorded_risk_area(
+                        state,
+                        &node.origin,
+                        &node.path_template,
+                        &wire_methods,
+                        area,
+                    )
             })
             .collect();
         if !unexamined.is_empty() && high_value_unexamined.len() < 24 {
@@ -465,6 +663,14 @@ pub fn build_risk_coverage_summary_json(state: &CaseState, origin_filter: Option
     }
 
     json!({
+        "primary_penetration_coverage": {
+            "eligible_business_operations": eligible_business_ops,
+            "handler_evaluated_operations": handler_evaluated_ops,
+            "fully_axis_closed_operations": fully_axis_closed_ops,
+            "closed_required_axes": closed_required_axes,
+            "total_required_axes": total_required_axes,
+        },
+        "coverage_level_counts": coverage_level_counts,
         "total_recorded": reported + needs_follow_up_cnt + no_issue_observed + ruled_out + not_applicable,
         "counts_by_outcome": {
             "reported": reported,

@@ -15,6 +15,8 @@
 //!   `ScopedContextLens` projections, an async slow-frequency Strategist, and
 //!   automatic clean-context Independent Verifiers.
 
+#![forbid(clippy::disallowed_methods)]
+
 pub mod bench_enterprise;
 pub mod bench_tsec;
 pub mod context;
@@ -39,9 +41,10 @@ pub use context::{
     load_shared_workspace_snapshot,
 };
 pub use engine::{
-    AblationSwitches, CuratorJobStatus, CuratorRunSummary, LlmSemanticTruthJudge, MissionConfig,
-    MissionEngine, MissionHandle, TieredModels, ensure_origin_baseline_intents, get_curator_status,
-    run_curator_pass, run_curator_pass_tracked, try_claim_curator_job,
+    AblationSwitches, CuratorJobStatus, CuratorPassMode, CuratorRunSummary, LlmSemanticTruthJudge,
+    MissionConfig, MissionEngine, MissionHandle, TieredModels, ensure_origin_baseline_intents,
+    get_curator_status, get_spec_repair_status, run_curator_pass, run_curator_pass_tracked,
+    try_claim_curator_job, try_claim_spec_repair_job,
 };
 pub use graph::nodes::lead::maybe_auto_release_single_path_chat_holds;
 pub use graph::{

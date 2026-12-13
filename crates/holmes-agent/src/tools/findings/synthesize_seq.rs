@@ -15,6 +15,7 @@ struct CapturedWireHttpArtifact {
     req_headers: BTreeMap<String, String>,
     req_body: Option<String>,
     resp_status: u16,
+    resp_headers: Vec<(String, String)>,
     resp_body: String,
     resp_body_full_len: u64,
     is_binary: bool,
@@ -77,6 +78,14 @@ fn load_captured_wire_http_artifact(
         .and_then(Value::as_u64)
         .map(|s| s as u16)
         .or_else(|| obs_opt.as_ref().and_then(|o| o.status))?;
+    let mut resp_headers = Vec::new();
+    if let Some(rhm) = resp_obj.get("headers").and_then(Value::as_object) {
+        for (k, v) in rhm {
+            if let Some(vs) = v.as_str() {
+                resp_headers.push((k.trim().to_string(), vs.to_string()));
+            }
+        }
+    }
     let is_binary = resp_obj
         .get("is_binary")
         .and_then(Value::as_bool)
@@ -103,10 +112,185 @@ fn load_captured_wire_http_artifact(
         req_headers,
         req_body,
         resp_status,
+        resp_headers,
         resp_body,
         resp_body_full_len,
         is_binary,
     })
+}
+
+/// `v4.2.3` `P1.6` Step 0: 0-Token deterministic extraction of an exact on-wire HTTP replay
+/// artifact for a `NeedsRepair` `HttpReplay` finding whose manually transcribed payload/signature
+/// failed Tier-1 while a genuine 2xx/matching wire artifact on the exact `(method, origin, path_template)`
+/// already sits in `finding.artifact_hashes`.
+pub(crate) fn try_extract_step0_original_artifact_replay(
+    store: &holmes_kernel::CaseStore,
+    state: &CaseState,
+    finding: &holmes_kernel::Finding,
+) -> Option<VerificationSpec> {
+    if finding.status != holmes_kernel::FindingStatus::Candidate
+        || finding.artifact_hashes.is_empty()
+    {
+        return None;
+    }
+    let VerificationSpec::HttpReplay {
+        method: ref failed_method,
+        url: ref failed_url,
+        expect_status: failed_expect_status,
+        expect_body_contains: ref failed_body_needle,
+        expect_header_contains: ref failed_hdr_needle,
+        negative_control_url: ref nc_url,
+        negative_control_method: ref nc_method,
+        negative_control_headers: ref nc_headers,
+        negative_control_body: ref nc_body,
+        negative_control_must_not_contain: ref nc_body_not,
+        negative_control_must_not_contain_header: ref nc_hdr_not,
+        object_id_location: ref obj_loc,
+        sentinel_object_id: ref sent_id,
+        ..
+    } = finding.verification
+    else {
+        return None;
+    };
+    let req_method = failed_method.trim().to_ascii_uppercase();
+    if req_method == "DELETE" {
+        return None;
+    }
+    let req_origin = holmes_kernel::normalize_web_origin_url(failed_url)?;
+    let req_path_tmpl = holmes_kernel::endpoint_path_template(failed_url);
+
+    let mut tried_hashes: BTreeSet<String> = BTreeSet::new();
+    tried_hashes.insert(finding.verification.canonical_hash());
+    for r in &finding.verifications {
+        if let Some(ref h) = r.verification_hash {
+            tried_hashes.insert(h.clone());
+        }
+    }
+
+    let risk_class = if matches!(req_method.as_str(), "GET" | "HEAD" | "OPTIONS") {
+        holmes_kernel::RiskActionClass::NetworkRead
+    } else {
+        holmes_kernel::RiskActionClass::NetworkWrite
+    };
+
+    for hash in &finding.artifact_hashes {
+        let Some(ex) = load_captured_wire_http_artifact(store, state, hash) else {
+            continue;
+        };
+        if !ex.method.trim().eq_ignore_ascii_case(&req_method) {
+            continue;
+        }
+        if holmes_kernel::normalize_web_origin_url(&ex.url).as_deref() != Some(req_origin.as_str())
+        {
+            continue;
+        }
+        if holmes_kernel::endpoint_path_template(&ex.url) != req_path_tmpl {
+            continue;
+        }
+        let Ok(parsed_url) = url::Url::parse(&ex.url) else {
+            continue;
+        };
+        let host = parsed_url.host_str().unwrap_or("");
+        if state.policy.denied_by(host, parsed_url.path()).is_some()
+            || state.policy.held_by(host, parsed_url.path()).is_some()
+        {
+            continue;
+        }
+        let pat_key = format!("{} {}", req_method, ex.url);
+        if state.policy.evaluate_risk(risk_class, Some(&pat_key)) != holmes_kernel::RiskTier::Auto {
+            continue;
+        }
+        let status_matches = match failed_expect_status {
+            Some(st) if (200..400).contains(&st) => ex.resp_status == st,
+            _ => (200..300).contains(&ex.resp_status),
+        };
+        if !status_matches {
+            continue;
+        }
+        if let Some(h_needle) = failed_hdr_needle
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let hn_lc = h_needle.to_ascii_lowercase();
+            let hdr_hit = ex
+                .resp_headers
+                .iter()
+                .any(|(k, v)| format!("{k}: {v}").to_ascii_lowercase().contains(&hn_lc));
+            if !hdr_hit {
+                continue;
+            }
+        }
+        let chosen_body_needle = if let Some(b_needle) = failed_body_needle
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            if !ex.resp_body.contains(b_needle) || is_weak_structural_bac_needle(b_needle) {
+                continue;
+            }
+            Some(b_needle.to_string())
+        } else if failed_hdr_needle
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            None
+        } else {
+            let Some(extracted) = extract_distinctive_body_needle(&ex.resp_body, finding.class)
+            else {
+                continue;
+            };
+            Some(extracted)
+        };
+
+        let with_nc = VerificationSpec::HttpReplay {
+            method: ex.method.clone(),
+            url: ex.url.clone(),
+            headers: ex.req_headers.clone(),
+            body: ex.req_body.clone(),
+            expect_status: Some(ex.resp_status),
+            expect_body_contains: chosen_body_needle.clone(),
+            expect_header_contains: failed_hdr_needle.clone(),
+            negative_control_url: nc_url.clone(),
+            negative_control_method: nc_method.clone(),
+            negative_control_headers: nc_headers.clone(),
+            negative_control_body: nc_body.clone(),
+            negative_control_must_not_contain: nc_body_not.clone(),
+            negative_control_must_not_contain_header: nc_hdr_not.clone(),
+            object_id_location: obj_loc.clone(),
+            sentinel_object_id: sent_id.clone(),
+        };
+        let without_nc = VerificationSpec::HttpReplay {
+            method: ex.method,
+            url: ex.url,
+            headers: ex.req_headers,
+            body: ex.req_body,
+            expect_status: Some(ex.resp_status),
+            expect_body_contains: chosen_body_needle,
+            expect_header_contains: failed_hdr_needle.clone(),
+            negative_control_url: None,
+            negative_control_method: None,
+            negative_control_headers: BTreeMap::new(),
+            negative_control_body: None,
+            negative_control_must_not_contain: None,
+            negative_control_must_not_contain_header: None,
+            object_id_location: obj_loc.clone(),
+            sentinel_object_id: sent_id.clone(),
+        };
+        for cand in [with_nc, without_nc] {
+            if cand.validate().is_ok()
+                && validate_verification_target_binding(state, &finding.target, &cand).is_ok()
+                && validate_http_replay_truth_gate_precheck(
+                    finding.class,
+                    finding.claim_kind,
+                    &cand,
+                )
+                .is_ok()
+                && !tried_hashes.contains(&cand.canonical_hash())
+            {
+                return Some(cand);
+            }
+        }
+    }
+    None
 }
 
 fn urls_share_origin_and_path(a: &str, b: &str) -> bool {
@@ -223,6 +407,7 @@ pub(super) fn auto_synthesize_verification_from_artifacts(
     store: &holmes_kernel::CaseStore,
     state: &CaseState,
     class: FindingClass,
+    claim_kind: Option<holmes_kernel::FindingClaimKind>,
     target_raw: &str,
     resolved_hashes: &BTreeSet<String>,
     setup_chain: &[String],
@@ -298,12 +483,14 @@ pub(super) fn auto_synthesize_verification_from_artifacts(
                     expect_body_not_contains: None,
                     expect_header_contains: None,
                     extract_json_pointers: BTreeMap::new(),
+                    expect_json_pointer_equals: Default::default(),
+                    expect_json_pointer_ne_var: Default::default(),
                 })
                 .collect();
             wire_sequence_dynamic_json_pointers(&resp_snapshots, &mut steps, class);
             let seq_spec = VerificationSpec::HttpSequence { steps };
             if validate_verification_target_binding(state, target_raw, &seq_spec).is_ok()
-                && validate_http_replay_truth_gate_precheck(class, &seq_spec).is_ok()
+                && validate_http_replay_truth_gate_precheck(class, claim_kind, &seq_spec).is_ok()
             {
                 return Some(seq_spec);
             }
@@ -338,7 +525,7 @@ pub(super) fn auto_synthesize_verification_from_artifacts(
         sentinel_object_id: None,
     };
     if validate_verification_target_binding(state, target_raw, &replay_spec).is_ok()
-        && validate_http_replay_truth_gate_precheck(class, &replay_spec).is_ok()
+        && validate_http_replay_truth_gate_precheck(class, claim_kind, &replay_spec).is_ok()
     {
         Some(replay_spec)
     } else {

@@ -67,6 +67,18 @@ pub struct GraphCursors {
     pub last_completion_sweep_rev: Option<u64>,
     #[serde(default)]
     pub verifier_retry_not_before_ms: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub spec_repair_error_counts: BTreeMap<String, u8>,
+    #[serde(default)]
+    pub spec_repair_backoff_until_ms: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub mission_started_ms: u64,
+    #[serde(default)]
+    pub last_curator_finished_ms: u64,
+    #[serde(default)]
+    pub curator_error_count: u8,
+    #[serde(default)]
+    pub curator_backoff_until_ms: Option<u64>,
 }
 
 fn read_private_file_to_string(path: &Path) -> Option<String> {
@@ -213,8 +225,12 @@ pub fn load_or_init_graph_cursors(
     recon_len: usize,
 ) -> GraphCursors {
     let (cur_blocked, cur_breakthrough) = compute_lead_signatures(state);
+    let now_epoch_ms = holmes_kernel::unix_millis();
     if let Some(mut cur) = load_graph_cursors(logs_dir) {
         cur.mission_started_rev = state.revision;
+        if cur.mission_started_ms == 0 {
+            cur.mission_started_ms = now_epoch_ms;
+        }
         cur.lead_auto_wakeups_this_cycle = 0;
         cur.lead_blocked_sig = cur_blocked;
         cur.lead_breakthrough_sig = cur_breakthrough;
@@ -246,6 +262,7 @@ pub fn load_or_init_graph_cursors(
 
     let mut cur = GraphCursors {
         mission_started_rev: state.revision,
+        mission_started_ms: now_epoch_ms,
         strategist_last_rev: state.revision,
         strategist_last_goal_rev: state.revision,
         strategist_last_prim_count: active_primitive_count(state),

@@ -40,6 +40,9 @@ impl CaseState {
         for old_rec in carry {
             let mut next_key = old_rec.key.clone();
             next_key.credential_epoch = next_epoch;
+            let origin_roles_count = self
+                .known_auth_roles_count_for_origin(&next_key.origin)
+                .min(auth_roles_count);
             self.penetration_ledger
                 .entry(next_key.clone())
                 .or_insert_with(|| {
@@ -49,13 +52,13 @@ impl CaseState {
                         &next_key.path_template,
                         &old_rec.param_names,
                         &old_rec.body_keys,
-                        auth_roles_count,
+                        origin_roles_count,
                     ));
                     match old_rec.depth {
                         PenetrationDepth::Unprobed | PenetrationDepth::OuterGated => {
                             let next_required = derive_physical_required_axes(
                                 &next_key.operation,
-                                auth_roles_count,
+                                origin_roles_count,
                                 false,
                             );
                             OperationPenetrationRecord {
@@ -81,7 +84,7 @@ impl CaseState {
                             let has_authenticated_2xx = !old_rec.roles_2xx.is_empty();
                             let next_required = derive_physical_required_axes(
                                 &next_key.operation,
-                                auth_roles_count,
+                                origin_roles_count,
                                 has_authenticated_2xx,
                             );
                             let next_depth = if old_rec.depth == PenetrationDepth::Evaluated
@@ -114,10 +117,79 @@ impl CaseState {
         next_epoch
     }
 
-    pub fn unlock_blocked_edges_for_capability(&mut self, capability: &str) -> usize {
+    pub fn unlock_blocked_edges_for_capability(
+        &mut self,
+        capability: &str,
+        primitive_target: Option<&str>,
+    ) -> usize {
+        let scoped_target = primitive_target
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && *t != "*");
+        if scoped_target.is_none() {
+            let mut unlocked = 0usize;
+            for edge in self.blocked_edges.values_mut() {
+                if !edge.waived && capability_matches(capability, &edge.required_capability) {
+                    edge.waived = true;
+                    unlocked += 1;
+                }
+            }
+            return unlocked;
+        }
+
+        let pt = scoped_target.unwrap_or_default();
+        let prim_origin = extract_blocked_edge_web_origin(pt);
+        let prim_host_prefix = if let Some(ref po) = prim_origin {
+            Url::parse(po).ok().and_then(|u| {
+                let host = u.host_str()?.to_ascii_lowercase();
+                if host.is_empty() {
+                    return None;
+                }
+                Some(match u.port() {
+                    Some(port) => format!("{host}:{port}"),
+                    None => host,
+                })
+            })
+        } else {
+            extract_normalized_target_host_or_prefix(pt)
+        };
+        let consolidated = self.consolidated_host_set();
+
+        let keys_to_waive: Vec<String> = self
+            .blocked_edges
+            .iter()
+            .filter(|(_, edge)| {
+                if edge.waived || !capability_matches(capability, &edge.required_capability) {
+                    return false;
+                }
+                let edge_origin = extract_blocked_edge_web_origin(&edge.surface_key);
+                if let (Some(po), Some(eo)) = (&prim_origin, &edge_origin) {
+                    return po.eq_ignore_ascii_case(eo) || self.are_origins_session_peers(po, eo);
+                }
+                let sk_trimmed = edge.surface_key.trim();
+                let target_helper_match = !sk_trimmed.is_empty()
+                    && sk_trimmed != "*"
+                    && !sk_trimmed.starts_with('/')
+                    && crate::projection::primitive_matches_intent_target(
+                        pt,
+                        sk_trimmed,
+                        &self.targets,
+                        &consolidated,
+                    );
+                if target_helper_match {
+                    return true;
+                }
+                prim_host_prefix
+                    .as_ref()
+                    .is_some_and(|hp| sk_trimmed.to_ascii_lowercase().contains(hp.as_str()))
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+
         let mut unlocked = 0usize;
-        for edge in self.blocked_edges.values_mut() {
-            if !edge.waived && capability_matches(capability, &edge.required_capability) {
+        for k in keys_to_waive {
+            if let Some(edge) = self.blocked_edges.get_mut(&k)
+                && !edge.waived
+            {
                 edge.waived = true;
                 unlocked += 1;
             }
@@ -156,13 +228,178 @@ impl CaseState {
         roles.len().max(verified_auth_prims)
     }
 
+    /// Number of verified distinct authenticated identities valid for `origin` (`v4.2.3` `P0.2`).
+    /// When `< 2`, `AuthzCrossRole` is structurally exempt on `origin`.
+    pub fn known_auth_roles_count_for_origin(&self, origin: &str) -> usize {
+        self.known_auth_roles_count_for_origin_with(origin, None)
+    }
+
+    fn known_auth_roles_count_for_origin_with(
+        &self,
+        origin: &str,
+        extra_2xx_role: Option<&str>,
+    ) -> usize {
+        let norm_origin =
+            normalize_web_origin_url(origin).unwrap_or_else(|| origin.trim().to_string());
+        let mut roles = BTreeSet::new();
+        for ((orig, _, _), bucket) in &self.method_wire_index {
+            if orig.eq_ignore_ascii_case(&norm_origin) {
+                for obs in bucket {
+                    if crate::projection::is_authenticated_role_name(&obs.role)
+                        && self.is_obs_default_business_success(obs)
+                    {
+                        roles.insert(obs.role.trim().to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+        for rec in self.penetration_ledger.values() {
+            if rec.key.origin.eq_ignore_ascii_case(&norm_origin) {
+                for r in &rec.roles_2xx {
+                    if !is_synthetic_role(r) {
+                        roles.insert(r.trim().to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+        if let Some(extra) = extra_2xx_role
+            && !is_synthetic_role(extra)
+        {
+            roles.insert(extra.trim().to_ascii_lowercase());
+        }
+        // Only credit global `fixture_bag` roles when no multi-origin split contradicts `norm_origin`
+        // (or when `norm_origin` has not yet recorded wire 2xx under any other origin exclusively).
+        let any_other_origin_has_2xx = self
+            .penetration_ledger
+            .values()
+            .any(|r| !r.key.origin.eq_ignore_ascii_case(&norm_origin) && !r.roles_2xx.is_empty());
+        if !any_other_origin_has_2xx {
+            for f in self.fixture_bag.active_fixtures() {
+                if !is_synthetic_role(&f.owner_role) {
+                    roles.insert(f.owner_role.trim().to_ascii_lowercase());
+                }
+            }
+        }
+        let consolidated = self.consolidated_host_set();
+        let verified_auth_prims = self
+            .primitives
+            .values()
+            .filter(|p| {
+                !p.invalidated
+                    && p.verified
+                    && capability_matches(&p.kind, "auth_session")
+                    && crate::projection::primitive_matches_intent_target(
+                        &p.target,
+                        &norm_origin,
+                        &self.targets,
+                        &consolidated,
+                    )
+            })
+            .count();
+        roles.len().max(verified_auth_prims)
+    }
+
+    /// True iff `op_key` represents a genuine business operation eligible for required-axis
+    /// accounting (`v4.2.3` `P0.2`):
+    /// - Excludes `OPTIONS` and `DISCOVERED` placeholders;
+    /// - Excludes pure static `GET`/`HEAD` assets without query/body params, `Set-Cookie`, or JSON/API response;
+    /// - Excludes router-level misses ONLY (`depth < HandlerReached` and 100% of wire attempts are
+    ///   `Soft404`, `is_obs_origin_fault`, or `is_method_reversibly_nonexistent`), strictly preserving
+    ///   handler-level business `404` endpoints (e.g. `GET /v1/runs/{id} -> 404 {"error":"Run not found"}`).
+    pub fn is_business_operation_eligible_for_axes(&self, op_key: &FiveDimOperationKey) -> bool {
+        let m_up = op_key.method.trim().to_ascii_uppercase();
+        if m_up == "OPTIONS" {
+            return false;
+        }
+        let norm_orig = normalize_web_origin_url(&op_key.origin)
+            .unwrap_or_else(|| op_key.origin.trim().to_string());
+        let wire_bucket = self.method_wire_index.get(&(
+            norm_orig.clone(),
+            op_key.path_template.clone(),
+            m_up.clone(),
+        ));
+        let rec_opt = self.penetration_ledger.get(op_key);
+
+        if matches!(m_up.as_str(), "GET" | "HEAD" | "*")
+            && is_static_asset_path(&op_key.path_template)
+        {
+            let has_rec_params_or_body =
+                rec_opt.is_some_and(|r| !r.param_names.is_empty() || !r.body_keys.is_empty());
+            let has_dynamic_wire_signal = wire_bucket.is_some_and(|bucket| {
+                bucket.iter().any(|obs| {
+                    obs.path.contains('?')
+                        || obs.vector.trim().starts_with("param:")
+                        || !obs.req_body_keys.is_empty()
+                        || obs.content_type.as_deref().is_some_and(|ct| {
+                            let lc = ct.to_ascii_lowercase();
+                            lc.contains("json") || lc.contains("graphql") || lc.contains("xml")
+                        })
+                })
+            });
+            if !has_rec_params_or_body && !has_dynamic_wire_signal {
+                return false;
+            }
+        }
+
+        if rec_opt.is_some_and(|r| {
+            matches!(
+                r.depth,
+                PenetrationDepth::HandlerReached | PenetrationDepth::Evaluated
+            )
+        }) {
+            return true;
+        }
+
+        if self.is_method_reversibly_nonexistent(&norm_orig, &op_key.path_template, &m_up) {
+            return false;
+        }
+
+        if let Some(bucket) = wire_bucket {
+            let real_wire: Vec<&EndpointObservation> = bucket
+                .iter()
+                .filter(|obs| {
+                    obs.on_wire
+                        && !matches!(
+                            obs.signal,
+                            EndpointSignal::Discovered
+                                | EndpointSignal::Denied
+                                | EndpointSignal::NeedsApproval
+                                | EndpointSignal::TransportError
+                        )
+                })
+                .collect();
+            if !real_wire.is_empty()
+                && real_wire.iter().all(|obs| {
+                    obs.signal == EndpointSignal::Soft404 || self.is_obs_origin_fault(obs)
+                })
+            {
+                return false;
+            }
+        }
+
+        true
+    }
+
     pub(super) fn refresh_current_epoch_required_axes(&mut self) {
-        let auth_roles_count = self.known_auth_roles_count();
         let epoch = self.credential_epoch;
+        let origins: BTreeSet<String> = self
+            .penetration_ledger
+            .keys()
+            .filter(|k| k.credential_epoch == epoch)
+            .map(|k| k.origin.clone())
+            .collect();
+        let roles_by_origin: std::collections::BTreeMap<String, usize> = origins
+            .into_iter()
+            .map(|o| {
+                let c = self.known_auth_roles_count_for_origin(&o);
+                (o, c)
+            })
+            .collect();
         for rec in self.penetration_ledger.values_mut() {
             if rec.key.credential_epoch != epoch {
                 continue;
             }
+            let auth_roles_count = roles_by_origin.get(&rec.key.origin).copied().unwrap_or(0);
             rec.required_axes = derive_physical_required_axes(
                 &rec.key.operation,
                 auth_roles_count,
@@ -182,6 +419,63 @@ impl CaseState {
             }
             rec.refresh_evaluated_promotion();
         }
+    }
+
+    /// Re-evaluate `roles_2xx` across `penetration_ledger` entries for `norm_origin` after a
+    /// retroactive `denied_codes` calibration (`WP8` `14.2` / `11.2`) so historical soft-denied
+    /// `200 OK` responses are immediately withdrawn from authenticated 2xx and coverage conclusions.
+    pub(super) fn refresh_origin_penetration_roles_2xx(&mut self, norm_origin: &str) {
+        let epoch = self.credential_epoch;
+        let keys: Vec<FiveDimOperationKey> = self
+            .penetration_ledger
+            .keys()
+            .filter(|k| k.credential_epoch == epoch && k.origin.eq_ignore_ascii_case(norm_origin))
+            .cloned()
+            .collect();
+        for key in keys {
+            let mut valid_roles_2xx: BTreeSet<String> = BTreeSet::new();
+            if let Some(bucket) = self.method_wire_index.get(&(
+                key.origin.clone(),
+                key.path_template.clone(),
+                key.method.clone(),
+            )) {
+                for obs in bucket {
+                    if obs.effective_operation() == key.operation
+                        && !is_synthetic_role(&obs.role)
+                        && self.is_obs_default_business_success(obs)
+                    {
+                        valid_roles_2xx.insert(obs.role.clone());
+                    }
+                }
+            } else {
+                let ep_key = format!("{}{}", key.origin, key.path_template);
+                if let Some(node) = self.endpoints.get(&ep_key)
+                    && let Some(mc) = node.methods.get(&key.method)
+                {
+                    let want_op_vec = (key.operation != EndpointObservation::DEFAULT_OPERATION)
+                        .then(|| format!("op:{}", key.operation));
+                    let has_exact_op_vec = want_op_vec
+                        .as_ref()
+                        .is_some_and(|wv| mc.vectors.contains_key(wv));
+                    for (v_key, vc) in &mc.vectors {
+                        if has_exact_op_vec && want_op_vec.as_deref() != Some(v_key.as_str()) {
+                            continue;
+                        }
+                        for (role, outcome) in &vc.roles {
+                            if !is_synthetic_role(role)
+                                && self.is_role_outcome_business_2xx(&key.origin, outcome)
+                            {
+                                valid_roles_2xx.insert(role.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(rec) = self.penetration_ledger.get_mut(&key) {
+                rec.roles_2xx = valid_roles_2xx;
+            }
+        }
+        self.refresh_current_epoch_required_axes();
     }
 
     pub(super) fn default_obs_skeleton_hash(obs: &EndpointObservation) -> String {
@@ -228,7 +522,18 @@ impl CaseState {
         matches_canary: Option<bool>,
         revision: u64,
     ) {
-        if is_static_asset_path(&obs.path) {
+        let is_pure_static_read = matches!(
+            obs.method.trim().to_ascii_uppercase().as_str(),
+            "GET" | "HEAD" | "OPTIONS" | "*"
+        ) && is_static_asset_path(&obs.path)
+            && !obs.path.contains('?')
+            && !obs.vector.trim().starts_with("param:")
+            && obs.req_body_keys.is_empty()
+            && !obs.content_type.as_deref().is_some_and(|ct| {
+                let lc = ct.to_ascii_lowercase();
+                lc.contains("json") || lc.contains("graphql") || lc.contains("xml")
+            });
+        if is_pure_static_read || obs.method.eq_ignore_ascii_case("OPTIONS") {
             return;
         }
         self.fold_penetration_observation(
@@ -250,6 +555,9 @@ impl CaseState {
     ) {
         let norm_origin =
             normalize_web_origin_url(&obs.origin).unwrap_or_else(|| obs.origin.trim().to_string());
+        if obs.method.eq_ignore_ascii_case("OPTIONS") {
+            return;
+        }
         let epoch = self.credential_epoch;
         if obs.method != EndpointCoverageNode::DISCOVERED_METHOD {
             let placeholder_key = FiveDimOperationKey::new(
@@ -266,7 +574,22 @@ impl CaseState {
         if self.penetration_ledger.len() >= MAX_ENDPOINT_NODES * 2
             && !self.penetration_ledger.contains_key(&op_key)
         {
-            return;
+            if obs.on_wire
+                && let Some(evict_key) = self
+                    .penetration_ledger
+                    .values()
+                    .filter(|rec| rec.depth == PenetrationDepth::Unprobed && rec.wire_attempts == 0)
+                    .min_by(|a, b| {
+                        a.last_updated_revision
+                            .cmp(&b.last_updated_revision)
+                            .then_with(|| a.key.cmp(&b.key))
+                    })
+                    .map(|rec| rec.key.clone())
+            {
+                self.penetration_ledger.remove(&evict_key);
+            } else {
+                return;
+            }
         }
 
         let mut obs_params = BTreeSet::new();
@@ -324,8 +647,9 @@ impl CaseState {
         );
 
         let is_biz_2xx = self.is_obs_default_business_success(obs);
-        let prev_auth_roles_count = self.known_auth_roles_count();
-        let auth_roles_count = self.known_auth_roles_count_with(
+        let prev_auth_roles_count = self.known_auth_roles_count_for_origin(&norm_origin);
+        let auth_roles_count = self.known_auth_roles_count_for_origin_with(
+            &norm_origin,
             (is_biz_2xx && is_authenticated).then_some(obs.role.as_str()),
         );
         let surface_label = op_key.surface_label();
@@ -504,82 +828,113 @@ impl CaseState {
     }
 
     pub(super) fn fold_risk_coverage_into_penetration_axes(&mut self, cov: &RiskCoverageEntry) {
-        if !matches!(
-            cov.outcome,
-            RiskCoverageOutcome::NoIssueObserved
-                | RiskCoverageOutcome::RuledOut
-                | RiskCoverageOutcome::Reported
-        ) {
-            return;
-        }
-        let mut axes = BTreeSet::new();
-        match crate::model::normalize_risk_area(&cov.risk_area) {
-            Some("idor_bac") => {
-                axes.insert(RequiredAxis::AuthzCrossRole);
+        let epoch = self.credential_epoch;
+        let norm_area = crate::model::normalize_risk_area(&cov.risk_area);
+
+        match cov.outcome {
+            RiskCoverageOutcome::Reported => {
+                let mut axes = BTreeSet::new();
+                match norm_area {
+                    Some("idor_bac") => {
+                        axes.insert(RequiredAxis::AuthzCrossRole);
+                    }
+                    Some("mass_assignment") => {
+                        axes.insert(RequiredAxis::MassAssignmentEcho);
+                    }
+                    Some("ssrf") => {
+                        axes.insert(RequiredAxis::OutboundUrlFetch);
+                    }
+                    Some("sqli" | "xss" | "cmdi" | "path_traversal" | "file_upload") => {
+                        axes.insert(RequiredAxis::InputInjectionOrTraversal);
+                    }
+                    Some("authn_session" | "crypto_protocol") => {
+                        axes.insert(RequiredAxis::TokenOrCryptoIntegrity);
+                    }
+                    Some("info_leak") => {
+                        axes.insert(RequiredAxis::ParamErrorOracle);
+                    }
+                    Some("business_logic") => {
+                        axes.insert(RequiredAxis::NumericSignBoundary);
+                    }
+                    _ => {}
+                }
+                if axes.is_empty() {
+                    return;
+                }
+                let target_label = cov.surface_key.trim();
+                let mut op_keys = BTreeSet::new();
+                if let Some((opt_m, orig, pt)) =
+                    super::scope_risk::parse_concrete_surface_key_triplet(target_label)
+                {
+                    for k in self.penetration_ledger.keys() {
+                        if k.credential_epoch != epoch
+                            || !k.origin.eq_ignore_ascii_case(&orig)
+                            || k.path_template != pt
+                        {
+                            continue;
+                        }
+                        let method_ok = match opt_m.as_deref() {
+                            None | Some("*") => true,
+                            Some(m) => k.method.eq_ignore_ascii_case(m),
+                        };
+                        if method_ok
+                            && (k.surface_label().eq_ignore_ascii_case(target_label)
+                                || !target_label.ends_with(']'))
+                        {
+                            op_keys.insert(k.clone());
+                        }
+                    }
+                }
+                for op_key in op_keys {
+                    if self.is_business_operation_eligible_for_axes(&op_key) {
+                        for &ax in &axes {
+                            self.mark_operation_axis_evaluated(&op_key, ax);
+                        }
+                    }
+                }
             }
-            Some("mass_assignment") => {
-                axes.insert(RequiredAxis::MassAssignmentEcho);
-            }
-            Some("ssrf") => {
-                axes.insert(RequiredAxis::OutboundUrlFetch);
-            }
-            Some("sqli" | "xss" | "cmdi" | "path_traversal" | "file_upload") => {
-                axes.insert(RequiredAxis::InputInjectionOrTraversal);
-            }
-            Some("authn_session" | "crypto_protocol") => {
-                axes.insert(RequiredAxis::TokenOrCryptoIntegrity);
-            }
-            Some("info_leak") => {
-                axes.insert(RequiredAxis::ParamErrorOracle);
-            }
-            Some("business_logic") => {
-                axes.insert(RequiredAxis::NumericSignBoundary);
+            RiskCoverageOutcome::NoIssueObserved | RiskCoverageOutcome::RuledOut => {
+                // v4.2.3 P0.1: Zero free-text `axes:` parsing and zero unconditional negative stamping.
+                // Only `idor_bac` backed by a verified physical same-object cross-role denial pair
+                // may fold `AuthzCrossRole` onto that exact operation.
+                if norm_area != Some("idor_bac") {
+                    return;
+                }
+                let Some(ref owner_h) = cov.owner_control_artifact_hash else {
+                    return;
+                };
+                let Some(owner_obs) = self.resolve_observation_by_artifact(owner_h) else {
+                    return;
+                };
+                let matched_pair = cov.artifact_hashes.iter().any(|gh| {
+                    gh != owner_h
+                        && self
+                            .resolve_observation_by_artifact(gh)
+                            .is_some_and(|guard_obs| {
+                                self.verify_same_object_cross_role_denial_pair(
+                                    &owner_obs, &guard_obs,
+                                )
+                            })
+                });
+                if !matched_pair {
+                    return;
+                }
+                let op_key = FiveDimOperationKey::from_observation(&owner_obs, epoch);
+                if let Some((opt_m, orig, pt)) =
+                    super::scope_risk::parse_concrete_surface_key_triplet(&cov.surface_key)
+                    && (!op_key.origin.eq_ignore_ascii_case(&orig)
+                        || op_key.path_template != pt
+                        || opt_m
+                            .as_deref()
+                            .is_some_and(|m| m != "*" && !op_key.method.eq_ignore_ascii_case(m)))
+                {
+                    return;
+                }
+                if self.is_business_operation_eligible_for_axes(&op_key) {
+                    self.mark_operation_axis_evaluated(&op_key, RequiredAxis::AuthzCrossRole);
+                }
             }
             _ => {}
-        }
-        if let Some(after) = cov.reason.split_once("axes:").map(|(_, r)| r) {
-            let list_part = after.split([']', ' ']).next().unwrap_or("");
-            for slug in list_part.split(',') {
-                let axis_opt = match slug.trim() {
-                    "authz_cross_role" => Some(RequiredAxis::AuthzCrossRole),
-                    "param_error_oracle" => Some(RequiredAxis::ParamErrorOracle),
-                    "input_injection_or_traversal" => Some(RequiredAxis::InputInjectionOrTraversal),
-                    "outbound_url_fetch" => Some(RequiredAxis::OutboundUrlFetch),
-                    "mass_assignment_echo" => Some(RequiredAxis::MassAssignmentEcho),
-                    "numeric_sign_boundary" => Some(RequiredAxis::NumericSignBoundary),
-                    "token_or_crypto_integrity" => Some(RequiredAxis::TokenOrCryptoIntegrity),
-                    _ => None,
-                };
-                if let Some(ax) = axis_opt {
-                    axes.insert(ax);
-                }
-            }
-        }
-        if axes.is_empty() {
-            return;
-        }
-        let epoch = self.credential_epoch;
-        let mut op_keys = BTreeSet::new();
-        for h in &cov.artifact_hashes {
-            if let Some(obs) = self.resolve_observation_by_artifact(h)
-                && obs.on_wire
-                && !self.is_obs_default_outer_gate_block(&obs)
-            {
-                op_keys.insert(FiveDimOperationKey::from_observation(&obs, epoch));
-            }
-        }
-        let target_label = cov.surface_key.trim();
-        if op_keys.is_empty() && !target_label.is_empty() {
-            for k in self.penetration_ledger.keys() {
-                if k.credential_epoch == epoch && k.surface_label() == target_label {
-                    op_keys.insert(k.clone());
-                }
-            }
-        }
-        for op_key in op_keys {
-            for &ax in &axes {
-                self.mark_operation_axis_evaluated(&op_key, ax);
-            }
         }
     }
 
@@ -859,4 +1214,55 @@ pub(super) struct ParsedIntentSurface {
     pub(super) path_template: Option<String>,
     pub(super) method: Option<String>,
     pub(super) operation: Option<String>,
+}
+
+pub(crate) fn extract_blocked_edge_web_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return None;
+    }
+    let without_op = if let Some(rest) = trimmed.strip_suffix(']')
+        && let Some((head, _)) = rest.rsplit_once(" [")
+    {
+        head.trim()
+    } else {
+        trimmed
+    };
+    let atom = crate::projection::normalize_target_spec_atom(without_op);
+    if let Some(norm) = normalize_web_origin_url(atom) {
+        return Some(norm);
+    }
+    if let Some(scheme_end) = atom.find("://") {
+        let after_scheme = &atom[scheme_end + 3..];
+        let authority_end = after_scheme
+            .find(['/', '?', '#', ' '])
+            .unwrap_or(after_scheme.len());
+        let origin_only = &atom[..scheme_end + 3 + authority_end];
+        if let Some(norm) = normalize_web_origin_url(origin_only) {
+            return Some(norm);
+        }
+    }
+    None
+}
+
+fn extract_normalized_target_host_or_prefix(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return None;
+    }
+    let without_op = if let Some(rest) = trimmed.strip_suffix(']')
+        && let Some((head, _)) = rest.rsplit_once(" [")
+    {
+        head.trim()
+    } else {
+        trimmed
+    };
+    let atom = crate::projection::normalize_target_spec_atom(without_op);
+    let atom = atom.strip_prefix("origin:").unwrap_or(atom).trim();
+    let atom = atom.strip_prefix("host:").unwrap_or(atom).trim();
+    let atom = atom.strip_prefix("wildcard:").unwrap_or(atom).trim();
+    let atom = atom.strip_prefix("*.").unwrap_or(atom);
+    let atom = atom.strip_prefix('.').unwrap_or(atom);
+    let norm = atom.trim().trim_end_matches('/').to_ascii_lowercase();
+    (!norm.is_empty() && norm != "*").then_some(norm)
 }

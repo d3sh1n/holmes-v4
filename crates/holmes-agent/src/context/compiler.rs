@@ -2,11 +2,13 @@
 //! redundant `CaseStore::read_arc()` lock cycles (`#101`).
 
 use std::collections::BTreeMap;
+use std::sync::{LazyLock, Mutex};
 
 use holmes_kernel::{
     ActorRole, CaseState, EvolutionSnapshot, Intent, IntentKind, PenetrationDepth, RequiredAxis,
 };
 use holmes_runtime::RuntimeBroker;
+use serde::{Deserialize, Serialize};
 
 use crate::context::compaction::{
     MAX_SHARED_RECON_CHARS, clip_head_tail, compile_estate_neighborhood_prior,
@@ -14,8 +16,8 @@ use crate::context::compaction::{
 };
 use crate::context::digest::{
     StickyBranchState, build_strategist_compact_digest, build_strategist_risk_briefing,
-    build_worker_origin_findings_index, build_worker_tactical_playbook_and_context_with_evolution,
-    is_sticky_continuation,
+    build_worker_origin_findings_index,
+    build_worker_tactical_playbook_and_context_with_evolution_meta, is_sticky_continuation,
 };
 use crate::engine::AblationSwitches;
 use crate::prompts::strategist::build_strategist_system_prompt;
@@ -26,6 +28,35 @@ use crate::provider::LlmMessage;
 use crate::trace::preview_chars;
 
 pub const MAX_WORKER_INITIAL_USER_CHARS: usize = 24_000;
+const MAX_CONTENT_ADDRESSED_PREFIX_CACHE_ENTRIES: usize = 256;
+
+/// Content-addressed 2-block prefix cache key (`v4.5` Wave 1C `Review §4.7`).
+///
+/// Keyed strictly by canonical stable prefix content, route, tool schema, protocol extractor,
+/// and policy/taint context — NEVER by a coarse fixed `revision / stride` bucket that could serve
+/// stale prefix content after a stable-section mutation.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PrefixCacheAddress {
+    pub origin: String,
+    pub domain_cell: String,
+    pub canonical_prefix_content_hash: String,
+    pub model_route: String,
+    pub tool_schema_hash: String,
+    pub protocol_extractor_hash: String,
+    pub policy_taint_context_hash: String,
+}
+
+impl PrefixCacheAddress {
+    /// Deterministic <=64-char content-addressed prompt cache key suitable for OpenAI-compatible
+    /// `prompt_cache_key` and caching gateways (`v4.5` Wave 1C `Review §4.7`).
+    pub fn to_cache_key_string(&self) -> String {
+        let raw = serde_json::to_vec(self).unwrap_or_default();
+        format!("holmes-pfx-{}", &blake3::hash(&raw).to_hex()[..32])
+    }
+}
+
+static CONTENT_ADDRESSED_PREFIX_CACHE: LazyLock<Mutex<BTreeMap<PrefixCacheAddress, String>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
 pub struct WorkerCompileParams<'a> {
     pub worker_id: &'a str,
@@ -42,6 +73,11 @@ pub struct CompiledWorkerContext {
     pub system: String,
     pub initial_messages: Vec<LlmMessage>,
     pub lens_json: String,
+    pub mounted_playbooks: Vec<(String, String)>,
+    pub prefix_cache_key: PrefixCacheAddress,
+    pub prefix_cache_hit: bool,
+    pub stable_prefix_block: String,
+    pub dynamic_delta_block: String,
 }
 
 pub struct CompiledStrategistContext {
@@ -60,8 +96,37 @@ impl ContextCompiler {
         broker: &RuntimeBroker,
         params: WorkerCompileParams<'_>,
     ) -> CompiledWorkerContext {
+        Self::compile_worker_turn_with_route(state_r, broker, params, None, None)
+    }
+
+    /// Content-addressed 2-block prefix Worker compilation (`v4.5` Wave 1C `Review §4.7`).
+    ///
+    /// Splits `initial_messages[0]` into:
+    /// - **Block 1 (`stable_prefix_block`)** at byte `0` (stable origin/domain architecture
+    ///   contracts, product models, invariants, operator pinned recon, estate neighborhood prior,
+    ///   and shared workspace recon — identical across sibling Attempts on `(origin, domain_cell)`),
+    /// - **Block 2 (`dynamic_delta_block`)** (Worker slot/intent header, `ScopedContextLens` with
+    ///   `<= 1.5 KiB` `typed_dataflow_slice` + `inflight_sibling_intents`, lineage capsule,
+    ///   5-D coverage delta, endpoint brief, sticky branch, and active origin findings).
+    pub fn compile_worker_turn_with_route(
+        state_r: &CaseState,
+        broker: &RuntimeBroker,
+        params: WorkerCompileParams<'_>,
+        model_route_override: Option<&str>,
+        tool_schema_hash_override: Option<&str>,
+    ) -> CompiledWorkerContext {
         let lens_target = params.intent.target.as_deref().unwrap_or("*");
-        let scoped_lens = state_r.scoped_lens(lens_target);
+        let exec_gate_active = state_r.web_intel_exec_gate_active_for(
+            ActorRole::Worker,
+            params.worker_id,
+            Some(&params.intent.id),
+        );
+        let lens_hint = params
+            .intent
+            .domain_cell
+            .as_deref()
+            .or(params.intent.target.as_deref());
+        let scoped_lens = state_r.scoped_lens_for_intent(lens_target, lens_hint, exec_gate_active);
         let lens_json = serde_json::to_string(&scoped_lens).unwrap_or_else(|_| "{}".into());
 
         let worker_seeds: Vec<String> = params
@@ -77,12 +142,13 @@ impl ContextCompiler {
             build_five_dim_objective_coverage_delta(state_r, lens_target, &worker_seeds);
         let estate_prior = compile_estate_neighborhood_prior(state_r, broker, &worker_seeds, 2_400);
 
-        let mut playbook_and_handoff = build_worker_tactical_playbook_and_context_with_evolution(
-            state_r,
-            params.intent,
-            params.evolution,
-            params.max_mounted_playbooks,
-        );
+        let (mut playbook_and_handoff, mounted_playbooks) =
+            build_worker_tactical_playbook_and_context_with_evolution_meta(
+                state_r,
+                params.intent,
+                params.evolution,
+                params.max_mounted_playbooks,
+            );
 
         let endpoint_brief = params
             .ablation
@@ -106,11 +172,6 @@ impl ContextCompiler {
             .flatten();
 
         let intel_available = params.ablation.web_intel && state_r.policy.web_intel.enabled;
-        let exec_gate_active = state_r.web_intel_exec_gate_active_for(
-            ActorRole::Worker,
-            params.worker_id,
-            Some(&params.intent.id),
-        );
 
         let system = build_worker_static_system_prompt_with_switches(
             params.ablation.http_batch,
@@ -161,26 +222,98 @@ impl ContextCompiler {
             params.intent.source_primitive_ids,
             params.intent.fills_gap_ids
         );
-        let mut lens_body = lens_json.clone();
+        let mut dynamic_lens = scoped_lens.clone();
+        dynamic_lens.product_models.clear();
+        dynamic_lens.invariants.clear();
+        dynamic_lens.verified_guard_mechanisms.clear();
+        dynamic_lens.architecture_contracts.clear();
+        dynamic_lens.operator_pinned_recon = None;
+        let mut lens_body = serde_json::to_string(&dynamic_lens).unwrap_or_else(|_| "{}".into());
         let mut lineage_body = lineage_capsule
             .as_deref()
             .map(|c| c.trim_end().to_string())
             .unwrap_or_default();
         let mut endpoint_body = endpoint_brief.unwrap_or_default();
 
-        let assemble_user = |lens_s: &str,
-                             lineage_s: &str,
-                             playbook_s: &str,
-                             ws_s: &str,
-                             endpoint_s: &str|
+        let origin_key = holmes_kernel::extract_target_web_origins(lens_target)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| lens_target.trim().to_string());
+        let domain_cell_key = params
+            .intent
+            .domain_cell
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("*")
+            .to_string();
+        let protocol_extractor_hash = {
+            let ext_opt = state_r.origin_protocol_extractors.get(&origin_key);
+            let ext_bytes = serde_json::to_vec(&ext_opt).unwrap_or_default();
+            blake3::hash(&ext_bytes).to_hex()[..16].to_string()
+        };
+        let policy_taint_context_hash = {
+            let raw = format!(
+                "sandbox={:?}|exec_gate={exec_gate_active}|intel={intel_available}|batch={}|false_gate={}|ep={}|lin={}",
+                state_r.policy.sandbox,
+                params.ablation.http_batch,
+                params.ablation.falsification_gate,
+                params.ablation.endpoint_ledger,
+                params.ablation.lineage_capsule
+            );
+            blake3::hash(raw.as_bytes()).to_hex()[..16].to_string()
+        };
+        let model_route = model_route_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default_worker_route")
+            .to_string();
+        let tool_schema_hash = tool_schema_hash_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                let avail_bytes =
+                    serde_json::to_vec(&scoped_lens.available_tools).unwrap_or_default();
+                blake3::hash(&avail_bytes).to_hex()[..16].to_string()
+            });
+
+        let build_stable_prefix_block = |ws_s: &str| -> String {
+            let stable_contracts_json = serde_json::json!({
+                "case_id": &scoped_lens.case_id,
+                "objective": &scoped_lens.objective,
+                "origin": &origin_key,
+                "domain_cell": &domain_cell_key,
+                "architecture_contracts": &scoped_lens.architecture_contracts,
+                "product_models": &scoped_lens.product_models,
+                "invariants": &scoped_lens.invariants,
+                "verified_guard_mechanisms": &scoped_lens.verified_guard_mechanisms,
+                "operator_pinned_recon": &scoped_lens.operator_pinned_recon,
+            });
+            let mut blk = format!(
+                "[STABLE ORIGIN/DOMAIN PREFIX]\n{}",
+                serde_json::to_string(&stable_contracts_json).unwrap_or_else(|_| "{}".into())
+            );
+            if let Some(ref ep) = estate_prior {
+                blk.push_str("\n\n");
+                blk.push_str(ep);
+            }
+            if !ws_s.is_empty() {
+                blk.push_str("\n\nShared Workspace State:\n");
+                blk.push_str(ws_s);
+            }
+            blk
+        };
+
+        let build_dynamic_delta_block = |lens_s: &str,
+                                         lineage_s: &str,
+                                         playbook_s: &str,
+                                         endpoint_s: &str|
          -> String {
-            let mut out = header_block.clone();
+            let mut out = String::from("[VOLATILE ATTEMPT DELTA]\n");
+            out.push_str(&header_block);
             out.push_str("\n\n[INLINE STARTUP CAPSULE]\n");
             out.push_str(&startup_capsule);
-            if !objective_delta_block.is_empty() {
-                out.push_str("\n\n[5-D OBJECTIVE COVERAGE DELTA]\n");
-                out.push_str(&objective_delta_block);
-            }
             out.push_str("\n\nFocused ScopedContextLens:\n");
             out.push_str(lens_s);
             if !lineage_s.is_empty() {
@@ -193,13 +326,9 @@ impl ContextCompiler {
                 out.push_str("\n\n");
                 out.push_str(playbook_s);
             }
-            if let Some(ref ep) = estate_prior {
-                out.push_str("\n\n");
-                out.push_str(ep);
-            }
-            if !ws_s.is_empty() {
-                out.push_str("\n\nShared Workspace State:\n");
-                out.push_str(ws_s);
+            if !objective_delta_block.is_empty() {
+                out.push_str("\n\n[5-D OBJECTIVE COVERAGE DELTA]\n");
+                out.push_str(&objective_delta_block);
             }
             if !endpoint_s.is_empty() {
                 out.push_str(
@@ -216,17 +345,23 @@ impl ContextCompiler {
             out
         };
 
-        let base_without_ws_chars = assemble_user(
-            &lens_body,
-            &lineage_body,
-            &playbook_and_handoff,
-            "",
-            &endpoint_body,
-        )
-        .chars()
-        .count();
-        let ws_headroom = MAX_WORKER_INITIAL_USER_CHARS.saturating_sub(base_without_ws_chars + 32);
-        let recon_budget = ws_headroom.clamp(1_200, MAX_SHARED_RECON_CHARS);
+        let assemble_user = |lens_s: &str,
+                             lineage_s: &str,
+                             playbook_s: &str,
+                             ws_s: &str,
+                             endpoint_s: &str|
+         -> String {
+            let blk1 = build_stable_prefix_block(ws_s);
+            let blk2 = build_dynamic_delta_block(lens_s, lineage_s, playbook_s, endpoint_s);
+            format!("{blk1}\n\n{blk2}")
+        };
+
+        // Compute `shared_workspace` in `stable_prefix_block` using a fixed deterministic budget
+        // (`MAX_SHARED_RECON_CHARS.min(4_800)`) BEFORE clipping volatile delta fields (`Review §4.7`),
+        // so minor `lineage_body` / `endpoint_body` differences across sibling Attempts on
+        // `(origin, domain_cell)` never mutate `stable_prefix_block` or invalidate
+        // `canonical_prefix_content_hash`!
+        let recon_budget = MAX_SHARED_RECON_CHARS.min(4_800);
         let mut shared_workspace = load_worker_workspace_snapshot_scoped(
             state_r,
             broker,
@@ -243,28 +378,10 @@ impl ContextCompiler {
             &endpoint_body,
         );
 
-        // Enforce `MAX_WORKER_INITIAL_USER_CHARS` across elastic P2 sections while keeping
+        // Enforce `MAX_WORKER_INITIAL_USER_CHARS` by clipping volatile delta sections FIRST
+        // (`playbook_and_handoff` -> `endpoint_body` -> `lens_body` -> `lineage_body`), while keeping
         // P0/P1 markers (`Worker Slot:`, `Execute intent`, `Focused ScopedContextLens:`,
         // `[STICKY BRANCH HOT CONTEXT`, `ESTATE_PRIOR_BANNER`, `[ACTIVE FINDINGS ON TARGET ORIGIN`) intact.
-        if user_content.chars().count() > MAX_WORKER_INITIAL_USER_CHARS
-            && !shared_workspace.is_empty()
-        {
-            let excess = user_content.chars().count() - MAX_WORKER_INITIAL_USER_CHARS;
-            let cur_ws = shared_workspace.chars().count();
-            if cur_ws > excess + 280 {
-                shared_workspace =
-                    compile_scoped_recon_excerpt(&shared_workspace, &worker_seeds, cur_ws - excess);
-            } else {
-                shared_workspace.clear();
-            }
-            user_content = assemble_user(
-                &lens_body,
-                &lineage_body,
-                &playbook_and_handoff,
-                &shared_workspace,
-                &endpoint_body,
-            );
-        }
         if user_content.chars().count() > MAX_WORKER_INITIAL_USER_CHARS
             && !playbook_and_handoff.is_empty()
         {
@@ -317,8 +434,7 @@ impl ContextCompiler {
                 );
             }
         }
-        // Lineage capsule (`R2.9`) is clipped LAST so continuation Workers never lose parent wire history
-        // before generic playbooks or ScopedContextLens JSON.
+        // Lineage capsule (`R2.9`) is clipped after generic playbooks, endpoint brief, and ScopedContextLens JSON.
         if user_content.chars().count() > MAX_WORKER_INITIAL_USER_CHARS && !lineage_body.is_empty()
         {
             let excess = user_content.chars().count() - MAX_WORKER_INITIAL_USER_CHARS;
@@ -336,6 +452,61 @@ impl ContextCompiler {
                 &endpoint_body,
             );
         }
+        // Last resort only: clip `shared_workspace` in `stable_prefix_block` ONLY if volatile
+        // clipping alone still exceeds `MAX_WORKER_INITIAL_USER_CHARS`.
+        if user_content.chars().count() > MAX_WORKER_INITIAL_USER_CHARS
+            && !shared_workspace.is_empty()
+        {
+            let excess = user_content.chars().count() - MAX_WORKER_INITIAL_USER_CHARS;
+            let cur_ws = shared_workspace.chars().count();
+            if cur_ws > excess + 280 {
+                shared_workspace =
+                    compile_scoped_recon_excerpt(&shared_workspace, &worker_seeds, cur_ws - excess);
+            } else {
+                shared_workspace.clear();
+            }
+        }
+
+        let candidate_stable_prefix = build_stable_prefix_block(&shared_workspace);
+        let canonical_prefix_content_hash = {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(system.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(candidate_stable_prefix.as_bytes());
+            hasher.finalize().to_hex()[..24].to_string()
+        };
+        let prefix_cache_key = PrefixCacheAddress {
+            origin: origin_key,
+            domain_cell: domain_cell_key,
+            canonical_prefix_content_hash,
+            model_route,
+            tool_schema_hash,
+            protocol_extractor_hash,
+            policy_taint_context_hash,
+        };
+        let (stable_prefix_block, prefix_cache_hit) = {
+            let mut guard = CONTENT_ADDRESSED_PREFIX_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.get(&prefix_cache_key).cloned() {
+                (cached, true)
+            } else {
+                if guard.len() >= MAX_CONTENT_ADDRESSED_PREFIX_CACHE_ENTRIES
+                    && let Some(first_k) = guard.keys().next().cloned()
+                {
+                    guard.remove(&first_k);
+                }
+                guard.insert(prefix_cache_key.clone(), candidate_stable_prefix.clone());
+                (candidate_stable_prefix, false)
+            }
+        };
+        let dynamic_delta_block = build_dynamic_delta_block(
+            &lens_body,
+            &lineage_body,
+            &playbook_and_handoff,
+            &endpoint_body,
+        );
+        user_content = format!("{stable_prefix_block}\n\n{dynamic_delta_block}");
 
         let initial_messages = vec![LlmMessage::User {
             content: user_content,
@@ -345,6 +516,11 @@ impl ContextCompiler {
             system,
             initial_messages,
             lens_json,
+            mounted_playbooks,
+            prefix_cache_key,
+            prefix_cache_hit,
+            stable_prefix_block,
+            dynamic_delta_block,
         }
     }
 
@@ -356,11 +532,28 @@ impl ContextCompiler {
         ablation: AblationSwitches,
         appendix: Option<&str>,
     ) -> CompiledStrategistContext {
-        let compact_digest = build_strategist_compact_digest(
+        let mut compact_digest = build_strategist_compact_digest(
             state_r,
             ablation.endpoint_ledger,
             ablation.stall_guard,
         );
+        if let Ok(vault_entries) = broker.ensure_vault_synced()
+            && !vault_entries.is_empty()
+            && let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&compact_digest)
+            && let Some(obj) = parsed.as_object_mut()
+        {
+            let projected_roles =
+                crate::context::digest::build_active_vault_roles_summary(&vault_entries);
+            if !projected_roles.is_empty() {
+                obj.insert(
+                    "active_vault_roles".into(),
+                    serde_json::Value::Array(projected_roles),
+                );
+                if let Ok(re_ser) = serde_json::to_string_pretty(&parsed) {
+                    compact_digest = re_ser;
+                }
+            }
+        }
         let risk_briefing = if ablation.risk_coverage_ledger {
             build_strategist_risk_briefing(state_r)
         } else {
@@ -382,9 +575,18 @@ impl ContextCompiler {
             compile_estate_neighborhood_prior(state_r, broker, &state_r.focus_targets, 3_200)
                 .map(|brief| format!("\n\n--- Cross-Case Estate Graph Prior ---\n{brief}"))
                 .unwrap_or_default();
+        let cap = crate::graph::triggers::compute_planner_capacity_snapshot(state_r);
+        let zero_slot_banner = if cap.remaining_new_intent_slots == 0 {
+            format!(
+                "[0-SLOT BACKLOG DRAIN MODE: claimable queue is at capacity (`open_ready={}`); `upsert_intent` is unmounted — ONLY reprioritize, merge, or prune existing intents via `govern_existing_intent`]\n\n",
+                cap.open_ready_count
+            )
+        } else {
+            String::new()
+        };
         let initial_messages = vec![LlmMessage::User {
             content: format!(
-                "--- RECON_STATE.md ---\n{lean_recon}\n\n--- Live War-Board ---\n{war_board}\n\n--- Compact Case Digest ---\n{compact_digest}{risk_section}{estate_section}"
+                "{zero_slot_banner}--- RECON_STATE.md ---\n{lean_recon}\n\n--- Live War-Board ---\n{war_board}\n\n--- Compact Case Digest ---\n{compact_digest}{risk_section}{estate_section}"
             ),
         }];
 
@@ -435,8 +637,49 @@ fn build_worker_inline_startup_capsule(state_r: &CaseState, broker: &RuntimeBrok
             } else {
                 fp_raw.chars().take(12).collect::<String>()
             };
+            let tier = obj
+                .get("role_tier")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown");
+            let status = obj
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("active");
+            let origins: Vec<String> = obj
+                .get("allowed_origins")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .take(4)
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let origins_str = if origins.is_empty() {
+                "*".to_string()
+            } else {
+                origins.join(",")
+            };
+            let notes_part = obj
+                .get("notes")
+                .and_then(serde_json::Value::as_str)
+                .map(|n| n.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|n| !n.is_empty())
+                .map(|n| {
+                    let clipped: String = n.chars().take(140).collect();
+                    format!(", notes=\"{clipped}\"")
+                })
+                .unwrap_or_default();
+            let env_prov = holmes_runtime::format_vault_envelope_provenance(obj);
             items.push(format!(
-                "{role}(headers=[{}], fp={fp})",
+                "{role}(tier={tier}, status={status}, headers=[{}], origins=[{origins_str}], fp={fp}, {env_prov}{notes_part})",
                 hdr_names.join(",")
             ));
         }
@@ -579,10 +822,13 @@ fn build_five_dim_objective_coverage_delta(
             .difference(&rec.evaluated_axes)
             .map(format_required_axis_short)
             .collect();
-        if rec.depth == PenetrationDepth::Evaluated
-            && remaining.is_empty()
-            && suggested_remaining.is_empty()
-        {
+        let is_uncovered = matches!(
+            rec.depth,
+            PenetrationDepth::Unprobed
+                | PenetrationDepth::OuterGated
+                | PenetrationDepth::SchemaRejected
+        ) || !remaining.is_empty();
+        if !is_uncovered {
             continue;
         }
         let evaluated_list: Vec<String> = rec
@@ -621,7 +867,7 @@ fn build_five_dim_objective_coverage_delta(
     let mut lines = vec![format!(
         "Summary (5-D operations): HandlerReached={handler_reached}, SchemaRejected={schema_rejected}, Unprobed={unprobed}, OuterGated={outer_gated}, Evaluated={evaluated}"
     )];
-    for (_, row) in delta_rows.into_iter().take(16) {
+    for (_, row) in delta_rows.into_iter().take(8) {
         lines.push(row);
     }
     lines.join("\n")

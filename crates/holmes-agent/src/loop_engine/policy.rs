@@ -172,10 +172,23 @@ impl TokenEscalationPolicy {
 
     pub const fn blind_judge() -> Self {
         Self {
-            initial_max_tokens: 600,
-            escalated_max_tokens: 600,
-            max_empty_retries: 0,
-            retry_prompt: EmptyRetryPrompt::Static(""),
+            initial_max_tokens: 2_048,
+            escalated_max_tokens: 4_096,
+            max_empty_retries: 1,
+            retry_prompt: EmptyRetryPrompt::Static(
+                "[BLIND JUDGE RETRY] Previous response exhausted reasoning or emitted incomplete JSON. Keep internal reasoning brief (<= 150 words) and output ONLY the final JSON verdict object immediately.",
+            ),
+        }
+    }
+
+    pub const fn spec_repair() -> Self {
+        Self {
+            initial_max_tokens: 2_500,
+            escalated_max_tokens: 4_096,
+            max_empty_retries: 1,
+            retry_prompt: EmptyRetryPrompt::Static(
+                "[SPEC-REPAIR RETRY] Keep internal reasoning under 120 words and immediately call `curate_findings` patching ONLY `finding_id` and `verification`.",
+            ),
         }
     }
 }
@@ -200,6 +213,7 @@ impl RateLimitRetryPolicy {
 #[derive(Clone)]
 pub struct PhaseSpec {
     pub initial_turn_budget: usize,
+    pub token_budget: Option<u64>,
     pub temperature: Option<f32>,
     pub token_policy: TokenEscalationPolicy,
     pub rate_limit_retry: Option<RateLimitRetryPolicy>,
@@ -254,4 +268,96 @@ pub struct LoopOutcome {
     pub settlement_ran: bool,
     pub settlement_stop: Option<PhaseStopReason>,
     pub settlement_turns_completed: usize,
+}
+
+pub const PORTFOLIO_SLICE_EXTENSION_TURNS: usize = 4;
+pub const PORTFOLIO_SLICE_EXTENSION_TOKENS: u64 = 32_000;
+pub const MAX_CASE_PORTFOLIO_TOKENS: u64 = 2_000_000;
+
+/// In-place slice budget extension granted by [`PortfolioBudgetController`] at a slice boundary (`v4.5` Wave 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SliceExtensionGrant {
+    pub extra_turns: usize,
+    pub extra_tokens: u64,
+    pub slice_delta_y: u32,
+}
+
+/// Wire-grounded per-Attempt marginal cognitive yield & slice extension controller
+/// (`v4.5` Wave 3 `Review §4.8 & §8.5`).
+///
+/// Tracks strictly ledger/wire-grounded cognitive yield (`delta_Y`: new Findings, verified
+/// Primitives / bridged Gaps, evidence-backed Hypothesis shifts, non-Untested
+/// `WorkflowTransitionCoverageEntry` updates, or new 5-D endpoint wire skeletons — never
+/// unverified LLM self-reports), granting `+4` turns / `+32,000` tokens in-place at slice
+/// boundaries up to `max_turn_cap` and `max_case_tokens = 2_000_000` while zero non-idempotent
+/// denied/hazard thresholds have tripped.
+#[derive(Clone, Debug)]
+pub struct PortfolioBudgetController {
+    pub max_turn_cap: usize,
+    pub max_case_tokens: u64,
+    pub slice_delta_y: u32,
+    pub total_delta_y: u32,
+    pub extensions_granted: u32,
+    pub non_idempotent_hazard_tripped: bool,
+}
+
+impl PortfolioBudgetController {
+    pub const fn new(max_turn_cap: usize) -> Self {
+        Self {
+            max_turn_cap,
+            max_case_tokens: MAX_CASE_PORTFOLIO_TOKENS,
+            slice_delta_y: 0,
+            total_delta_y: 0,
+            extensions_granted: 0,
+            non_idempotent_hazard_tripped: false,
+        }
+    }
+
+    pub fn with_max_case_tokens(mut self, max_case_tokens: u64) -> Self {
+        self.max_case_tokens = max_case_tokens;
+        self
+    }
+
+    pub fn record_wire_yield(&mut self, delta: u32) {
+        if delta > 0 {
+            self.slice_delta_y = self.slice_delta_y.saturating_add(delta);
+            self.total_delta_y = self.total_delta_y.saturating_add(delta);
+        }
+    }
+
+    pub fn trip_hazard(&mut self) {
+        self.non_idempotent_hazard_tripped = true;
+    }
+
+    /// Evaluate whether the current active slice qualifies for an in-place `+4` turn / `+32,000`
+    /// token extension at a slice boundary (`turn_index >= current_turn_budget` or token ceiling).
+    pub fn evaluate_slice_boundary(
+        &mut self,
+        current_turn_budget: usize,
+        case_tokens_used: u64,
+    ) -> Option<SliceExtensionGrant> {
+        if self.non_idempotent_hazard_tripped || self.slice_delta_y == 0 {
+            return None;
+        }
+        if current_turn_budget >= self.max_turn_cap {
+            return None;
+        }
+        if case_tokens_used.saturating_add(PORTFOLIO_SLICE_EXTENSION_TOKENS) > self.max_case_tokens
+        {
+            return None;
+        }
+        let extra_turns =
+            PORTFOLIO_SLICE_EXTENSION_TURNS.min(self.max_turn_cap - current_turn_budget);
+        if extra_turns == 0 {
+            return None;
+        }
+        let dy = self.slice_delta_y;
+        self.slice_delta_y = 0;
+        self.extensions_granted = self.extensions_granted.saturating_add(1);
+        Some(SliceExtensionGrant {
+            extra_turns,
+            extra_tokens: PORTFOLIO_SLICE_EXTENSION_TOKENS,
+            slice_delta_y: dy,
+        })
+    }
 }

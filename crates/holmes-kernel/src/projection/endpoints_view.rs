@@ -120,6 +120,7 @@ impl CaseState {
                 let dst_mc = merged.methods.entry(method.clone()).or_default();
                 let had_real = dst_mc.request_count > 0;
                 dst_mc.request_count = dst_mc.request_count.saturating_add(other_mc.request_count);
+                dst_mc.static_confirmed |= other_mc.static_confirmed;
                 if (!had_real && other_mc.last_status.is_some()) || dst_mc.last_status.is_none() {
                     dst_mc.last_status = other_mc.last_status;
                 }
@@ -131,12 +132,40 @@ impl CaseState {
                     }
                 }
                 for (vec_name, other_vc) in &other_mc.vectors {
-                    if dst_mc.vectors.len() >= crate::model::MAX_ENDPOINT_VECTORS_PER_METHOD
-                        && !dst_mc.vectors.contains_key(vec_name)
-                    {
-                        continue;
-                    }
-                    let dst_vc = dst_mc.vectors.entry(vec_name.clone()).or_default();
+                    let target_vec_key = if vec_name.starts_with("op:") {
+                        if dst_mc.vectors.contains_key(vec_name)
+                            || vec_name == crate::model::OPERATION_VECTOR_OVERFLOW_KEY
+                        {
+                            vec_name.clone()
+                        } else {
+                            let op_count = dst_mc
+                                .vectors
+                                .keys()
+                                .filter(|k| {
+                                    k.starts_with("op:")
+                                        && k.as_str() != crate::model::OPERATION_VECTOR_OVERFLOW_KEY
+                                })
+                                .count();
+                            if op_count < crate::model::MAX_OPERATION_VECTORS_PER_METHOD {
+                                vec_name.clone()
+                            } else {
+                                crate::model::OPERATION_VECTOR_OVERFLOW_KEY.to_string()
+                            }
+                        }
+                    } else {
+                        let non_op_count = dst_mc
+                            .vectors
+                            .keys()
+                            .filter(|k| !k.starts_with("op:"))
+                            .count();
+                        if non_op_count >= crate::model::MAX_ENDPOINT_VECTORS_PER_METHOD
+                            && !dst_mc.vectors.contains_key(vec_name)
+                        {
+                            continue;
+                        }
+                        vec_name.clone()
+                    };
+                    let dst_vc = dst_mc.vectors.entry(target_vec_key).or_default();
                     for (role_name, other_out) in &other_vc.roles {
                         if dst_vc.roles.len() >= crate::model::MAX_ENDPOINT_ROLES_PER_VECTOR
                             && !dst_vc.roles.contains_key(role_name)
@@ -155,17 +184,35 @@ impl CaseState {
                                 } else if other_out.signal
                                     != crate::model::EndpointSignal::Discovered
                                 {
+                                    let other_is_newer =
+                                        other_out.last_seen_revision >= dst_out.last_seen_revision;
                                     dst_out.request_count = dst_out
                                         .request_count
                                         .saturating_add(other_out.request_count);
                                     dst_out.on_wire |= other_out.on_wire;
                                     if other_out.signal == crate::model::EndpointSignal::Allowed
                                         || dst_out.status.is_none()
+                                        || other_is_newer
                                     {
                                         dst_out.signal = other_out.signal;
                                         dst_out.status = other_out.status;
                                         if other_out.artifact_hash.is_some() {
                                             dst_out.artifact_hash = other_out.artifact_hash.clone();
+                                        }
+                                        if other_out.last_business_code.is_some() || other_is_newer
+                                        {
+                                            dst_out.last_business_code =
+                                                other_out.last_business_code.clone();
+                                        }
+                                        if other_out.last_content_type.is_some() || other_is_newer {
+                                            dst_out.last_content_type =
+                                                other_out.last_content_type.clone();
+                                        }
+                                        if other_is_newer {
+                                            dst_out.last_envelope_deny_hint =
+                                                other_out.last_envelope_deny_hint;
+                                            dst_out.last_physical_verdict =
+                                                other_out.last_physical_verdict;
                                         }
                                     }
                                     dst_out.last_seen_revision = dst_out
@@ -654,10 +701,22 @@ impl CaseState {
             return origin_opt;
         }
 
-        let mut tmpl = crate::model::endpoint_path_template(&trimmed_path);
-        if tmpl.len() > 1 {
-            tmpl = tmpl.trim_end_matches('/').to_string();
-        }
+        // Protect verbatim registered static routes (e.g. `/v1/users/me`, `/v1/users/verify-email`)
+        // before parameter template folding (`v4.2.2` `P2.1`).
+        let mut tmpl = if !trimmed_path.contains('{')
+            && let Some(ref orig) = origin_opt
+            && let Some(verbatim_node) = self.endpoints.values().find(|n| {
+                n.origin.eq_ignore_ascii_case(orig)
+                    && n.path_template.eq_ignore_ascii_case(&trimmed_path)
+            }) {
+            verbatim_node.path_template.clone()
+        } else {
+            let mut t = crate::model::endpoint_path_template(&trimmed_path);
+            if t.len() > 1 {
+                t = t.trim_end_matches('/').to_string();
+            }
+            t
+        };
         if let Some(ref orig) = origin_opt {
             let exact_key = format!("{orig}{tmpl}");
             if !self.endpoints.contains_key(&exact_key)

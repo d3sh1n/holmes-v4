@@ -333,6 +333,9 @@ pub fn normalize_vault_profiles_json(val: &Value) -> std::result::Result<Vec<Val
                         | "auth_kind"
                         | "has_login_credentials"
                         | "secret_fingerprint"
+                        | "token_structure"
+                        | "source_artifact_hash"
+                        | "self_issuable"
                         | "headers"
                         | "header_name"
                         | "header_value"
@@ -471,7 +474,7 @@ pub fn normalize_vault_profiles_json(val: &Value) -> std::result::Result<Vec<Val
         out.insert("verified".into(), Value::Bool(verified));
         out.insert("notes".into(), Value::String(notes));
 
-        // Preserve auxiliary non-secret identity anchor fields (`email`, `orgId`, `tenantId`, `domain`).
+        // Preserve auxiliary non-secret identity anchor & provenance fields (`v4.2.2` `P1.2`).
         for aux in [
             "email",
             "user_id",
@@ -481,6 +484,7 @@ pub fn normalize_vault_profiles_json(val: &Value) -> std::result::Result<Vec<Val
             "tenant_id",
             "tenantId",
             "domain",
+            "token_structure",
         ] {
             if !out.contains_key(aux)
                 && let Some(v) = obj
@@ -490,6 +494,17 @@ pub fn normalize_vault_profiles_json(val: &Value) -> std::result::Result<Vec<Val
             {
                 out.insert(aux.into(), Value::String(v.to_string()));
             }
+        }
+        if let Some(h) = obj
+            .get("source_artifact_hash")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            out.insert("source_artifact_hash".into(), Value::String(h.to_string()));
+        }
+        if let Some(si) = obj.get("self_issuable").and_then(Value::as_bool) {
+            out.insert("self_issuable".into(), Value::Bool(si));
         }
         Some(Value::Object(out))
     }
@@ -653,6 +668,9 @@ pub fn merge_vault_profiles(
             "source",
             "username",
             "domain",
+            "token_structure",
+            "source_artifact_hash",
+            "self_issuable",
         ] {
             if let Some(v) = next.get(meta_key) {
                 if meta_key == "role_tier"
@@ -992,6 +1010,24 @@ pub fn build_redacted_projection_array(vault_entries: &[Value]) -> Value {
             "secret_fingerprint".into(),
             Value::String(secret_fingerprint),
         );
+        entry.insert(
+            "token_structure".into(),
+            Value::String(crate::vault_structure::describe_vault_entry_structure(obj)),
+        );
+        if let Some(src_hash) = obj
+            .get("source_artifact_hash")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            entry.insert(
+                "source_artifact_hash".into(),
+                Value::String(src_hash.to_string()),
+            );
+        }
+        if let Some(si) = obj.get("self_issuable").and_then(Value::as_bool) {
+            entry.insert("self_issuable".into(), Value::Bool(si));
+        }
         entry.insert("notes".into(), Value::String(safe_notes));
         if !safe_non_sensitive_headers.is_empty() {
             entry.insert("headers".into(), Value::Object(safe_non_sensitive_headers));
@@ -1165,6 +1201,15 @@ pub fn ensure_case_vault_synced(store: &CaseStore) -> Result<Vec<Value>> {
     Ok(existing_vault)
 }
 
+static VAULT_PERSIST_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+fn lock_vault_persist() -> std::sync::MutexGuard<'static, ()> {
+    VAULT_PERSIST_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 /// Write or merge `raw_json` into `<case_dir>/vault/auth_profiles.json` and sync the redacted
 /// read-only projection to `<case_dir>/workspace/auth_profiles.json`. Returns `(vault_entries, projected_json)`.
 pub fn persist_case_vault_and_projection(
@@ -1172,6 +1217,7 @@ pub fn persist_case_vault_and_projection(
     raw_json: &str,
     replace: bool,
 ) -> Result<(Vec<Value>, String)> {
+    let _vault_guard = lock_vault_persist();
     let existing = ensure_case_vault_synced(store)?;
     let incoming_val: Value = serde_json::from_str(raw_json.trim())
         .map_err(|e| RuntimeError::Denied(format!("invalid JSON in auth_profiles.json: {e}")))?;
@@ -1194,6 +1240,7 @@ pub fn delete_case_vault_role(store: &CaseStore, role_to_delete: &str) -> Result
             "role_to_delete cannot be empty".into(),
         ));
     }
+    let _vault_guard = lock_vault_persist();
     let vault_path = store.vault_auth_profiles_path();
     let ws_path = store.workspace_dir().join("auth_profiles.json");
     if !vault_path.exists() && !ws_path.exists() {
@@ -1253,7 +1300,7 @@ pub fn extract_vault_secret_literals(store: &CaseStore) -> Vec<String> {
 // HTTP Origin Pinning (`#95` Step 1)
 // ---------------------------------------------------------------------------
 
-fn registrable_apex(host: &str) -> Option<String> {
+pub(crate) fn registrable_apex(host: &str) -> Option<String> {
     let clean = host
         .trim()
         .trim_matches(['[', ']'])
@@ -1278,10 +1325,15 @@ fn registrable_apex(host: &str) -> Option<String> {
     Some(labels[start..].join("."))
 }
 
-/// Verify that `profile` is permitted to inject credentials onto `target_url` (`#95` Step 1):
-/// - Non-empty `allowed_origins`: normalized `target_url` Web Origin MUST match an entry in `allowed_origins`.
-/// - Empty `allowed_origins` (legacy entry): target `(host, port)` MUST be in Case Scope AND share
-///   the same registrable apex domain (or exact in-scope IP / single-label host) as Case targets.
+/// Verify that `profile` is permitted to inject credentials onto `target_url` (`#95` Step 1 + `WP8` `14.2 B1-Session`):
+/// - Non-empty `allowed_origins`: normalized `target_url` Web Origin MUST match an entry in
+///   `allowed_origins`, UNLESS `profile.id` starts with `"browser_auto_"` (auto-captured browser
+///   session) AND `state.are_origins_session_peers(pinned_origin, target_origin)` is `true`
+///   (operator-configured explicit `allowed_origins` always take precedence over `origin_session_peers`).
+/// - Empty `allowed_origins`: permitted if `state.are_origins_session_peers(src, target_origin)` holds
+///   for any configured peer group (passing Scope + Focus + Case Targets triple check), otherwise
+///   target `(host, port)` MUST be in Case Scope (and not out of Focus) AND share the same registrable
+///   apex domain (or exact in-scope IP / single-label host) as Case targets.
 pub fn profile_allows_target_origin(
     profile: &Value,
     target_url: &str,
@@ -1291,6 +1343,12 @@ pub fn profile_allows_target_origin(
         return Err("Origin-Pinning denied: malformed vault auth_profile entry".into());
     };
     let role = profile_entry_role(obj).unwrap_or_else(|| "unknown".into());
+    let profile_id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&role);
     let Some(target_origin) = normalize_origin_entry(target_url) else {
         return Err(format!(
             "Origin-Pinning denied: target URL '{target_url}' does not have a valid HTTP(S) Web Origin"
@@ -1301,10 +1359,28 @@ pub fn profile_allows_target_origin(
         if allowed_origins.iter().any(|ao| ao == &target_origin) {
             return Ok(());
         }
+        if profile_id.starts_with("browser_auto_")
+            && allowed_origins
+                .iter()
+                .any(|pinned| state.are_origins_session_peers(pinned, &target_origin))
+        {
+            return Ok(());
+        }
         return Err(format!(
             "Origin-Pinning denied: auth_profile '{role}' is pinned to {:?} and cannot send credentials to '{target_origin}'",
             allowed_origins
         ));
+    }
+
+    // Profile without explicit conflicting `allowed_origins`: allow verified `origin_session_peers`
+    // when `are_origins_session_peers` passes its Scope + Focus + Case Targets triple check.
+    if state
+        .policy
+        .origin_session_peers
+        .keys()
+        .any(|src| src != &target_origin && state.are_origins_session_peers(src, &target_origin))
+    {
+        return Ok(());
     }
 
     // Legacy fallback (`allowed_origins` empty): must be in Case Scope AND share registrable apex.
@@ -1322,6 +1398,11 @@ pub fn profile_allows_target_origin(
     if !state.is_network_in_scope(&clean_host, port) {
         return Err(format!(
             "Origin-Pinning denied: legacy auth_profile '{role}' cannot be sent to out-of-scope target '{target_origin}'"
+        ));
+    }
+    if state.is_target_str_out_of_focus(&target_origin) {
+        return Err(format!(
+            "Origin-Pinning denied: legacy auth_profile '{role}' cannot be sent to out-of-focus target '{target_origin}'"
         ));
     }
 

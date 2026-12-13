@@ -317,12 +317,8 @@ impl AnthropicStreamAccumulator {
 
 impl AnthropicProvider {
     pub fn new(name: String, base_url: String, api_key: String) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(20))
-            .timeout(Duration::from_secs(180))
-            .build()?;
         let norm_url = base_url.trim_end_matches('/').to_string();
+        let client = super::streaming_retry::build_llm_http_client(&norm_url)?;
         let opencode_mode = is_opencode_endpoint(&norm_url);
         let semaphore = shared_provider_semaphore(&norm_url, &api_key);
         let vip_semaphore = shared_vip_provider_semaphore(&norm_url, &api_key);
@@ -645,7 +641,12 @@ impl LlmProvider for AnthropicProvider {
         request.max_tokens = effective_max_tokens(request.max_tokens, self.max_output_tokens);
         let payload = Self::build_payload(&request);
         let (status, text) = send_and_read_text_with_retry_permitted(sem, &self.name, || {
-            self.decorate_request(self.client.post(&url).json(&payload))
+            self.decorate_request(
+                self.client
+                    .post(&url)
+                    .timeout(Duration::from_secs(180))
+                    .json(&payload),
+            )
         })
         .await?;
         if !status.is_success() {
@@ -692,7 +693,11 @@ impl LlmProvider for AnthropicProvider {
             .await?;
             let status = resp.status();
             if !status.is_success() {
-                let text = resp.text().await.unwrap_or_default();
+                let text = tokio::time::timeout(Duration::from_secs(30), resp.text())
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or_default();
                 drop(attempt_permit);
                 let preview: String = text.chars().take(600).collect();
                 return Err(AgentError::Provider(format!(

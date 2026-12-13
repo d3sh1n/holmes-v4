@@ -3,12 +3,31 @@ use std::collections::BTreeSet;
 use super::CaseState;
 use super::settlement::dead_end_matches_intent;
 use crate::cognition::{
-    GapStatus, Goal, GoalStatus, Intent, IntentAffinity, IntentKind, IntentStatus,
-    SettlementVerdict, TacticalPhase, capability_matches,
+    GapStatus, Goal, GoalStatus, HypothesisStatus, Intent, IntentAffinity, IntentKind,
+    IntentStatus, SettlementVerdict, System1IntentOrigin, TacticalPhase, capability_matches,
 };
 use crate::model::{
     ActorRole, ApprovalStatus, FiveDimOperationKey, PenetrationDepth, is_static_asset_path,
 };
+
+/// Pure role + `IntentKind` priority clamping helper (`v4.2.3` `P1.5`) when no `CaseState` is available.
+pub fn clamp_campaign_role_intent_priority(
+    actor: ActorRole,
+    kind: IntentKind,
+    raw_prio: i32,
+) -> i32 {
+    if actor == ActorRole::Operator {
+        return raw_prio.max(260);
+    }
+    match kind {
+        IntentKind::ModuleMap | IntentKind::Explore => raw_prio.clamp(80, 115),
+        IntentKind::DeepStrike
+        | IntentKind::DeepDive
+        | IntentKind::Verify
+        | IntentKind::Chain
+        | IntentKind::ProbeSynthesis => raw_prio.clamp(120, 160),
+    }
+}
 
 impl CaseState {
     /// True iff all topological `depends_on_intent_ids` are satisfied AND all
@@ -22,27 +41,165 @@ impl CaseState {
         intent_target: Option<&str>,
         req_cap: &str,
         consolidated: &BTreeSet<String>,
+        now_ms: u64,
     ) -> bool {
         self.primitives.values().any(|p| {
             if p.invalidated {
                 return false;
             }
-            let allow_summary = matches!(p.kind.as_str(), "custom" | "capability" | "general");
-            let target_ok = intent_target.is_none_or(|it| {
-                crate::projection::primitive_matches_intent_target(
-                    &p.target,
-                    it,
-                    &self.targets,
-                    consolidated,
-                )
-            });
-            target_ok
-                && (capability_matches(&p.kind, req_cap)
-                    || (allow_summary && capability_matches(&p.summary, req_cap)))
+            // If this primitive has a typed `CapabilityContract` (`v4.5` Wave 2), honor cross-origin
+            // `CrossOriginTrustEdge` single-hop reachability AND prevent `CipherInfoLeak` from matching `request_signer`!
+            if let Some(contract) = self.capability_contracts.get(&p.id) {
+                let family_matches_legacy = match &contract.family {
+                    crate::capability::CapabilityFamily::AuthSession => {
+                        capability_matches("auth_session", req_cap)
+                    }
+                    crate::capability::CapabilityFamily::AdminPrivilege => {
+                        capability_matches("admin_privilege", req_cap)
+                    }
+                    crate::capability::CapabilityFamily::RequestSigner => {
+                        capability_matches("request_signer", req_cap)
+                    }
+                    crate::capability::CapabilityFamily::CipherInfoLeak => {
+                        req_cap.to_ascii_lowercase().contains("leak")
+                            || req_cap.to_ascii_lowercase().contains("decrypt")
+                    }
+                    crate::capability::CapabilityFamily::SsrfPivot => {
+                        capability_matches("ssrf_pivot", req_cap)
+                    }
+                    crate::capability::CapabilityFamily::ArbitraryFileRead => {
+                        capability_matches("file_read", req_cap)
+                    }
+                    crate::capability::CapabilityFamily::SqlInjection => {
+                        capability_matches("sql_injection", req_cap)
+                    }
+                    crate::capability::CapabilityFamily::CodeExecution => {
+                        capability_matches("code_execution", req_cap)
+                    }
+                    crate::capability::CapabilityFamily::WorkflowHandle => {
+                        req_cap.to_ascii_lowercase().contains("handle")
+                            || req_cap.to_ascii_lowercase().contains("token")
+                    }
+                    crate::capability::CapabilityFamily::Custom(c) => {
+                        capability_matches(c, req_cap)
+                    }
+                };
+                if !family_matches_legacy {
+                    return false;
+                }
+                let pred = crate::capability::CapabilityPredicate {
+                    family: contract.family.clone(),
+                    target_scope: None,
+                    required_attributes: std::collections::BTreeMap::new(),
+                    require_verified: false,
+                };
+                return contract.satisfies_predicate(
+                    &pred,
+                    intent_target,
+                    self.credential_epoch,
+                    now_ms,
+                    &self.cross_origin_trust_edges,
+                );
+            }
+            let legacy = crate::capability::LegacyTokenCompatibilityContract::from_primitive(p);
+            legacy.satisfies_legacy_requirement(
+                req_cap,
+                intent_target,
+                false,
+                &self.targets,
+                consolidated,
+            )
         })
     }
 
+    /// True when ALL predicates in `prereqs` are satisfied by active `CapabilityContract`s
+    /// (with single-hop `CrossOriginTrustEdge` propagation) on `target` (`v4.5` Wave 2 `NextGen §6.2`).
+    pub fn is_prerequisite_set_satisfied(
+        &self,
+        target: Option<&str>,
+        prereqs: &crate::capability::PrerequisiteSet,
+        force_verified: bool,
+    ) -> bool {
+        self.is_prerequisite_set_satisfied_at(target, prereqs, force_verified, 0)
+    }
+
+    /// Clock-aware [`Self::is_prerequisite_set_satisfied`] honoring `CapabilityContract::expires_at_ms`.
+    pub fn is_prerequisite_set_satisfied_at(
+        &self,
+        target: Option<&str>,
+        prereqs: &crate::capability::PrerequisiteSet,
+        force_verified: bool,
+        now_ms: u64,
+    ) -> bool {
+        prereqs.all_of.iter().all(|pred| {
+            let mut eff_pred = pred.clone();
+            if force_verified {
+                eff_pred.require_verified = true;
+            }
+            self.capability_contracts.iter().any(|(pid, contract)| {
+                let prim_alive = self
+                    .primitives
+                    .get(pid)
+                    .is_some_and(|p| !p.invalidated && (!eff_pred.require_verified || p.verified));
+                prim_alive
+                    && contract.satisfies_predicate(
+                        &eff_pred,
+                        target,
+                        self.credential_epoch,
+                        now_ms,
+                        &self.cross_origin_trust_edges,
+                    )
+            })
+        })
+    }
+
+    /// Count of remaining `Untested` or `ProbedInconclusive` Tier-1 `WorkflowTransitionCoverage`
+    /// perturbation edges touching `target` (`v4.5` Wave 2/3).
+    pub fn untested_workflow_perturbations_for_target(&self, target: Option<&str>) -> usize {
+        let Some(t) = target.map(str::trim).filter(|s| !s.is_empty() && *s != "*") else {
+            return self
+                .workflow_transition_coverage
+                .values()
+                .filter(|c| {
+                    matches!(
+                        c.status,
+                        crate::workflow_state::TransitionCoverageStatus::Untested
+                            | crate::workflow_state::TransitionCoverageStatus::ProbedInconclusive { .. }
+                    )
+                })
+                .count();
+        };
+        let t_orig =
+            crate::model::normalize_web_origin_url(t).unwrap_or_else(|| t.to_ascii_lowercase());
+        self.workflow_transition_coverage
+            .values()
+            .filter(|c| {
+                matches!(
+                    c.status,
+                    crate::workflow_state::TransitionCoverageStatus::Untested
+                        | crate::workflow_state::TransitionCoverageStatus::ProbedInconclusive { .. }
+                ) && (c.via_op.origin.eq_ignore_ascii_case(&t_orig)
+                    || t.contains(&c.via_op.path_template))
+            })
+            .count()
+    }
+
+    pub fn is_workflow_stateful_operation(
+        &self,
+        origin: &str,
+        path_template: &str,
+        method: &str,
+    ) -> bool {
+        self.workflow_state_graphs
+            .values()
+            .any(|g| g.participates_in_workflow(origin, path_template, method))
+    }
+
     pub fn is_intent_dag_ready(&self, intent: &Intent) -> bool {
+        self.is_intent_dag_ready_at(intent, 0)
+    }
+
+    pub fn is_intent_dag_ready_at(&self, intent: &Intent, now_ms: u64) -> bool {
         let consolidated = self.consolidated_host_set();
         for dep_id in &intent.depends_on_intent_ids {
             match self.intents.get(dep_id) {
@@ -60,13 +217,15 @@ impl CaseState {
                         ref blocker_capability,
                         ..
                     }) = dep.settlement_verdict
-                        && intent.required_capabilities.is_empty()
+                        && (intent.required_capabilities.is_empty()
+                            || blocker_capability.as_deref() == Some("runtime_panic_recovery"))
                     {
                         let cap_unlocked = blocker_capability.as_deref().is_some_and(|cap| {
                             self.has_satisfied_capability_for_target(
                                 intent.target.as_deref(),
                                 cap,
                                 &consolidated,
+                                now_ms,
                             )
                         });
                         if !cap_unlocked {
@@ -82,42 +241,144 @@ impl CaseState {
                 intent.target.as_deref(),
                 req_cap,
                 &consolidated,
+                now_ms,
             ) {
                 return false;
             }
         }
+        if !intent.prerequisites.is_empty()
+            && !self.is_prerequisite_set_satisfied_at(
+                intent.target.as_deref(),
+                &intent.prerequisites,
+                false,
+                now_ms,
+            )
+        {
+            return false;
+        }
         true
     }
 
-    /// True when `intent` is `Open`, within active `focus_targets`, and DAG-ready to be claimed.
-    pub fn is_intent_claimable_open(&self, intent: &Intent) -> bool {
-        intent.status == IntentStatus::Open
-            && !self.is_intent_out_of_focus(intent)
-            && self.is_intent_dag_ready(intent)
+    /// True when `intent` is linked to a terminal (`Supported | Refuted | DeadEnd`) hypothesis,
+    /// fills no still-open `Gap`, and is neither Operator-P0 nor a `int-seed-*` reconnaissance seed.
+    pub fn is_intent_blocked_by_closed_hypothesis(&self, intent: &Intent) -> bool {
+        if self.is_p0_command_or_verified_goal(intent)
+            || intent.id.starts_with("int-seed-")
+            || matches!(
+                intent.system1_origin,
+                Some(System1IntentOrigin::Tier0SeedRecon | System1IntentOrigin::EpochSurfaceRecon)
+            )
+        {
+            return false;
+        }
+        let Some(ref hid) = intent.hypothesis_id else {
+            return false;
+        };
+        let Some(hyp) = self.hypotheses.get(hid) else {
+            return false;
+        };
+        if !matches!(
+            hyp.status,
+            HypothesisStatus::Supported | HypothesisStatus::Refuted | HypothesisStatus::DeadEnd
+        ) {
+            return false;
+        }
+        let has_open_gap = intent.fills_gap_ids.iter().any(|gid| {
+            self.gaps
+                .get(gid)
+                .is_some_and(|g| g.status == GapStatus::Open)
+        });
+        !has_open_gap
     }
 
-    /// Gated Message-Passing Best-First Search scorer for candidate `Intent` nodes:
-    /// combines base priority, upstream `Primitive` activation, downstream `Gap -> Invariant`
-    /// pull, stale-reference Forget-Gate decay, `DeadEnd` negative back-propagation, and
-    /// attempt exploration decay.
-    pub fn intent_search_score(&self, intent: &Intent) -> i64 {
-        let mut score = intent.priority as i64;
+    /// True when `intent` is `Open`, within active `focus_targets`, not attached to an already-closed
+    /// hypothesis without open gaps, and DAG-ready to be claimed.
+    pub fn is_intent_claimable_open(&self, intent: &Intent) -> bool {
+        self.is_intent_claimable_open_at(intent, 0)
+    }
+
+    pub fn is_intent_claimable_open_at(&self, intent: &Intent, now_ms: u64) -> bool {
+        intent.status == IntentStatus::Open
+            && !self.is_intent_out_of_focus(intent)
+            && !self.is_intent_blocked_by_closed_hypothesis(intent)
+            && self.is_intent_dag_ready_at(intent, now_ms)
+    }
+
+    /// Deterministic 6-band scheduler classification (`v4.2.3` `P1.5` / `v4.4` `A2`):
+    /// - Band 0 (`1000..=1100`): `Operator` command intents (or intents >=260 linked to an `Operator`-only Goal)
+    /// - Band 1 (`700..=790`): Kernel-stamped System-1 immediate unlocks & fast oracles (`Runtime` + `CapabilityUnlockStrike | ErrorOracleFastVerify | KernelAutoBridgedGapChain`)
+    /// - Band 2 (`600..=640`): Kernel-stamped Tier-0 seed recon (`Runtime` + `Tier0SeedRecon | EpochSurfaceRecon`)
+    /// - Band 3 (`357..=525`): Campaign hypothesis deep-dives (`DeepStrike | DeepDive | Verify | Chain | ProbeSynthesis`) across `Lead / Strategist / Worker`, `AnomalyDeepStrike`, and unstamped `Runtime`
+    /// - Band 4 (`202..=325`): Campaign module mapping & breadth (`ModuleMap | Explore`) across `Lead / Strategist / Worker` and unstamped `Runtime`
+    /// - Band 5 (`100..=130`): Completion sweeps / census (`Runtime` + `CompletionSweep` or `fast_settlement_only` <= 45)
+    pub fn intent_priority_band(&self, intent: &Intent) -> u8 {
+        if self.is_p0_command_or_verified_goal(intent) {
+            return 0;
+        }
+        if intent.created_by_role == Some(ActorRole::Runtime) {
+            match intent.system1_origin {
+                Some(
+                    System1IntentOrigin::CapabilityUnlockStrike
+                    | System1IntentOrigin::ErrorOracleFastVerify
+                    | System1IntentOrigin::KernelAutoBridgedGapChain,
+                ) => return 1,
+                Some(
+                    System1IntentOrigin::Tier0SeedRecon | System1IntentOrigin::EpochSurfaceRecon,
+                ) => return 2,
+                Some(System1IntentOrigin::CompletionSweep) => return 5,
+                Some(System1IntentOrigin::AnomalyDeepStrike) | None => {}
+            }
+        } else if intent.created_by_role.is_none() {
+            // Synthetic direct-struct test fallback ONLY (never reachable via `CaseStore::upsert_intent`,
+            // which always stamps `created_by_role = Some(entry.actor)`).
+            if intent.id.starts_with("int-cap-strike-")
+                || intent.id.starts_with("int-cap-unlock-")
+                || intent.id.starts_with("int-oracle-verify-")
+                || intent.id.starts_with("int-autochain-")
+            {
+                return 1;
+            }
+            if intent.id.starts_with("int-seed-recon-")
+                || intent.id.starts_with("int-origin-baseline-")
+                || intent.id.starts_with("int-seed-")
+            {
+                return 2;
+            }
+            if intent.id.starts_with("int-completion-sweep-") {
+                return 5;
+            }
+        }
+        if intent.fast_settlement_only && intent.priority <= 45 {
+            return 5;
+        }
+        match intent.kind {
+            IntentKind::DeepStrike
+            | IntentKind::DeepDive
+            | IntentKind::Verify
+            | IntentKind::Chain
+            | IntentKind::ProbeSynthesis => 3,
+            IntentKind::ModuleMap | IntentKind::Explore => 4,
+        }
+    }
+
+    fn compute_campaign_graph_delta(&self, intent: &Intent) -> i64 {
+        let mut delta = 0i64;
 
         // 1. Forward Capability Message Passing from upstream Primitives.
         for pid in &intent.source_primitive_ids {
             if let Some(prim) = self.primitives.get(pid)
                 && !prim.invalidated
             {
-                score += if prim.verified { 24 } else { 14 };
+                delta += if prim.verified { 24 } else { 14 };
             }
         }
 
         // 2. Backward Goal / Invariant Pull from Gaps being bridged.
         for gid in &intent.fills_gap_ids {
             if let Some(gap) = self.gaps.get(gid) {
-                score += 22;
+                delta += 22;
                 if gap.target_invariant_id.is_some() {
-                    score += 12;
+                    delta += 12;
                 }
             }
         }
@@ -127,12 +388,12 @@ impl CaseState {
             intent.kind,
             IntentKind::Chain | IntentKind::ProbeSynthesis | IntentKind::DeepStrike
         ) {
-            score += 15;
+            delta += 10;
         }
         if intent.escalation_tier >= 2 {
-            score += 8;
+            delta += 8;
         } else if intent.escalation_tier == 1 {
-            score += 4;
+            delta += 4;
         }
 
         // 4. Forget-Gate Decay when linked Hypothesis has stale upstream ProductModel/Invariant.
@@ -142,7 +403,7 @@ impl CaseState {
                 .iter()
                 .any(|s| s.owner_kind == "hypothesis" && &s.owner_id == hid);
             if is_stale {
-                score -= 20;
+                delta -= 20;
             }
         }
 
@@ -155,14 +416,14 @@ impl CaseState {
                 .as_deref()
                 .is_some_and(|t| t.eq_ignore_ascii_case(&de.target));
             if same_target && dead_end_matches_intent(&de.fingerprint, &title_lc, &desc_lc) {
-                score -= 28;
+                delta -= 28;
             }
         }
 
         // 6. Exploration Retry Decay (prevents hammering stalled branches).
-        score -= (intent.attempt_count as i64) * 16;
+        delta -= (intent.attempt_count as i64) * 16;
 
-        // 7. Intra-phase Target Sensitivity Bonus (`#106`: Tier-S +25, Tier-A +10, Tier-B +0).
+        // 7. Intra-band Target Sensitivity Bonus (`Tier-S +25, Tier-A +10`).
         let target_lc = intent.target.as_deref().unwrap_or("").to_ascii_lowercase();
         let cell_lc = intent
             .domain_cell
@@ -212,7 +473,7 @@ impl CaseState {
                     .is_some_and(|c| c.contains(kw))
         });
         if has_tier_s {
-            score += 25;
+            delta += 25;
         } else if [
             "/api/",
             "/rpc/",
@@ -228,28 +489,151 @@ impl CaseState {
                 || target_lc.contains(kw)
                 || cell_lc.contains(kw)
         }) {
-            score += 10;
+            delta += 10;
         }
 
-        // 8. Queue-Aging Anti-Starvation Boost: unattempted Open intents accumulate bounded
-        //    revision-age priority after 24 revisions so newly minted Strategist intents cannot
-        //    indefinitely starve older queued business intents.
-        if intent.status == IntentStatus::Open
-            && intent.attempt_count == 0
-            && intent.updated_at_revision > 0
+        // 8. Observable VoI signals (`v4.5` Wave 3 `Review §4.8`):
+        //    - Untested Tier-1 `WorkflowTransitionCoverage` perturbations on target;
+        //    - Active Hypothesis information gain (`competing_hypothesis_ids` + `1.5x` `deep_required`);
+        //    - Downstream `PrerequisiteSet` / `Gap` / `Parked` intent unlock count;
+        //    - Empirical-Bayes measured `Attempt.tokens_used` cost & lineage repetition penalty.
+        let untested_wf = self.untested_workflow_perturbations_for_target(intent.target.as_deref());
+        if untested_wf > 0 {
+            delta += ((untested_wf.min(4) as i64) * 6).max(8);
+        }
+        if let Some(ref hid) = intent.hypothesis_id
+            && let Some(hyp) = self.hypotheses.get(hid)
+            && matches!(
+                hyp.status,
+                HypothesisStatus::Open | HypothesisStatus::Active | HypothesisStatus::Inconclusive
+            )
         {
-            let age_revs = self.revision.saturating_sub(intent.updated_at_revision);
-            if age_revs >= 24 {
-                score += (((age_revs - 24) / 16 + 1) as i64 * 6).min(96);
+            let active_competing = self.active_competing_hypotheses_count(hyp);
+            let raw_hyp_voi = 6 + (active_competing.min(4) as i64) * 5;
+            delta += if hyp.deep_required {
+                ((raw_hyp_voi as f64) * 1.5).round() as i64
+            } else {
+                raw_hyp_voi
+            };
+        }
+        let downstream_unlocks = self.estimate_downstream_prerequisite_unlock_count(intent);
+        if downstream_unlocks > 0 {
+            delta += (downstream_unlocks.min(4) as i64) * 5;
+        }
+        if !self.attempts.is_empty() {
+            let exp_cost = self.estimate_intent_expected_cost(intent, intent.target.as_deref());
+            if (exp_cost - 1.0).abs() > 0.05 {
+                let cost_adj = if exp_cost > 1.0 {
+                    -((exp_cost - 1.0) * 12.0).round() as i64
+                } else {
+                    ((1.0 - exp_cost) * 16.0).round() as i64
+                };
+                delta += cost_adj.clamp(-30, 12);
             }
         }
 
-        // 9. Bounded JIT Frontier Information-Directed Sampling (`ids_frontier_score`, `-35..=+65`):
-        //    decays high-`evaluated_defended_count` outer-gate siblings, boosts `breakthrough_observed`
-        //    siblings and high-`omega_unlock` capability-unlock intents.
-        score += self.intent_ids_frontier_delta(intent);
+        // 9. Bounded JIT Frontier Information-Directed Sampling (`ids_frontier_score`, `-35..=+65`).
+        delta += self.intent_ids_frontier_delta(intent);
+        delta
+    }
 
-        score
+    /// Strictly non-overlapping 6-band Gated Message-Passing Best-First Search scorer (`v4.2.3` `P1.5`)
+    /// with bounded intra-band wall-clock aging (`intent_wait_age_ms`).
+    pub fn intent_search_score_at(&self, intent: &Intent, now_ms: u64) -> i64 {
+        let wait_ms = if intent.status == IntentStatus::Open && intent.attempt_count == 0 {
+            self.intent_wait_age_ms(intent, now_ms)
+        } else {
+            0
+        };
+        match self.intent_priority_band(intent) {
+            0 => {
+                let prio_offset = ((intent.priority.clamp(260, 500) - 260) / 4) as i64;
+                let aging = ((wait_ms / 180_000) as i64 * 5).min(20);
+                (1020 + prio_offset + aging).clamp(1000, 1100)
+            }
+            1 => {
+                let base = match intent.system1_origin {
+                    Some(System1IntentOrigin::CapabilityUnlockStrike) => 760,
+                    Some(System1IntentOrigin::KernelAutoBridgedGapChain) => 740,
+                    Some(System1IntentOrigin::ErrorOracleFastVerify) => 705,
+                    _ => {
+                        if intent.id.starts_with("int-cap-strike-")
+                            || intent.id.starts_with("int-cap-unlock-")
+                        {
+                            760
+                        } else if intent.id.starts_with("int-autochain-") {
+                            740
+                        } else if intent.id.starts_with("int-oracle-verify-") {
+                            705
+                        } else {
+                            720
+                        }
+                    }
+                };
+                let aging = ((wait_ms / 180_000) as i64 * 5).min(30);
+                (base + aging).clamp(700, 790)
+            }
+            2 => {
+                let base = if intent.system1_origin == Some(System1IntentOrigin::EpochSurfaceRecon)
+                {
+                    625
+                } else {
+                    610
+                };
+                let prio_offset = ((intent.priority.clamp(60, 100) - 60) / 4) as i64;
+                let aging = ((wait_ms / 180_000) as i64 * 4).min(20);
+                (base + prio_offset + aging).clamp(600, 645)
+            }
+            3 => {
+                let p_clamped = intent.priority.clamp(120, 160);
+                let hint_delta = match p_clamped {
+                    120..=133 => -15,
+                    134..=146 => 0,
+                    _ => 15,
+                };
+                let goal_bonus = if intent
+                    .goal_id
+                    .as_deref()
+                    .is_some_and(|gid| self.is_active_campaign_goal(gid))
+                {
+                    15
+                } else {
+                    0
+                };
+                let graph_delta = self.compute_campaign_graph_delta(intent).clamp(-48, 45);
+                let aging = ((wait_ms / 180_000) as i64 * 5).min(30);
+                (420 + hint_delta + goal_bonus + graph_delta + aging).clamp(357, 525)
+            }
+            4 => {
+                let p_clamped = intent.priority.clamp(80, 115);
+                let hint_delta = match p_clamped {
+                    80..=91 => -10,
+                    92..=103 => 0,
+                    _ => 10,
+                };
+                let goal_bonus = if intent
+                    .goal_id
+                    .as_deref()
+                    .is_some_and(|gid| self.is_active_campaign_goal(gid))
+                {
+                    10
+                } else {
+                    0
+                };
+                let graph_delta = self.compute_campaign_graph_delta(intent).clamp(-48, 30);
+                let aging = ((wait_ms / 180_000) as i64 * 3).min(15);
+                (260 + hint_delta + goal_bonus + graph_delta + aging).clamp(202, 325)
+            }
+            _ => {
+                let aging = ((wait_ms / 180_000) as i64 * 4).min(20);
+                (110 + aging).clamp(100, 130)
+            }
+        }
+    }
+
+    pub fn intent_search_score(&self, intent: &Intent) -> i64 {
+        let anchor_ms = self.active_clock.last_event_timestamp_ms;
+        self.intent_search_score_at(intent, anchor_ms)
     }
 
     pub fn intent_wait_age_ms(&self, intent: &Intent, now_ms: u64) -> u64 {
@@ -262,30 +646,34 @@ impl CaseState {
                 .unwrap_or(0)
         };
         if created_ms > 0 {
-            now_ms.saturating_sub(created_ms)
+            self.effective_active_elapsed_ms(created_ms, now_ms)
         } else {
             0
         }
     }
 
+    pub fn is_operator_only_goal(&self, goal_id: &str) -> bool {
+        self.goals.get(goal_id).is_some_and(|g| {
+            matches!(g.status, GoalStatus::Open | GoalStatus::InProgress)
+                && g.created_by_role == Some(ActorRole::Operator)
+        })
+    }
+
     pub fn is_p0_command_or_verified_goal(&self, intent: &Intent) -> bool {
-        intent.priority >= 400
-            || (intent.priority >= 300
+        intent.created_by_role == Some(ActorRole::Operator)
+            || (intent.created_by_role.is_none()
+                && (intent.priority >= 400 || intent.id.starts_with("int-op-")))
+            || (intent.priority >= 260
                 && intent
                     .goal_id
                     .as_deref()
-                    .is_some_and(|gid| self.is_operator_or_lead_goal(gid)))
+                    .is_some_and(|gid| self.is_operator_only_goal(gid)))
     }
 
     pub fn is_bridged_chain_intent(&self, intent: &Intent) -> bool {
-        intent.id.starts_with("int-autochain-")
-            || (intent.kind == IntentKind::Chain
-                && !intent.source_primitive_ids.is_empty()
-                && intent.source_primitive_ids.iter().all(|pid| {
-                    self.primitives
-                        .get(pid)
-                        .is_some_and(|p| p.verified && !p.invalidated)
-                }))
+        (intent.created_by_role == Some(ActorRole::Runtime)
+            && intent.system1_origin == Some(System1IntentOrigin::KernelAutoBridgedGapChain))
+            || (intent.created_by_role.is_none() && intent.id.starts_with("int-autochain-"))
     }
 
     pub fn effective_tactical_phase(&self, intent: &Intent, now_ms: u64) -> TacticalPhase {
@@ -306,7 +694,12 @@ impl CaseState {
                     .map(|(created, _)| *created)
                     .unwrap_or(0)
             };
-            if created_ms > 0 && now_ms.saturating_sub(created_ms) >= 900_000 {
+            let active_wait = if self.active_clock.has_intervals() {
+                self.active_clock.active_elapsed_between(created_ms, now_ms)
+            } else {
+                now_ms.saturating_sub(created_ms)
+            };
+            if created_ms > 0 && active_wait >= 900_000 {
                 return TacticalPhase::Phase2CoreImpact;
             }
         }
@@ -338,7 +731,11 @@ impl CaseState {
                 | IntentStatus::Merged => false,
             })
             .filter(|intent| !self.is_intent_out_of_focus(intent))
-            .filter(|intent| self.is_intent_dag_ready(intent))
+            .filter(|intent| {
+                intent.status != IntentStatus::Open
+                    || !self.is_intent_blocked_by_closed_hypothesis(intent)
+            })
+            .filter(|intent| self.is_intent_dag_ready_at(intent, now_ms))
             .filter(|intent| match &intent.affinity {
                 IntentAffinity::Stateless => true,
                 IntentAffinity::Sticky { worker_id: owner } => owner == worker_id,
@@ -357,27 +754,50 @@ impl CaseState {
         candidates.sort_by(|a, b| {
             let focus_a = self.is_intent_in_primary_focus(a);
             let focus_b = self.is_intent_in_primary_focus(b);
-            let p0_a = self.is_p0_command_or_verified_goal(a);
-            let p0_b = self.is_p0_command_or_verified_goal(b);
-            let chain_a = self.is_bridged_chain_intent(a);
-            let chain_b = self.is_bridged_chain_intent(b);
+            let band_a = self.intent_priority_band(a);
+            let band_b = self.intent_priority_band(b);
+            let starved_map_a = band_a == 4
+                && matches!(a.kind, IntentKind::ModuleMap | IntentKind::Explore)
+                && self.is_target_surface_starved(a.target.as_deref());
+            let starved_map_b = band_b == 4
+                && matches!(b.kind, IntentKind::ModuleMap | IntentKind::Explore)
+                && self.is_target_surface_starved(b.target.as_deref());
+            let eff_band_a = if starved_map_a { 3 } else { band_a };
+            let eff_band_b = if starved_map_b { 3 } else { band_b };
+            let p0_a = band_a == 0;
+            let p0_b = band_b == 0;
             let verify_deprioritized_a =
                 has_starved_business && a.kind == IntentKind::Verify && !p0_a;
             let verify_deprioritized_b =
                 has_starved_business && b.kind == IntentKind::Verify && !p0_b;
             let phase_a = self.effective_tactical_phase(a, now_ms);
             let phase_b = self.effective_tactical_phase(b, now_ms);
+            let intra_band_verified_chain_a = a.kind == IntentKind::Chain
+                && !a.source_primitive_ids.is_empty()
+                && a.source_primitive_ids.iter().all(|pid| {
+                    self.primitives
+                        .get(pid)
+                        .is_some_and(|p| p.verified && !p.invalidated)
+                });
+            let intra_band_verified_chain_b = b.kind == IntentKind::Chain
+                && !b.source_primitive_ids.is_empty()
+                && b.source_primitive_ids.iter().all(|pid| {
+                    self.primitives
+                        .get(pid)
+                        .is_some_and(|p| p.verified && !p.invalidated)
+                });
             let sticky_a =
                 matches!(&a.affinity, IntentAffinity::Sticky { worker_id: w } if w == worker_id);
             let sticky_b =
                 matches!(&b.affinity, IntentAffinity::Sticky { worker_id: w } if w == worker_id);
-            let score_a = self.intent_search_score(a);
-            let score_b = self.intent_search_score(b);
+            let score_a = self.intent_search_score_at(a, now_ms);
+            let score_b = self.intent_search_score_at(b, now_ms);
             focus_b
                 .cmp(&focus_a)
-                .then_with(|| p0_b.cmp(&p0_a))
+                .then_with(|| eff_band_a.cmp(&eff_band_b))
                 .then_with(|| verify_deprioritized_a.cmp(&verify_deprioritized_b))
-                .then_with(|| chain_b.cmp(&chain_a))
+                .then_with(|| starved_map_b.cmp(&starved_map_a))
+                .then_with(|| intra_band_verified_chain_b.cmp(&intra_band_verified_chain_a))
                 .then_with(|| phase_a.cmp(&phase_b))
                 .then_with(|| sticky_b.cmp(&sticky_a))
                 .then_with(|| score_b.cmp(&score_a))
@@ -459,29 +879,57 @@ impl CaseState {
         active
     }
 
-    /// Clamp non-Operator/non-Lead intent priority so `Phase3PerimeterHygiene` stays `<= 110` even
-    /// when linked to a `Strategist`-authored campaign `Goal`.
+    /// Clamp campaign intent priority uniformly across `Lead`, `Strategist`, and `Worker` (`v4.2.3` `P1.5`):
+    /// - `Operator` (or explicit `>= 260` on an `Operator`-created Goal): `260..=300` (or preserved `>= 260`);
+    /// - `Runtime` with `system1_origin`: `190..=220` (`Tier0SeedRecon`: `60..=100`, `CompletionSweep`: `100..=120`);
+    /// - `Lead / Strategist / Worker` (and unstamped `Runtime`):
+    ///   - `ModuleMap | Explore` -> `80..=115` (`Phase3PerimeterHygiene` capped at `<= 110`);
+    ///   - `DeepStrike | DeepDive | Verify | Chain | ProbeSynthesis` -> `120..=160` (`Phase3PerimeterHygiene` capped at `<= 110`).
     pub fn clamp_campaign_intent_priority(&self, actor: ActorRole, intent: &Intent) -> i32 {
-        if matches!(actor, ActorRole::Operator | ActorRole::Lead)
-            || self.is_p0_command_or_verified_goal(intent)
+        let is_operator_goal_p0 = intent.priority >= 260
+            && intent.goal_id.as_deref().is_some_and(|gid| {
+                self.goals
+                    .get(gid)
+                    .is_some_and(|g| g.created_by_role == Some(ActorRole::Operator))
+            });
+        if actor == ActorRole::Operator
+            || intent.created_by_role == Some(ActorRole::Operator)
+            || is_operator_goal_p0
         {
-            return intent.priority;
+            return intent.priority.max(260);
+        }
+        if actor == ActorRole::Runtime && intent.system1_origin.is_some() {
+            return match intent.system1_origin {
+                Some(
+                    System1IntentOrigin::Tier0SeedRecon | System1IntentOrigin::EpochSurfaceRecon,
+                ) => intent.priority.clamp(60, 100),
+                Some(System1IntentOrigin::CompletionSweep) => intent.priority.clamp(100, 120),
+                Some(_) => intent.priority.clamp(190, 220),
+                None => intent.priority,
+            };
         }
         if self.derive_tactical_phase(intent) == TacticalPhase::Phase3PerimeterHygiene {
-            return intent.priority.clamp(40, 110);
+            return intent.priority.clamp(80, 110);
         }
-        if intent
-            .goal_id
-            .as_deref()
-            .is_some_and(|gid| self.is_active_campaign_goal(gid))
-        {
-            return intent.priority.clamp(40, 180);
+        match intent.kind {
+            IntentKind::ModuleMap | IntentKind::Explore => intent.priority.clamp(80, 115),
+            IntentKind::DeepStrike
+            | IntentKind::DeepDive
+            | IntentKind::Verify
+            | IntentKind::Chain
+            | IntentKind::ProbeSynthesis => intent.priority.clamp(120, 160),
         }
-        intent.priority.clamp(40, 110)
     }
 
     pub fn derive_tactical_phase(&self, intent: &Intent) -> TacticalPhase {
-        if intent.id.starts_with("int-seed-recon-") || intent.id.starts_with("int-origin-baseline-")
+        if (intent.created_by_role == Some(ActorRole::Runtime)
+            && matches!(
+                intent.system1_origin,
+                Some(System1IntentOrigin::Tier0SeedRecon | System1IntentOrigin::EpochSurfaceRecon)
+            ))
+            || (intent.created_by_role.is_none()
+                && (intent.id.starts_with("int-seed-recon-")
+                    || intent.id.starts_with("int-origin-baseline-")))
         {
             return TacticalPhase::Phase1ReconAndKeyUnlock;
         }
@@ -605,11 +1053,211 @@ impl CaseState {
         TacticalPhase::Phase2CoreImpact
     }
 
+    pub fn active_competing_hypotheses_count(&self, hyp: &crate::cognition::Hypothesis) -> usize {
+        hyp.competing_hypothesis_ids
+            .iter()
+            .filter(|cid| {
+                *cid != &hyp.id
+                    && self.hypotheses.get(*cid).is_none_or(|ch| {
+                        !matches!(
+                            ch.status,
+                            HypothesisStatus::Supported
+                                | HypothesisStatus::Refuted
+                                | HypothesisStatus::DeadEnd
+                        )
+                    })
+            })
+            .count()
+    }
+
+    /// Count downstream `Gap`s, `PrerequisiteSet`-gated `BlockedEdge`s, and `Parked` intents
+    /// unlocked if `intent` acquires or bridges its target capability (`v4.5` Wave 3 `Review §4.8`).
+    pub fn estimate_downstream_prerequisite_unlock_count(&self, intent: &Intent) -> usize {
+        let mut count = 0usize;
+        for gid in &intent.fills_gap_ids {
+            if self
+                .gaps
+                .get(gid)
+                .is_some_and(|g| g.status == GapStatus::Open)
+            {
+                count += 1;
+            }
+        }
+        count += self
+            .intents
+            .values()
+            .filter(|other| {
+                other.id != intent.id
+                    && matches!(other.status, IntentStatus::Parked | IntentStatus::Open)
+                    && other.depends_on_intent_ids.contains(&intent.id)
+            })
+            .count();
+
+        let inferred_family = match intent
+            .risk_area
+            .as_deref()
+            .and_then(crate::model::normalize_risk_area)
+        {
+            Some("authn_session") => Some(crate::capability::CapabilityFamily::AuthSession),
+            Some("crypto_protocol") => Some(crate::capability::CapabilityFamily::RequestSigner),
+            Some("ssrf") => Some(crate::capability::CapabilityFamily::SsrfPivot),
+            Some("sqli") => Some(crate::capability::CapabilityFamily::SqlInjection),
+            Some("cmdi") => Some(crate::capability::CapabilityFamily::CodeExecution),
+            Some("path_traversal") => Some(crate::capability::CapabilityFamily::ArbitraryFileRead),
+            _ => None,
+        };
+        if let Some(ref fam) = inferred_family {
+            count += self
+                .gap_prerequisites
+                .iter()
+                .filter(|(gid, ps)| {
+                    !intent.fills_gap_ids.contains(*gid)
+                        && self
+                            .gaps
+                            .get(*gid)
+                            .is_some_and(|g| g.status == GapStatus::Open)
+                        && ps.all_of.iter().any(|p| &p.family == fam)
+                })
+                .count();
+            count += self
+                .surface_prerequisites
+                .iter()
+                .filter(|(sk, ps)| {
+                    self.blocked_edges.get(*sk).is_some_and(|e| !e.waived)
+                        && ps.all_of.iter().any(|p| &p.family == fam)
+                })
+                .count();
+            count += self
+                .intents
+                .values()
+                .filter(|other| {
+                    other.id != intent.id
+                        && other.status == IntentStatus::Parked
+                        && !other.depends_on_intent_ids.contains(&intent.id)
+                        && other.prerequisites.all_of.iter().any(|p| &p.family == fam)
+                })
+                .count();
+        }
+        count
+    }
+
+    /// Empirical-Bayes smoothed expected token cost (`1.0` = `32,000` tokens baseline when `n == 0`)
+    /// across completed `Attempt`s matching `(origin, intent.kind)` plus lineage repetition penalty (`Review §4.8`).
+    pub fn estimate_intent_expected_cost(&self, intent: &Intent, origin_hint: Option<&str>) -> f64 {
+        let want_origin = origin_hint
+            .and_then(crate::model::normalize_web_origin_url)
+            .or_else(|| {
+                intent
+                    .target
+                    .as_deref()
+                    .and_then(crate::model::normalize_web_origin_url)
+            });
+        let mut n = 0usize;
+        let mut sum_tokens = 0u64;
+        let mut same_lineage_repeats = 0usize;
+        for att in self.attempts.values() {
+            if !att.status.is_terminal() {
+                continue;
+            }
+            let Some(ai) = self.intents.get(&att.intent_id) else {
+                continue;
+            };
+            if ai.kind != intent.kind {
+                continue;
+            }
+            let ai_orig = ai
+                .target
+                .as_deref()
+                .and_then(crate::model::normalize_web_origin_url);
+            let origin_matches = match (&want_origin, &ai_orig) {
+                (Some(w), Some(a)) => w.eq_ignore_ascii_case(a),
+                (None, None) => ai.target == intent.target,
+                _ => false,
+            };
+            if !origin_matches {
+                continue;
+            }
+            let used = if att.tokens_used.total_tokens > 0 {
+                att.tokens_used.total_tokens
+            } else {
+                att.tokens_used
+                    .prompt_tokens
+                    .saturating_add(att.tokens_used.completion_tokens)
+            };
+            n += 1;
+            sum_tokens = sum_tokens.saturating_add(used);
+
+            let same_cell_or_target = (intent.domain_cell.is_some()
+                && intent.domain_cell == ai.domain_cell)
+                || (intent.domain_cell.is_none()
+                    && intent.target.is_some()
+                    && intent.target == ai.target);
+            if att.intent_id != intent.id
+                && same_cell_or_target
+                && !matches!(
+                    ai.settlement_verdict,
+                    Some(SettlementVerdict::Broken { .. })
+                )
+            {
+                same_lineage_repeats += 1;
+            }
+        }
+        let eb_cost = if n == 0 {
+            1.0
+        } else {
+            ((sum_tokens as f64 + 32_000.0) / ((n as f64 + 1.0) * 32_000.0)).clamp(0.5, 4.0)
+        };
+        let lineage_penalty =
+            (intent.attempt_count as f64) * 0.25 + (same_lineage_repeats.min(6) as f64) * 0.20;
+        (eb_cost + lineage_penalty).clamp(0.5, 5.0)
+    }
+
+    fn intent_hypothesis_voi_multiplier(&self, intent: &Intent) -> f64 {
+        let mut mult = 1.0;
+        if let Some(ref hid) = intent.hypothesis_id
+            && let Some(hyp) = self.hypotheses.get(hid)
+            && matches!(
+                hyp.status,
+                HypothesisStatus::Open | HypothesisStatus::Active | HypothesisStatus::Inconclusive
+            )
+        {
+            let active_competing = self.active_competing_hypotheses_count(hyp);
+            mult *= 1.0 + (active_competing.min(4) as f64) * 0.18;
+            if hyp.deep_required {
+                mult *= 1.5;
+            }
+        }
+        let typed_unlocks = self.estimate_downstream_prerequisite_unlock_count(intent);
+        if typed_unlocks > 0 {
+            mult *= 1.0 + (typed_unlocks as f64).ln_1p() * 0.20;
+        }
+        mult
+    }
+
     fn intent_ids_frontier_delta(&self, intent: &Intent) -> i64 {
+        let has_untested_wf =
+            self.untested_workflow_perturbations_for_target(intent.target.as_deref()) > 0;
+        let has_active_hyp = intent
+            .hypothesis_id
+            .as_deref()
+            .and_then(|hid| self.hypotheses.get(hid))
+            .is_some_and(|h| {
+                matches!(
+                    h.status,
+                    HypothesisStatus::Open
+                        | HypothesisStatus::Active
+                        | HypothesisStatus::Inconclusive
+                )
+            });
+        let has_voi_extras = has_untested_wf
+            || has_active_hyp
+            || !self.attempts.is_empty()
+            || self.estimate_downstream_prerequisite_unlock_count(intent) > 0;
         if self.penetration_ledger.is_empty()
             && self.outer_gate_classes.is_empty()
             && self.blocked_edges.is_empty()
             && self.gaps.is_empty()
+            && !has_voi_extras
         {
             return 0;
         }
@@ -631,24 +1279,26 @@ impl CaseState {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .is_some_and(|cap| {
-                    self.blocked_edges
-                        .values()
-                        .any(|e| !e.waived && capability_matches(cap, &e.required_capability))
-                        || self.gaps.values().any(|g| {
-                            g.status == GapStatus::Open
-                                && capability_matches(cap, &g.required_capability)
-                        })
+                    self.blocked_edges.values().any(|e| {
+                        !e.waived
+                            && !e.surface_key.starts_with("intent://")
+                            && capability_matches(cap, &e.required_capability)
+                    }) || self.gaps.values().any(|g| {
+                        g.status == GapStatus::Open
+                            && capability_matches(cap, &g.required_capability)
+                    })
                 });
         if self.penetration_ledger.is_empty()
             && self.outer_gate_classes.is_empty()
             && !has_active_unlock_demand
+            && !has_voi_extras
         {
             return 0;
         }
 
         let mut candidate_keys = self.resolve_intent_penetration_keys(intent);
         if candidate_keys.is_empty()
-            && has_active_unlock_demand
+            && (has_active_unlock_demand || has_voi_extras)
             && let Some(surf) = self.parse_intent_surface_components(intent)
         {
             candidate_keys.push(FiveDimOperationKey::new(
@@ -666,6 +1316,7 @@ impl CaseState {
 
         let total_steps = (self.executions.len() as f64).max(1.0);
         let neutral_ucb = 1.414 * (1.0 + total_steps).ln().sqrt();
+        let hyp_voi_mult = self.intent_hypothesis_voi_multiplier(intent);
 
         let mut best_delta: Option<i64> = None;
         for op_key in &candidate_keys {
@@ -675,13 +1326,15 @@ impl CaseState {
                         && l.surface_key.contains(&op_key.origin)
                         && l.surface_key.contains(&op_key.path_template)
                 });
+            let expected_cost =
+                self.estimate_intent_expected_cost(intent, Some(op_key.origin.as_str()));
             let raw_ids = self.ids_frontier_score(
                 op_key,
                 intent.goal_id.as_deref(),
                 unlocks_cap,
                 has_lead,
-                1.0,
-            );
+                expected_cost,
+            ) * hyp_voi_mult;
 
             let path_lc = op_key.path_template.to_ascii_lowercase();
             let op_lc = op_key.operation.to_ascii_lowercase();
@@ -744,7 +1397,11 @@ impl CaseState {
                 let blocked_edges_n = self
                     .blocked_edges
                     .values()
-                    .filter(|e| !e.waived && capability_matches(cap, &e.required_capability))
+                    .filter(|e| {
+                        !e.waived
+                            && !e.surface_key.starts_with("intent://")
+                            && capability_matches(cap, &e.required_capability)
+                    })
                     .count();
                 let open_gaps_n = self
                     .gaps
@@ -802,14 +1459,39 @@ impl CaseState {
         .any(|kw| path_lc.contains(kw) || op_lc.contains(kw));
         let is_write = matches!(key.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
 
-        let mu_impact = if rec_opt.is_some_and(|r| r.depth == PenetrationDepth::Evaluated) {
-            0.05
-        } else if is_tier_s {
-            1.5
-        } else if is_write {
-            1.2
+        let surface_cov_level = self.evaluate_surface_coverage_level(
+            &key.origin,
+            &key.path_template,
+            &key.method,
+            &key.operation,
+            None,
+        );
+        let is_surface_converged = matches!(
+            surface_cov_level,
+            crate::attempt::CoverageEvidenceLevel::RuledOut
+                | crate::attempt::CoverageEvidenceLevel::NotApplicable
+        ) || rec_opt
+            .is_some_and(|r| r.depth == PenetrationDepth::Evaluated);
+
+        let untested_wf = self.untested_workflow_perturbations_for_target(Some(&format!(
+            "{}{}",
+            key.origin, key.path_template
+        )));
+        let mu_impact = if is_surface_converged {
+            if untested_wf > 0 {
+                (0.55 + (untested_wf.min(4) as f64) * 0.10).max(0.55)
+            } else {
+                0.05
+            }
         } else {
-            1.0
+            let base = if is_tier_s {
+                1.5
+            } else if is_write {
+                1.2
+            } else {
+                1.0
+            };
+            base + (untested_wf.min(4) as f64) * 0.12
         };
 
         let total_steps = (self.executions.len() as f64).max(1.0);
@@ -818,7 +1500,7 @@ impl CaseState {
         let unclosed_suggested = rec_opt
             .map(|r| r.suggested_axes.difference(&r.evaluated_axes).count())
             .unwrap_or(0);
-        let phi_suggested = if rec_opt.is_some_and(|r| r.depth == PenetrationDepth::Evaluated) {
+        let phi_suggested = if is_surface_converged {
             0.0
         } else {
             (unclosed_suggested.min(4) as f64) * 0.08
@@ -830,5 +1512,140 @@ impl CaseState {
             * rho_real
             * (mu_impact + ucb_explore + phi_lead + phi_suggested))
             / denom
+    }
+
+    /// Resolve a raw intent `target` (origin, bare host[:port], or full endpoint URL) to its
+    /// canonical `TargetSpec::WebOrigin` in `self.targets`, if present.
+    pub fn resolve_target_in_scope_web_origin(&self, raw_target: Option<&str>) -> Option<String> {
+        let raw = raw_target?.trim();
+        if raw.is_empty() || raw == "*" {
+            return None;
+        }
+        // Extract `scheme://host[:port]` prefix even when `raw` carries a concrete path or `{id}` template.
+        let candidate_origin = if let Some(rest) = raw
+            .strip_prefix("https://")
+            .map(|r| ("https://", r))
+            .or_else(|| raw.strip_prefix("http://").map(|r| ("http://", r)))
+        {
+            let authority = rest.1.split(['/', '?', '#']).next().unwrap_or("");
+            if authority.is_empty() {
+                return None;
+            }
+            format!("{}{authority}", rest.0)
+        } else {
+            let authority = raw.split(['/', '?', '#']).next().unwrap_or("");
+            if authority.is_empty() || !authority.contains('.') && !authority.contains(':') {
+                return None;
+            }
+            format!("https://{authority}")
+        };
+        let norm_cand = crate::normalize_web_origin_url(&candidate_origin)
+            .unwrap_or_else(|| candidate_origin.trim_end_matches('/').to_string());
+        for t in self.targets.values() {
+            if let crate::TargetSpec::WebOrigin { origin, .. } = t {
+                let norm_t = crate::normalize_web_origin_url(origin)
+                    .unwrap_or_else(|| origin.trim_end_matches('/').to_string());
+                if norm_t.eq_ignore_ascii_case(&norm_cand) {
+                    return Some(norm_t);
+                }
+                // Match bare host without explicit scheme against `http://` WebOrigin targets as well.
+                if !raw.starts_with("http://") && !raw.starts_with("https://") {
+                    let cand_host = norm_cand.strip_prefix("https://").unwrap_or(&norm_cand);
+                    let target_host = norm_t
+                        .strip_prefix("http://")
+                        .or_else(|| norm_t.strip_prefix("https://"))
+                        .unwrap_or(&norm_t);
+                    if target_host.eq_ignore_ascii_case(cand_host) {
+                        return Some(norm_t);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Count distinct `(method, path_template)` business operations on `norm_origin` that have
+    /// reached `HandlerReached | Evaluated` (`exact_epoch == None` counts across all epochs).
+    pub fn origin_substantive_business_op_count(
+        &self,
+        norm_origin: &str,
+        exact_epoch: Option<u64>,
+    ) -> usize {
+        let mut distinct: BTreeSet<(String, String)> = BTreeSet::new();
+        for rec in self.penetration_ledger.values() {
+            if !rec.key.origin.eq_ignore_ascii_case(norm_origin) {
+                continue;
+            }
+            if let Some(ep) = exact_epoch
+                && rec.key.credential_epoch != ep
+            {
+                continue;
+            }
+            if !matches!(
+                rec.depth,
+                PenetrationDepth::HandlerReached | PenetrationDepth::Evaluated
+            ) {
+                continue;
+            }
+            if !self.is_business_operation_eligible_for_axes(&rec.key) {
+                continue;
+            }
+            distinct.insert((
+                rec.key.method.to_ascii_uppercase(),
+                rec.key.path_template.clone(),
+            ));
+        }
+        distinct.len()
+    }
+
+    /// Count distinct concrete business operations (`Unprobed..=Evaluated`) registered on
+    /// `norm_origin` at `epoch` (excluding wildcard `"*"` discovery methods).
+    pub fn origin_concrete_business_op_count_at_epoch(
+        &self,
+        norm_origin: &str,
+        epoch: u64,
+    ) -> usize {
+        let mut distinct: BTreeSet<(String, String)> = BTreeSet::new();
+        for rec in self.penetration_ledger.values() {
+            if rec.key.credential_epoch != epoch
+                || !rec.key.origin.eq_ignore_ascii_case(norm_origin)
+                || rec.key.method == "*"
+                || !self.is_business_operation_eligible_for_axes(&rec.key)
+            {
+                continue;
+            }
+            distinct.insert((
+                rec.key.method.to_ascii_uppercase(),
+                rec.key.path_template.clone(),
+            ));
+        }
+        distinct.len()
+    }
+
+    /// True when `norm_origin` already achieved substantive business handler coverage (`>= 3` ops)
+    /// in the immediately preceding credential epoch AND `>= 5` cumulative ops overall (`v4.3` §2.1).
+    pub fn is_origin_already_substantively_mapped(&self, norm_origin: &str) -> bool {
+        if self.credential_epoch < 2 {
+            return false;
+        }
+        let prev_epoch = self.credential_epoch - 1;
+        self.origin_substantive_business_op_count(norm_origin, Some(prev_epoch)) >= 3
+            && self.origin_substantive_business_op_count(norm_origin, None) >= 5
+    }
+
+    /// True when `target` resolves to an in-scope `WebOrigin` that still lacks grounded business
+    /// surface visibility (`< 3` cumulative `HandlerReached | Evaluated` business operations AND
+    /// `< 5` cumulative substantive + current-epoch concrete discovered operations, `v4.3` §2.3).
+    pub fn is_target_surface_starved(&self, target: Option<&str>) -> bool {
+        let Some(norm_origin) = self.resolve_target_in_scope_web_origin(target) else {
+            return false;
+        };
+        let substantive = self.origin_substantive_business_op_count(&norm_origin, None);
+        if substantive >= 3 {
+            return false;
+        }
+        let cur_concrete =
+            self.origin_concrete_business_op_count_at_epoch(&norm_origin, self.credential_epoch);
+        substantive.saturating_add(cur_concrete) < 5
     }
 }

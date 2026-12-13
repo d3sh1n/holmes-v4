@@ -321,6 +321,10 @@ pub(crate) fn load_or_replay(
     }
 
     apply_lease_sidecar(log_path, &mut state);
+    state.active_clock.record_cold_boot_gap(
+        crate::unix_millis(),
+        state.operational_state == crate::model::CaseOperationalState::Active,
+    );
 
     let state = Arc::new(state);
     let events = Arc::new(views);

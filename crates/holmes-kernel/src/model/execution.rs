@@ -7,7 +7,6 @@ use super::endpoint::{
     EndpointCoverageNode, EndpointObservation, EndpointSignal, endpoint_path_template,
 };
 use super::finding::normalize_web_origin_url;
-use super::hypergraph::sanitize_operation_atom;
 use super::policy::RiskActionClass;
 use super::target::ActorRole;
 use crate::{
@@ -69,6 +68,8 @@ pub struct ExecutionRecord {
     pub finished_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// Structured endpoint observation for HTTP executions (`http_request`, proxy
@@ -491,15 +492,9 @@ impl ImportedTrafficSummary {
                 EndpointSignal::classify(self.status, false, false),
             )
         };
-        let operation = if let Some(gql_op) = self.vector.trim().strip_prefix("op:") {
-            let cleaned = gql_op.split_whitespace().last().unwrap_or(gql_op).trim();
-            if !cleaned.is_empty() && cleaned != "anonymous" {
-                sanitize_operation_atom(cleaned)
-                    .map(|s| format!("gql:{s}"))
-                    .unwrap_or_else(EndpointObservation::default_operation)
-            } else {
-                EndpointObservation::extract_operation(&method_up, &self.path, None)
-            }
+        let from_vec = EndpointObservation::operation_from_vector(&self.vector);
+        let operation = if from_vec != EndpointObservation::DEFAULT_OPERATION {
+            from_vec
         } else {
             EndpointObservation::extract_operation(&method_up, &self.path, None)
         };
@@ -519,6 +514,7 @@ impl ImportedTrafficSummary {
             execution_id: None,
             artifact_hash: self.artifact_hash.clone(),
             intent_id: None,
+            attempt_id: None,
             on_wire: false,
             observed_at_ms: timestamp_ms,
             req_header_names: BTreeSet::new(),
@@ -527,5 +523,147 @@ impl ImportedTrafficSummary {
             envelope_verdict: None,
             business_code: None,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WP9 (`B2b`): Persistent Asynchronous Out-of-Band Canary & Unforgeable Capability
+// ---------------------------------------------------------------------------
+
+/// Validate an asynchronous OOB canary correlation token (`8..=128` ASCII `[A-Za-z0-9_-]` bytes).
+pub fn valid_oob_token(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    (8..=128).contains(&bytes.len())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Verified out-of-band callback hit captured by the runtime OOB listener (`14.4`).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct OobHitSummary {
+    pub hit_id: String,
+    pub protocol: String,
+    pub source_ip: String,
+    pub observed_at_ms: u64,
+    pub callback_artifact_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+impl OobHitSummary {
+    pub fn validate(&self) -> Result<()> {
+        ensure(valid_id(&self.hit_id), "oob hit_id is invalid")?;
+        ensure(
+            valid_text(&self.protocol, 32),
+            "oob hit protocol must be 1..=32 bytes",
+        )?;
+        ensure(
+            valid_text(&self.source_ip, 96),
+            "oob hit source_ip must be 1..=96 bytes",
+        )?;
+        ensure(
+            valid_hash(&self.callback_artifact_hash),
+            "oob hit callback_artifact_hash must be 64 hex chars",
+        )?;
+        if let Some(ref s) = self.summary {
+            ensure(
+                s.len() <= MAX_SUMMARY_BYTES,
+                "oob hit summary exceeds 512 bytes",
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Causal out-of-band canary record anchoring `token -> attempt_id -> execution_id -> delivery_artifact_hash` (`14.4`).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct OobCanaryRecord {
+    pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_artifact_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hypothesis_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finding_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_surface: Option<String>,
+    #[serde(default)]
+    pub registered_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hits: Vec<OobHitSummary>,
+    #[serde(default)]
+    pub updated_at_revision: u64,
+}
+
+impl OobCanaryRecord {
+    pub fn validate(&self) -> Result<()> {
+        ensure(
+            valid_oob_token(&self.token),
+            "oob canary token must be 8..=128 ASCII [A-Za-z0-9_-] chars",
+        )?;
+        if let Some(ref aid) = self.attempt_id {
+            ensure(valid_id(aid), "oob canary attempt_id is invalid")?;
+        }
+        if let Some(ref iid) = self.intent_id {
+            ensure(valid_id(iid), "oob canary intent_id is invalid")?;
+        }
+        if let Some(ref eid) = self.execution_id {
+            ensure(valid_id(eid), "oob canary execution_id is invalid")?;
+        }
+        if let Some(ref dh) = self.delivery_artifact_hash {
+            ensure(
+                valid_hash(dh),
+                "oob canary delivery_artifact_hash must be 64 hex chars",
+            )?;
+        }
+        if let Some(ref hid) = self.hypothesis_id {
+            ensure(valid_id(hid), "oob canary hypothesis_id is invalid")?;
+        }
+        if let Some(ref fid) = self.finding_id {
+            ensure(valid_id(fid), "oob canary finding_id is invalid")?;
+        }
+        if let Some(ref ts) = self.target_surface {
+            ensure(
+                valid_text(ts, 256),
+                "oob canary target_surface must be 1..=256 bytes",
+            )?;
+        }
+        ensure(
+            self.hits.len() <= 64,
+            "oob canary hits exceed maximum limit of 64",
+        )?;
+        for h in &self.hits {
+            h.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Non-serializable capability witness required by `CaseStore::record_verified_oob_hit` (`14.4`).
+/// Prevents LLM tool executors or untrusted external MCP adapters from forging OOB callback ledger events.
+#[derive(Debug)]
+pub struct OobDaemonCapability(#[allow(dead_code)] ());
+
+impl OobDaemonCapability {
+    #[cfg(any(test, feature = "internal-oob-daemon-cap"))]
+    #[doc(hidden)]
+    #[track_caller]
+    pub fn mint_internal_runtime_only() -> Self {
+        let caller = std::panic::Location::caller().file().replace('\\', "/");
+        assert!(
+            caller.ends_with("holmes-runtime/src/oob_daemon.rs")
+                || caller.contains("holmes-kernel/src/tests/"),
+            "OobDaemonCapability::mint_internal_runtime_only is restricted exclusively to holmes-runtime::oob_daemon (called from {caller})"
+        );
+        Self(())
     }
 }

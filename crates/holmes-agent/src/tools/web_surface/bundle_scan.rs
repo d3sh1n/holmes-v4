@@ -151,6 +151,94 @@ pub(crate) fn extract_inline_sourcemap_sources(
     result
 }
 
+/// Parse an external `.js.map` JSON payload, skipping `node_modules/`, `webpack/`, and `next/dist/`
+/// vendor entries and extracting bounded `sourcesContent` + `source_names` (`WP9` `B4` / `14.3`).
+pub(crate) fn extract_external_sourcemap_sources(
+    map_json_text: &str,
+    remaining_budget: &mut usize,
+) -> (bool, InlineSourceMapExtraction) {
+    let trimmed = map_json_text.trim_start();
+    if !trimmed.starts_with('{') {
+        return (false, InlineSourceMapExtraction::default());
+    }
+    let Ok(map_json) = serde_json::from_str::<Value>(trimmed) else {
+        return (false, InlineSourceMapExtraction::default());
+    };
+    let Some(sources) = map_json.get("sources").and_then(Value::as_array) else {
+        return (false, InlineSourceMapExtraction::default());
+    };
+    let contents = map_json
+        .get("sourcesContent")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut result = InlineSourceMapExtraction::default();
+    let mut seen_names: BTreeSet<String> = BTreeSet::new();
+    let mut had_app_source = false;
+
+    for (i, src_val) in sources.iter().enumerate() {
+        let src_name = src_val.as_str().unwrap_or("external-source");
+        let lower_name = src_name.to_ascii_lowercase();
+        if lower_name.contains("node_modules/")
+            || lower_name.contains("/.pnpm/")
+            || lower_name.contains("webpack/")
+            || lower_name.contains("next/dist/")
+        {
+            continue;
+        }
+        had_app_source = true;
+        if seen_names.insert(src_name.to_string()) && result.source_names.len() < 48 {
+            result.source_names.push(clip_utf8_bytes(src_name, 120));
+        }
+        if *remaining_budget > 0
+            && let Some(src_text) = contents.get(i).and_then(Value::as_str)
+        {
+            let take = clip_utf8_bytes(src_text, (*remaining_budget).min(128 * 1024));
+            if !take.is_empty() {
+                *remaining_budget = remaining_budget.saturating_sub(take.len());
+                result.sources_text.push('\n');
+                result.sources_text.push_str(&take);
+            }
+        }
+    }
+    if had_app_source {
+        result.map_count = 1;
+    }
+    (true, result)
+}
+
+/// Resolve an external `.js.map` URL from a bundle's trailing `sourceMappingURL=` directive
+/// (restricted to same-origin non-`data:` URLs), falling back to `<clean_js_url>.map`.
+pub(crate) fn resolve_external_sourcemap_url(js_url: &str, js_body: &str) -> String {
+    let clean_js = js_url.split('?').next().unwrap_or(js_url);
+    let default_map = format!("{clean_js}.map");
+    let tail_start = js_body.len().saturating_sub(1024);
+    let mut safe_start = tail_start;
+    while safe_start < js_body.len() && !js_body.is_char_boundary(safe_start) {
+        safe_start += 1;
+    }
+    let tail = &js_body[safe_start..];
+    if let Some(idx) = tail.rfind("sourceMappingURL=") {
+        let after = &tail[idx + "sourceMappingURL=".len()..];
+        let raw_ref = after
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches("*/")
+            .trim();
+        if !raw_ref.is_empty()
+            && !raw_ref.to_ascii_lowercase().starts_with("data:")
+            && let Ok(base_u) = url::Url::parse(js_url)
+            && let Ok(joined) = base_u.join(raw_ref)
+            && same_origin_str(&base_u).eq_ignore_ascii_case(&same_origin_str(&joined))
+        {
+            return joined.to_string();
+        }
+    }
+    default_map
+}
+
 /// Strip bulky Webpack `node_modules/` eval lines and `/*! ./node_modules/... */` blocks from a
 /// monolithic JS bundle so vendor dependencies do not consume regex / anchor-window budgets (`#87`).
 pub(crate) fn strip_webpack_vendor_eval_lines(js_body: &str) -> String {
@@ -239,7 +327,7 @@ pub(super) fn is_manifest_script(url: &str) -> bool {
         || base.starts_with("manifest-")
 }
 
-pub(super) fn chunk_security_priority_score(url: &str) -> i32 {
+pub(in crate::tools) fn chunk_security_priority_score(url: &str) -> i32 {
     let lc = url.to_ascii_lowercase();
     let mut score = 0i32;
     for kw in [
@@ -264,6 +352,19 @@ pub(super) fn chunk_security_priority_score(url: &str) -> i32 {
         "upgrade",
         "key",
         "token",
+        "cart",
+        "basket",
+        "checkout",
+        "coupon",
+        "voucher",
+        "price",
+        "pricing",
+        "quota",
+        "discount",
+        "wallet",
+        "balance",
+        "datalayer",
+        "endpoint",
     ] {
         if lc.contains(kw) {
             score += 40;
@@ -273,6 +374,16 @@ pub(super) fn chunk_security_priority_score(url: &str) -> i32 {
         "dataset",
         "order",
         "account",
+        "profile",
+        "address",
+        "member",
+        "staff",
+        "employee",
+        "service",
+        "store",
+        "client",
+        "request",
+        "api",
         "template",
         "prompt",
         "radar",
@@ -298,9 +409,27 @@ pub(super) fn chunk_security_priority_score(url: &str) -> i32 {
         "privacy",
         "terms",
         "about",
+        "ext-all",
+        "ext-base",
+        "ext-overrides",
+        "jquery",
+        "lodash",
+        "moment",
+        "swiper",
+        "lazysizes",
+        "aos",
+        "three",
+        "echarts",
+        "chart",
+        "gtm",
+        "analytics",
+        "dwanalytics",
+        "pixel",
+        "polyfill",
+        "shims",
     ] {
         if lc.contains(low) {
-            score -= 20;
+            score -= 30;
         }
     }
     score
@@ -341,7 +470,8 @@ pub(crate) fn discover_dynamic_frontend_chunks(
         if already_fetched.contains(&s) || is_runtime_shell_script(&s) || is_manifest_script(&s) {
             return;
         }
-        if !s.split(['?', '#']).next().unwrap_or("").ends_with(".js") {
+        let path_no_q = s.split(['?', '#']).next().unwrap_or("");
+        if !path_no_q.ends_with(".js") && !path_no_q.ends_with(".mjs") {
             return;
         }
         candidates.insert(s);
@@ -393,11 +523,16 @@ pub(crate) fn discover_dynamic_frontend_chunks(
     .unwrap();
     let wp_explicit_chunk_re =
         regex::Regex::new(r#"["']((?:/|\./)?(?:static/js|js)/[a-zA-Z0-9_.\-/]+\.js)["']"#).unwrap();
-    let vite_import_re =
-        regex::Regex::new(r#"\bimport\s*\(\s*["'](\.{1,2}/[^"'\s?#]{1,180}\.js)["']\s*\)"#)
-            .unwrap();
+    let vite_import_re = regex::Regex::new(
+        r#"\bimport\s*\(\s*["'](\.{1,2}/[^"'\s#]{1,180}\.m?js(?:\?[^"'\s#]*)?)["']\s*\)"#,
+    )
+    .unwrap();
+    let esm_static_or_reexport_re = regex::Regex::new(
+        r#"(?m)(?:^|[;{}\n])\s*(?:import|export)\s+(?:[^"'\n;]{0,160}?\s+from\s+)?["'](\.{1,2}/[^"'\s#]{1,180}\.m?js(?:\?[^"'\s#]*)?)["']"#,
+    )
+    .unwrap();
     let vite_asset_re =
-        regex::Regex::new(r#"["']((?:\.{1,2}/|/)?assets/[a-zA-Z0-9_.\-/]+\.js)["']"#).unwrap();
+        regex::Regex::new(r#"["']((?:\.{1,2}/|/)?assets/[a-zA-Z0-9_.\-/]+\.m?js)["']"#).unwrap();
 
     for (script_url_str, raw_body) in hop1_bodies {
         let script_url = url::Url::parse(script_url_str).unwrap_or_else(|_| base_url.clone());
@@ -493,7 +628,14 @@ pub(crate) fn discover_dynamic_frontend_chunks(
             }
         }
 
-        // 4. Vite / Rollup ESM `import("./chunks/...")` & `assets/*.js`
+        // 4. Native ES Modules (`import ... from "./..."`, `export ... from "./..."`) & Vite dynamic `import("./...")`
+        for cap in esm_static_or_reexport_re.captures_iter(&unescaped) {
+            if let Some(rel) = cap.get(1).map(|m| m.as_str())
+                && let Ok(u) = script_url.join(rel)
+            {
+                push_candidate(u);
+            }
+        }
         for cap in vite_import_re.captures_iter(&unescaped) {
             if let Some(rel) = cap.get(1).map(|m| m.as_str())
                 && let Ok(u) = script_url.join(rel)

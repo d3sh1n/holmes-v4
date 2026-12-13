@@ -31,6 +31,41 @@ use crate::{Error, MAX_CASE_TARGETS, Result, ensure, unix_millis, valid_id};
 
 static PROG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Prefix reserved for dedicated per-Case isolated `AssetProgram` containers (`v4.4 A6`).
+pub const DEDICATED_ISOLATED_PROGRAM_PREFIX: &str = "solo-";
+
+/// True iff `program_id` is a dedicated single-Case isolated container (`solo-*`).
+pub fn is_dedicated_isolated_program_prefix(program_id: &str) -> bool {
+    program_id.starts_with(DEDICATED_ISOLATED_PROGRAM_PREFIX)
+}
+
+/// Deterministically derive the dedicated isolated container ID (`solo-<case_slug>`) for `case_id`,
+/// guaranteed `<= 64` bytes and satisfying `valid_id` (`v4.4 A6`).
+pub fn derive_isolated_program_id(case_id: &str) -> String {
+    let slug = sanitize_slug(case_id);
+    let base = if slug.is_empty() {
+        let h = blake3::hash(case_id.as_bytes()).to_hex();
+        format!("case-{}", &h[..12])
+    } else {
+        slug
+    };
+    let candidate = format!("{DEDICATED_ISOLATED_PROGRAM_PREFIX}{base}");
+    if candidate.len() <= 64 && valid_id(&candidate) {
+        candidate
+    } else {
+        let h = blake3::hash(case_id.as_bytes()).to_hex();
+        let prefix_cap = 64 - DEDICATED_ISOLATED_PROGRAM_PREFIX.len() - 9;
+        let trimmed: String = base.chars().take(prefix_cap).collect();
+        let trimmed = trimmed.trim_end_matches('-');
+        format!("{DEDICATED_ISOLATED_PROGRAM_PREFIX}{trimmed}-{}", &h[..8])
+    }
+}
+
+/// True iff `program_id` is the dedicated isolated `solo-*` container belonging to `case_id`.
+pub fn is_dedicated_isolated_program_id(program_id: &str, case_id: &str) -> bool {
+    !case_id.trim().is_empty() && program_id == derive_isolated_program_id(case_id)
+}
+
 fn default_auto_promote() -> bool {
     false
 }
@@ -1037,6 +1072,11 @@ impl AssetProgramStore {
     /// Primitives, and DeadEnds from a child `CaseState` up into its parent `AssetProgram`.
     pub fn sync_from_case(&self, program_id: &str, state: &CaseState) -> Result<AssetProgram> {
         ensure(valid_id(program_id), "program_id is invalid")?;
+        if state.policy.isolate_case_scope
+            && !is_dedicated_isolated_program_id(program_id, &state.case_id)
+        {
+            return self.load(program_id);
+        }
         let lock = self.open_program_lock(program_id)?;
         lock.lock_exclusive()?;
         let now = unix_millis();

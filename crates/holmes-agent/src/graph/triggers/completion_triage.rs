@@ -103,7 +103,7 @@ fn extract_concrete_target_from_surface_key(
         .or_else(|| state.targets.keys().next().cloned())
 }
 
-fn infer_lead_risk_area(lead: &holmes_kernel::AnomalyLead) -> &'static str {
+pub(crate) fn infer_lead_risk_area(lead: &holmes_kernel::AnomalyLead) -> &'static str {
     use holmes_kernel::AnomalyLeadKind;
     if let Some(ra) = lead
         .risk_area
@@ -205,8 +205,10 @@ pub fn plan_post_worker_anomaly_triage(
                 continue;
             }
             let hash12 = stable_hex_hash(&format!("oracle:{origin}:{sig_lc}"), 12);
-            let verify_id = format!("int-oracle-verify-{hash12}");
-            if !planned_intent_ids.insert(verify_id.clone()) {
+            let verify_id = non_squatted_system1_id(state, format!("int-oracle-verify-{hash12}"));
+            if state.intents.contains_key(&verify_id)
+                || !planned_intent_ids.insert(verify_id.clone())
+            {
                 continue;
             }
             let mut ev_hashes = BTreeSet::new();
@@ -235,7 +237,7 @@ pub fn plan_post_worker_anomaly_triage(
                 description,
                 kind: IntentKind::Verify,
                 target: Some(clip_utf8_bytes(&eo.url, 250)),
-                priority: 118,
+                priority: 205,
                 status: IntentStatus::Open,
                 escalation_tier: 2,
                 risk_area: Some(infer_oracle_risk_area(&sig_lc).into()),
@@ -243,6 +245,7 @@ pub fn plan_post_worker_anomaly_triage(
                 surface_profile: holmes_kernel::SurfaceProfile::HttpCore,
                 evidence_artifact_hashes: ev_hashes,
                 setup_chain: fallback_setup_chain.clone(),
+                system1_origin: Some(holmes_kernel::System1IntentOrigin::ErrorOracleFastVerify),
                 ..Intent::default()
             });
         }
@@ -252,15 +255,100 @@ pub fn plan_post_worker_anomaly_triage(
     let mut total_auto_strikes = state
         .intents
         .values()
-        .filter(|i| i.kind == IntentKind::DeepStrike && i.id.starts_with("int-strike-"))
+        .filter(|i| {
+            i.kind == IntentKind::DeepStrike
+                && (matches!(
+                    i.system1_origin,
+                    Some(
+                        holmes_kernel::System1IntentOrigin::AnomalyDeepStrike
+                            | holmes_kernel::System1IntentOrigin::CapabilityUnlockStrike
+                    )
+                ) || (i.created_by_role != Some(holmes_kernel::ActorRole::Strategist)
+                    && i.created_by_role != Some(holmes_kernel::ActorRole::Lead)
+                    && i.created_by_role != Some(holmes_kernel::ActorRole::Worker)
+                    && (i.id.starts_with("int-strike-") || i.id.starts_with("int-cap-strike-"))))
+        })
         .count();
     let mut clusters: BTreeMap<String, Vec<holmes_kernel::AnomalyLead>> = BTreeMap::new();
 
-    for lead in state.anomaly_leads.values().filter(|l| !l.resolved) {
-        // Valve 6: Platform Anti-CAPTCHA Hard Gate.
-        if crate::tools::is_prohibited_captcha_solver_text(&lead.summary)
-            || crate::tools::is_prohibited_captcha_solver_text(&lead.surface_key)
-            || crate::tools::is_prohibited_captcha_solver_text(&lead.root_cause_prefix)
+    let is_deterministic_strike = |i: &Intent| {
+        matches!(
+            i.system1_origin,
+            Some(
+                holmes_kernel::System1IntentOrigin::AnomalyDeepStrike
+                    | holmes_kernel::System1IntentOrigin::CapabilityUnlockStrike
+                    | holmes_kernel::System1IntentOrigin::ErrorOracleFastVerify
+            )
+        )
+    };
+
+    for orig_lead in state.anomaly_leads.values().filter(|l| !l.resolved) {
+        let mut lead = orig_lead.clone();
+        if let Some(sid) = lead.spawned_intent_id.clone() {
+            match state.intents.get(&sid) {
+                Some(ex_int) => match ex_int.status {
+                    IntentStatus::Completed | IntentStatus::Exhausted => {
+                        lead.resolved = true;
+                        plan.resolved_leads.push(lead);
+                        continue;
+                    }
+                    IntentStatus::Merged => match state.resolve_merged_intent_chain(&sid) {
+                        Some(primary)
+                            if matches!(
+                                primary.status,
+                                IntentStatus::Completed | IntentStatus::Exhausted
+                            ) || (primary.status == IntentStatus::Pruned
+                                && is_deterministic_strike(primary)) =>
+                        {
+                            lead.spawned_intent_id = Some(primary.id.clone());
+                            lead.resolved = true;
+                            plan.resolved_leads.push(lead);
+                            continue;
+                        }
+                        Some(primary)
+                            if !matches!(
+                                primary.status,
+                                IntentStatus::Pruned | IntentStatus::Merged
+                            ) =>
+                        {
+                            if lead.spawned_intent_id.as_deref() != Some(primary.id.as_str()) {
+                                lead.spawned_intent_id = Some(primary.id.clone());
+                                lead.resolved = false;
+                                plan.resolved_leads.push(lead);
+                            }
+                            continue;
+                        }
+                        _ => {
+                            lead.spawned_intent_id = None;
+                            lead.resolved = false;
+                            plan.resolved_leads.push(lead.clone());
+                        }
+                    },
+                    IntentStatus::Pruned if is_deterministic_strike(ex_int) => {
+                        lead.resolved = true;
+                        plan.resolved_leads.push(lead);
+                        continue;
+                    }
+                    IntentStatus::Pruned => {
+                        lead.spawned_intent_id = None;
+                        lead.resolved = false;
+                        plan.resolved_leads.push(lead.clone());
+                    }
+                    _ => {
+                        continue;
+                    }
+                },
+                None => {
+                    lead.spawned_intent_id = None;
+                    lead.resolved = false;
+                    plan.resolved_leads.push(lead.clone());
+                }
+            }
+        }
+        // Valve 6: Platform Anti-CAPTCHA Hard Gate (planning layer checks concrete solver libraries).
+        if crate::tools::contains_hard_captcha_solver_library(&lead.summary)
+            || crate::tools::contains_hard_captcha_solver_library(&lead.surface_key)
+            || crate::tools::contains_hard_captcha_solver_library(&lead.root_cause_prefix)
         {
             plan.blocked_edges_to_upsert
                 .push(holmes_kernel::BlockedEdge {
@@ -308,7 +396,44 @@ pub fn plan_post_worker_anomaly_triage(
 
         if lead.kind == holmes_kernel::AnomalyLeadKind::ErrorOracleFastVerify {
             let hash12 = stable_hex_hash(lead.surface_key.trim(), 12);
-            let verify_id = format!("int-oracle-verify-{hash12}");
+            let verify_id = non_squatted_system1_id(state, format!("int-oracle-verify-{hash12}"));
+            if let Some(ex_int) = state.intents.get(&verify_id) {
+                match ex_int.status {
+                    IntentStatus::Completed | IntentStatus::Exhausted => {
+                        let mut resolved = lead.clone();
+                        resolved.resolved = true;
+                        resolved.spawned_intent_id = Some(verify_id);
+                        plan.resolved_leads.push(resolved);
+                    }
+                    IntentStatus::Merged => {
+                        if let Some(primary) = state.resolve_merged_intent_chain(&verify_id) {
+                            let mut updated = lead.clone();
+                            updated.spawned_intent_id = Some(primary.id.clone());
+                            updated.resolved = matches!(
+                                primary.status,
+                                IntentStatus::Completed | IntentStatus::Exhausted
+                            ) || (primary.status == IntentStatus::Pruned
+                                && is_deterministic_strike(primary));
+                            plan.resolved_leads.push(updated);
+                        }
+                    }
+                    IntentStatus::Pruned => {
+                        let mut resolved = lead.clone();
+                        resolved.resolved = true;
+                        resolved.spawned_intent_id = Some(verify_id);
+                        plan.resolved_leads.push(resolved);
+                    }
+                    _ => {
+                        if lead.spawned_intent_id.as_deref() != Some(verify_id.as_str()) {
+                            let mut linked = lead.clone();
+                            linked.resolved = false;
+                            linked.spawned_intent_id = Some(verify_id);
+                            plan.resolved_leads.push(linked);
+                        }
+                    }
+                }
+                continue;
+            }
             if planned_intent_ids.insert(verify_id.clone()) {
                 let mut ev_hashes = BTreeSet::new();
                 for h in &lead.evidence_artifact_hashes {
@@ -328,7 +453,7 @@ pub fn plan_post_worker_anomaly_triage(
                     fallback_setup_chain.clone()
                 };
                 plan.intents_to_upsert.push(Intent {
-                    id: verify_id,
+                    id: verify_id.clone(),
                     title: clip_utf8_bytes(
                         &format!("Fast-verify error oracle on {}", lead.surface_key),
                         180,
@@ -347,7 +472,7 @@ pub fn plan_post_worker_anomaly_triage(
                     ),
                     kind: IntentKind::Verify,
                     target: extract_concrete_target_from_surface_key(state, &lead.surface_key),
-                    priority: 118,
+                    priority: 205,
                     status: IntentStatus::Open,
                     escalation_tier: 2,
                     risk_area: Some("sqli".into()),
@@ -355,12 +480,18 @@ pub fn plan_post_worker_anomaly_triage(
                     surface_profile: lead.suggested_profile,
                     evidence_artifact_hashes: ev_hashes,
                     setup_chain,
+                    system1_origin: Some(
+                        holmes_kernel::System1IntentOrigin::ErrorOracleFastVerify,
+                    ),
                     ..Intent::default()
                 });
             }
-            let mut resolved = lead.clone();
-            resolved.resolved = true;
-            plan.resolved_leads.push(resolved);
+            if lead.spawned_intent_id.as_deref() != Some(verify_id.as_str()) {
+                let mut linked = lead.clone();
+                linked.resolved = false;
+                linked.spawned_intent_id = Some(verify_id);
+                plan.resolved_leads.push(linked);
+            }
             continue;
         }
 
@@ -394,16 +525,93 @@ pub fn plan_post_worker_anomaly_triage(
                     lead.kind
                 ),
             };
-            format!("int-strike-{}", stable_hex_hash(&cluster_sig, 12))
+            if lead.kind == holmes_kernel::AnomalyLeadKind::CapabilityUnlock {
+                format!("int-cap-strike-{}", stable_hex_hash(&cluster_sig, 12))
+            } else {
+                format!("int-strike-{}", stable_hex_hash(&cluster_sig, 12))
+            }
         };
         clusters.entry(strike_id).or_default().push(lead.clone());
     }
 
-    for (strike_id, grouped) in clusters {
-        if state.intents.contains_key(&strike_id) || planned_intent_ids.contains(&strike_id) {
+    for (raw_strike_id, grouped) in clusters {
+        let strike_id = non_squatted_system1_id(state, raw_strike_id);
+        if let Some(ex_int) = state.intents.get(&strike_id) {
+            match ex_int.status {
+                IntentStatus::Completed | IntentStatus::Exhausted => {
+                    for mut l in grouped {
+                        l.resolved = true;
+                        l.spawned_intent_id = Some(strike_id.clone());
+                        plan.resolved_leads.push(l);
+                    }
+                }
+                IntentStatus::Merged => match state.resolve_merged_intent_chain(&strike_id) {
+                    Some(primary)
+                        if matches!(
+                            primary.status,
+                            IntentStatus::Completed | IntentStatus::Exhausted
+                        ) || (primary.status == IntentStatus::Pruned
+                            && is_deterministic_strike(primary)) =>
+                    {
+                        for mut l in grouped {
+                            l.resolved = true;
+                            l.spawned_intent_id = Some(primary.id.clone());
+                            plan.resolved_leads.push(l);
+                        }
+                    }
+                    Some(primary)
+                        if !matches!(
+                            primary.status,
+                            IntentStatus::Pruned | IntentStatus::Merged
+                        ) =>
+                    {
+                        for mut l in grouped {
+                            if l.spawned_intent_id.as_deref() != Some(primary.id.as_str()) {
+                                l.resolved = false;
+                                l.spawned_intent_id = Some(primary.id.clone());
+                                plan.resolved_leads.push(l);
+                            }
+                        }
+                    }
+                    _ => {
+                        for mut l in grouped {
+                            if l.spawned_intent_id.is_some() {
+                                l.resolved = false;
+                                l.spawned_intent_id = None;
+                                plan.resolved_leads.push(l);
+                            }
+                        }
+                    }
+                },
+                IntentStatus::Pruned => {
+                    for mut l in grouped {
+                        if !l.resolved || l.spawned_intent_id.as_deref() != Some(strike_id.as_str())
+                        {
+                            l.resolved = true;
+                            l.spawned_intent_id = Some(strike_id.clone());
+                            plan.resolved_leads.push(l);
+                        }
+                    }
+                }
+                _ => {
+                    for mut l in grouped {
+                        if l.spawned_intent_id.as_deref() != Some(strike_id.as_str()) {
+                            l.resolved = false;
+                            l.spawned_intent_id = Some(strike_id.clone());
+                            plan.resolved_leads.push(l);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if planned_intent_ids.contains(&strike_id) {
             for mut l in grouped {
-                l.resolved = true;
-                plan.resolved_leads.push(l);
+                if l.spawned_intent_id.as_deref() != Some(strike_id.as_str()) {
+                    l.resolved = false;
+                    l.spawned_intent_id = Some(strike_id.clone());
+                    plan.resolved_leads.push(l);
+                }
             }
             continue;
         }
@@ -459,7 +667,9 @@ pub fn plan_post_worker_anomaly_triage(
         } else {
             clip_utf8_bytes(&primary.summary, 220)
         };
-        let is_cap_unlock = primary.kind == holmes_kernel::AnomalyLeadKind::CapabilityUnlock;
+        let is_cap_unlock = grouped
+            .iter()
+            .any(|l| l.kind == holmes_kernel::AnomalyLeadKind::CapabilityUnlock);
         let title = clip_utf8_bytes(
             &format!(
                 "DeepStrike {:?} on {} ({} lead{})",
@@ -479,12 +689,12 @@ pub fn plan_post_worker_anomaly_triage(
             480,
         );
         plan.intents_to_upsert.push(Intent {
-            id: strike_id,
+            id: strike_id.clone(),
             title,
             description,
             kind: IntentKind::DeepStrike,
             target: extract_concrete_target_from_surface_key(state, &primary.surface_key),
-            priority: if is_cap_unlock { 140 } else { 112 },
+            priority: if is_cap_unlock { 215 } else { 155 },
             status: IntentStatus::Open,
             escalation_tier: 2,
             risk_area: Some(infer_lead_risk_area(primary).into()),
@@ -496,15 +706,32 @@ pub fn plan_post_worker_anomaly_triage(
             surface_profile: profile,
             evidence_artifact_hashes: ev_hashes,
             setup_chain,
+            system1_origin: Some(if is_cap_unlock {
+                holmes_kernel::System1IntentOrigin::CapabilityUnlockStrike
+            } else {
+                holmes_kernel::System1IntentOrigin::AnomalyDeepStrike
+            }),
             ..Intent::default()
         });
         for mut l in grouped {
-            l.resolved = true;
+            l.resolved = false;
+            l.spawned_intent_id = Some(strike_id.clone());
             plan.resolved_leads.push(l);
         }
     }
 
     plan
+}
+
+fn non_squatted_system1_id(state: &CaseState, candidate_id: String) -> String {
+    if state.intents.get(&candidate_id).is_some_and(|ex| {
+        ex.created_by_role
+            .is_some_and(|r| r != holmes_kernel::ActorRole::Runtime)
+    }) {
+        format!("{candidate_id}-s1")
+    } else {
+        candidate_id
+    }
 }
 
 fn clip_utf8_bytes(s: &str, max_bytes: usize) -> String {
@@ -631,7 +858,11 @@ pub fn evaluate_e8_completion_gate_with_options(
     }
 
     let audit = state.completion_audit();
-    if audit.phase == holmes_kernel::CaseExecutionPhase::NeedsOperatorReview {
+    if matches!(
+        audit.phase,
+        holmes_kernel::CaseExecutionPhase::NeedsOperatorReview
+            | holmes_kernel::CaseExecutionPhase::WaitingAsyncOob
+    ) {
         return None;
     }
     let v45_honest_gate = falsification_gate || falsification_critic;
@@ -662,7 +893,19 @@ pub fn evaluate_e8_completion_gate_with_options(
     let auto_strikes_count = state
         .intents
         .values()
-        .filter(|i| i.kind == IntentKind::DeepStrike && i.id.starts_with("int-strike-"))
+        .filter(|i| {
+            i.kind == IntentKind::DeepStrike
+                && (matches!(
+                    i.system1_origin,
+                    Some(
+                        holmes_kernel::System1IntentOrigin::AnomalyDeepStrike
+                            | holmes_kernel::System1IntentOrigin::CapabilityUnlockStrike
+                    )
+                ) || (i.created_by_role != Some(holmes_kernel::ActorRole::Strategist)
+                    && i.created_by_role != Some(holmes_kernel::ActorRole::Lead)
+                    && i.created_by_role != Some(holmes_kernel::ActorRole::Worker)
+                    && (i.id.starts_with("int-strike-") || i.id.starts_with("int-cap-strike-"))))
+        })
         .count();
     if audit.open_anomaly_leads_count > 0 {
         let preview_plan = plan_post_worker_anomaly_triage(state, None);
@@ -699,6 +942,16 @@ pub fn evaluate_e8_completion_gate_with_options(
         .iter()
         .filter(|s| {
             !state.is_surface_blocked_without_delta(s, false, false, state.credential_epoch)
+        })
+        .collect();
+    let unblocked_static_write_candidates: Vec<&String> = audit
+        .untested_static_candidates
+        .iter()
+        .filter(|s| {
+            s.split_whitespace()
+                .next()
+                .is_some_and(|m| matches!(m, "POST" | "PUT" | "PATCH" | "DELETE"))
+                && !state.is_surface_blocked_without_delta(s, false, false, state.credential_epoch)
         })
         .collect();
     let unblocked_auth_gaps: Vec<&String> = audit
@@ -755,11 +1008,13 @@ pub fn evaluate_e8_completion_gate_with_options(
     let sweep_allowed_for_epoch = runs_in_epoch == 0
         || (runs_in_epoch < 3 && rev_progressed && !prior_sweep_died_without_verdict);
 
-    if !audit.is_coverage_satisfied
+    let needs_nonblocking_static_write_sweep =
+        !directed_mode && !unblocked_static_write_candidates.is_empty();
+    if (!audit.is_coverage_satisfied || needs_nonblocking_static_write_sweep)
         && endpoint_or_risk_ledger_enabled
         && sweep_allowed_for_epoch
         && (audit.settled_intents_count > 0 || has_exhausted_intent)
-        && has_sweepable_gaps
+        && (has_sweepable_gaps || needs_nonblocking_static_write_sweep)
     {
         let target = if directed_mode {
             audit
@@ -773,6 +1028,7 @@ pub fn evaluate_e8_completion_gate_with_options(
             unblocked_unprobed_writes
                 .iter()
                 .copied()
+                .chain(unblocked_static_write_candidates.iter().copied())
                 .chain(unblocked_auth_gaps.iter().copied())
                 .chain(unblocked_incomplete_ops.iter().copied())
                 .chain(audit.open_risk_follow_ups.iter())
@@ -792,6 +1048,18 @@ pub fn evaluate_e8_completion_gate_with_options(
             facts_parts.push(format!(
                 "unprobed_write({}): [{}]",
                 unblocked_unprobed_writes.len(),
+                items.join(", ")
+            ));
+        }
+        if !directed_mode && !unblocked_static_write_candidates.is_empty() {
+            let items: Vec<String> = unblocked_static_write_candidates
+                .iter()
+                .take(6)
+                .map(|s| clip_utf8_bytes(s, 96))
+                .collect();
+            facts_parts.push(format!(
+                "untested_static_write_candidates({}): [{}]",
+                unblocked_static_write_candidates.len(),
                 items.join(", ")
             ));
         }
@@ -888,6 +1156,7 @@ pub fn evaluate_e8_completion_gate_with_options(
         || !audit.gate_blocked_intents.is_empty()
         || !audit.opaque_surfaces.is_empty()
         || audit.hold_deferred_intents_count > 0
+        || audit.unresolved_deep_hypotheses_count > 0
         || (v45_honest_gate && verdictless_exhausted_count > 0);
 
     if v45_honest_gate || has_explicit_blocked_set {
@@ -896,6 +1165,7 @@ pub fn evaluate_e8_completion_gate_with_options(
             && audit.parked_intents_count == 0
             && audit.guard_parked_intents_count == 0
             && audit.open_risk_follow_ups.is_empty()
+            && audit.unresolved_deep_hypotheses_count == 0
             && !audit.critic_inconclusive
             && !has_explicit_blocked_set;
         let gate_satisfied = if directed_mode {
@@ -931,6 +1201,13 @@ pub fn evaluate_e8_completion_gate_with_options(
                 return Some(CompletionGateDecision::MarkCompleted { summary_banner });
             }
         } else {
+            if audit.phase == holmes_kernel::CaseExecutionPhase::WaitingAsyncOob
+                || (!state.policy.accept_pending_async_oob_risk
+                    && audit.pending_async_oob_findings_count > 0
+                    && audit.expired_async_oob_findings_count == 0)
+            {
+                return None;
+            }
             let max_intent_updated_rev = state
                 .intents
                 .values()
@@ -962,15 +1239,32 @@ pub fn evaluate_e8_completion_gate_with_options(
                         .collect();
                     preview.join("; ")
                 };
+                let static_cand_note = if audit.untested_static_candidates_count == 0 {
+                    "0 处".to_string()
+                } else {
+                    let preview: Vec<String> = audit
+                        .untested_static_candidates
+                        .iter()
+                        .take(4)
+                        .map(|s| clip_utf8_bytes(s, 72))
+                        .collect();
+                    format!(
+                        "{} 处 [`{}`]",
+                        audit.untested_static_candidates_count,
+                        preview.join("; ")
+                    )
+                };
                 let summary_banner = format!(
-                    "{header} 活跃队列已排空，按「可达完测集 vs 显式受阻集」二分审计转入人工复核（未标记完测结案）：可达已评估操作 `{}` 处 | 显式受阻边(`explicit_blocked_edges`) `{}` 处 [`{}`] | 未测写端点(`unprobed_write_endpoints`) `{}` 处 | 单角色鉴权缺口(`single_role_auth_gaps`) `{}` 处 | 未闭环操作(`incomplete_non_wildcard_ops`) `{}` 处 | 待跟进风险格(`open_risk_follow_ups`) `{}` 格 | 不透明受阻面(`opaque_surfaces`) `{}` 处 | 前置受阻意图(`gate_blocked_intents`) `{}` 项 | 聚焦挂起意图(`hold_deferred_intents`) `{}` 项 | 无裁决耗尽意图 `{}` 项 | 审计存疑(`critic_inconclusive`) `{}`。",
+                    "{header} 活跃队列已排空，按「可达完测集 vs 显式受阻集」二分审计转入人工复核（未标记完测结案）：可达已评估操作 `{}` 处 | 显式受阻边(`explicit_blocked_edges`) `{}` 处 [`{}`] | 未测写端点(`unprobed_write_endpoints`) `{}` 处 | 未测静态候选(非阻塞, `untested_static_candidates_count`) {} | 单角色鉴权缺口(`single_role_auth_gaps`) `{}` 处 | 未闭环操作(`incomplete_non_wildcard_ops`) `{}` 处 | 待跟进风险格(`open_risk_follow_ups`) `{}` 格 | 未收敛核心假设(`unresolved_deep_hypotheses`) `{}` 项 | 不透明受阻面(`opaque_surfaces`) `{}` 处 | 前置受阻意图(`gate_blocked_intents`) `{}` 项 | 聚焦挂起意图(`hold_deferred_intents`) `{}` 项 | 无裁决耗尽意图 `{}` 项 | 审计存疑(`critic_inconclusive`) `{}`。",
                     audit.handler_evaluated_operations_count,
                     audit.explicit_blocked_edges.len(),
                     blocked_edges_summary,
                     audit.unprobed_write_endpoints.len(),
+                    static_cand_note,
                     audit.single_role_auth_gaps.len(),
                     audit.incomplete_non_wildcard_ops.len(),
                     audit.open_risk_follow_ups.len(),
+                    audit.unresolved_deep_hypotheses_count,
                     audit.opaque_surfaces.len(),
                     audit.gate_blocked_intents.len(),
                     audit.hold_deferred_intents_count,
@@ -994,10 +1288,27 @@ pub fn evaluate_e8_completion_gate_with_options(
             .values()
             .filter(|f| matches!(f.status, FindingStatus::Verified | FindingStatus::Signed))
             .count();
+        let static_cand_tail = if audit.untested_static_candidates_count == 0 {
+            " | 未测静态候选(非阻塞) `0` 处".to_string()
+        } else {
+            let preview: Vec<String> = audit
+                .untested_static_candidates
+                .iter()
+                .take(4)
+                .map(|s| clip_utf8_bytes(s, 72))
+                .collect();
+            format!(
+                " | 未测静态候选(非阻塞) `{}` 处 [`{}`]",
+                audit.untested_static_candidates_count,
+                preview.join("; ")
+            )
+        };
         let summary_banner = format!(
-            "✅ **[案件自动完测结案审计]** 所有活跃任务与独立复现已收敛结案：已收敛意图 `{}` 项 | 已追踪端点 `{}` 处 | 风险覆盖矩阵 `{}` 格 | 有效漏洞 `{}` 个（已验证/签发 `{}` 个）| 未闭环目标 `{}` 项。",
+            "✅ **[案件自动完测结案审计]** 所有活跃任务与独立复现已收敛结案：已收敛意图 `{}` 项 | 已追踪端点 `{}` 处 | 可达已评估操作 `{}` 处{} | 风险覆盖矩阵 `{}` 格 | 有效漏洞 `{}` 个（已验证/签发 `{}` 个）| 未闭环目标 `{}` 项。",
             audit.settled_intents_count,
             state.endpoints.len(),
+            audit.handler_evaluated_operations_count,
+            static_cand_tail,
             state.risk_coverage.len(),
             active_findings_count,
             verified_findings_count,

@@ -1,9 +1,9 @@
 //! Proxy execution ledger recording, approval gating, chunked-body decoding, and wire responses.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use holmes_kernel::{
-    ActorRole, ApprovalDecision, ApprovalRequest, ApprovalStatus, CaseStore, DenialKind,
+    ActorRole, ApprovalDecision, ApprovalRequest, ApprovalStatus, CaseState, CaseStore, DenialKind,
     EndpointObservation, EndpointSignal, ExecutionRecord, ExecutionStatus, RiskActionClass,
     RiskTier, endpoint_path_template, endpoint_vector,
 };
@@ -15,10 +15,58 @@ use uuid::Uuid;
 use super::{DEFAULT_APPROVAL_TIMEOUT, MAX_PROXY_BODY_BYTES, MAX_PROXY_HEADER_BYTES, ProxyState};
 use crate::{Result, now_ms};
 
-pub(super) async fn record_proxy_execution_async(store: &CaseStore, record: ExecutionRecord) {
+pub(super) fn truncate_utf8_bytes(bytes: &[u8], max_bytes: usize) -> String {
+    if bytes.is_empty() || max_bytes == 0 {
+        return String::new();
+    }
+    let slice = &bytes[..bytes.len().min(max_bytes)];
+    match std::str::from_utf8(slice) {
+        Ok(s) => s.to_string(),
+        Err(e) => {
+            let valid = e.valid_up_to();
+            if valid > 0 && bytes.len() > max_bytes && e.error_len().is_none() {
+                String::from_utf8_lossy(&slice[..valid]).into_owned()
+            } else {
+                String::from_utf8_lossy(slice).into_owned()
+            }
+        }
+    }
+}
+
+pub(super) fn is_proxy_sensitive_auth_header(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.eq_ignore_ascii_case("proxy-authorization")
+        || holmes_kernel::OperationExtractorRule::is_forbidden_auth_header(trimmed)
+        || crate::redaction::is_sensitive_header_name(trimmed)
+}
+
+pub(super) fn stamp_proxy_execution_attempt_with_hint(
+    store: &CaseStore,
+    task_local_hint: Option<String>,
+    record: &mut ExecutionRecord,
+) {
+    let eff_attempt = task_local_hint
+        .or_else(crate::broker::current_active_attempt_id)
+        .or_else(|| {
+            store.read_arc().ok().and_then(|st| {
+                crate::broker::resolve_effective_attempt_id_in_state(
+                    &st,
+                    record.intent_id.as_deref(),
+                )
+            })
+        });
+    record.attempt_id = eff_attempt.clone();
+    if let Some(ref mut ep) = record.endpoint {
+        ep.attempt_id = eff_attempt;
+    }
+}
+
+pub(super) async fn record_proxy_execution_async(store: &CaseStore, mut record: ExecutionRecord) {
     let store = store.clone();
+    let task_hint = crate::broker::current_active_attempt_id();
     let _ = tokio::task::spawn_blocking(move || {
         if store.directory().join("events.jsonl").is_file() {
+            stamp_proxy_execution_attempt_with_hint(&store, task_hint, &mut record);
             let _ = store.record_execution(record);
         }
     })
@@ -115,9 +163,12 @@ pub(super) async fn authorize_proxy_action(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn proxy_observation(
+    state: Option<&CaseState>,
     exec_id: &str,
     method_upper: &str,
     parsed: &Url,
+    raw_req_headers: &[(String, String)],
+    req_body_preview: Option<&str>,
     status: Option<u16>,
     signal: EndpointSignal,
     content_type: Option<String>,
@@ -126,33 +177,76 @@ pub(super) fn proxy_observation(
     artifact_hash: Option<String>,
     on_wire: bool,
 ) -> Option<EndpointObservation> {
-    let response_envelope_deny_hint = on_wire
-        && status.is_some_and(|st| {
-            EndpointObservation::detect_response_envelope_deny_hint(
-                st,
-                content_type.as_deref(),
-                resp_body_bytes,
-            )
-        });
+    let mut req_header_names = BTreeSet::new();
+    let mut non_auth_headers = BTreeMap::new();
+    for (k, v) in raw_req_headers {
+        let trimmed = k.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("proxy-authorization")
+            || trimmed.eq_ignore_ascii_case("proxy-connection")
+        {
+            continue;
+        }
+        let lc = trimmed.to_ascii_lowercase();
+        if lc.len() <= 128 && req_header_names.len() < 64 {
+            req_header_names.insert(lc.clone());
+        }
+        if !is_proxy_sensitive_auth_header(trimmed) {
+            non_auth_headers
+                .entry(lc)
+                .and_modify(|existing: &mut String| {
+                    existing.push('\n');
+                    existing.push_str(v);
+                })
+                .or_insert_with(|| v.clone());
+        }
+    }
+    let norm_origin = holmes_kernel::normalize_web_origin_url(parsed.as_str())
+        .unwrap_or_else(|| parsed.origin().ascii_serialization());
+    let proto_spec = state.and_then(|s| s.origin_protocol_extractors.get(&norm_origin));
+    let strict_cal =
+        crate::broker::http_client::strict_physical_envelope_calibration(state, &norm_origin);
+    let req_body_keys = EndpointObservation::extract_json_body_keys(req_body_preview);
     let (envelope_verdict, business_code) = match status {
         Some(st) if on_wire && (200..300).contains(&st) => {
-            let (v, code) = EndpointObservation::classify_envelope_physical(
+            let (v, code) = EndpointObservation::classify_envelope_with_spec(
                 st,
                 content_type.as_deref(),
                 resp_body_bytes,
+                proto_spec,
+                strict_cal.as_ref(),
             );
             (Some(v), code)
         }
         _ => (None, None),
     };
+    let response_envelope_deny_hint = on_wire
+        && (envelope_verdict == Some(holmes_kernel::EnvelopeVerdict::BusinessDenied)
+            || status.is_some_and(|st| {
+                EndpointObservation::detect_response_envelope_deny_hint(
+                    st,
+                    content_type.as_deref(),
+                    resp_body_bytes,
+                )
+            }));
     let observation = EndpointObservation {
         method: method_upper.to_string(),
         origin: parsed.origin().ascii_serialization(),
         path: parsed.path().to_string(),
         path_template: endpoint_path_template(parsed.path()),
-        operation: EndpointObservation::extract_operation(method_upper, parsed.as_str(), None),
+        operation: EndpointObservation::extract_operation_with_spec(
+            method_upper,
+            parsed.as_str(),
+            Some(&non_auth_headers),
+            req_body_preview,
+            proto_spec,
+        ),
         role: "proxy".into(),
-        vector: endpoint_vector(parsed.path(), parsed.query().unwrap_or(""), None),
+        vector: endpoint_vector(
+            parsed.path(),
+            parsed.query().unwrap_or(""),
+            req_body_preview,
+        ),
         status,
         signal,
         content_type,
@@ -163,11 +257,12 @@ pub(super) fn proxy_observation(
         intent_id: None,
         on_wire,
         observed_at_ms: now_ms(),
-        req_header_names: BTreeSet::new(),
-        req_body_keys: BTreeSet::new(),
+        req_header_names,
+        req_body_keys,
         response_envelope_deny_hint,
         envelope_verdict,
         business_code,
+        attempt_id: None,
     };
     observation.validate().ok()?;
     Some(observation)
@@ -205,6 +300,7 @@ pub(super) async fn refuse_proxy_request(
             endpoint,
             intel_usage: None,
             denial_kind: Some(denial_kind),
+            attempt_id: None,
         },
     )
     .await;

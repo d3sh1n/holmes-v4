@@ -31,6 +31,7 @@ async fn exhausted_dag_capability_unlock_shell_pipeline_autowrap_and_cwd_workspa
                     id: "local-poc".into(),
                     path: dir.path().to_string_lossy().into_owned(),
                     commit: None,
+                    bound_web_origin: None,
                 },
             ],
             BoundaryPolicy::authorized_assessment_default(),
@@ -96,6 +97,7 @@ async fn exhausted_dag_capability_unlock_shell_pipeline_autowrap_and_cwd_workspa
                 "id": "finding-session-in-url",
                 "title": "Session token accepted in URL query string",
                 "class": "sensitive_data_exposure",
+                "claim_kind": "read",
                 "severity_candidate": "medium",
                 "target": "repo:local-poc",
                 "summary": "Verified cookie-less URL session token auth.",
@@ -136,6 +138,7 @@ async fn exhausted_dag_capability_unlock_shell_pipeline_autowrap_and_cwd_workspa
                 "id": "finding-broken-poc-path",
                 "title": "Valid vuln with typo in PoC script path",
                 "class": "broken_access_control",
+                "claim_kind": "read",
                 "severity_candidate": "high",
                 "target": "https://pos-uat.corp.test/k/pb3/other",
                 "summary": "PoC script filename typo.",
@@ -681,6 +684,10 @@ async fn issue_105_completion_audit_e8_coverage_sweep_churn_breaker_and_semantic
             last_seen_revision: 1,
             last_seen_at_ms: 0,
             artifact_hash: None,
+            last_business_code: None,
+            last_content_type: None,
+            last_envelope_deny_hint: false,
+            last_physical_verdict: None,
         };
         assert!(
             !crate::stall_guard::is_meaningful_endpoint_outcome(&st, &origin, &soft404_out),
@@ -697,6 +704,10 @@ async fn issue_105_completion_audit_e8_coverage_sweep_churn_breaker_and_semantic
             last_seen_revision: 1,
             last_seen_at_ms: 0,
             artifact_hash: None,
+            last_business_code: None,
+            last_content_type: None,
+            last_envelope_deny_hint: false,
+            last_physical_verdict: None,
         };
         assert!(
             !crate::stall_guard::is_meaningful_endpoint_outcome(
@@ -1633,7 +1644,7 @@ async fn issue_106_v4_5_truth_gate_3_six_loopholes_e8_honest_convergence_critic_
 
     // =========================================================================
     // 5. End-to-End `MissionEngine` under `AblationSwitches::all_on()`:
-    //    - Plain-text Worker exit -> Tier-1 `fast_settlement_only` escalation -> Tier-2 `Exhausted` (NEVER `Completed`) (Assertion 2)
+    //    - Plain-text Worker exit -> Tier-1 capability escalation (`fast_settlement_only == false`) -> Tier-2 `Exhausted` (NEVER `Completed`) (Assertion 2, `G-03`)
     //    - Remaining write debt (`PATCH /api/v1/webhooks`) -> `PARTIAL_COMPLETION_GATE_NOTE_ID` & `NeedsOperatorReview` (NEVER `Completed` banner!) (Assertion 8)
     // =========================================================================
     struct PlainTextExhaustProvider {
@@ -1761,8 +1772,8 @@ async fn issue_106_v4_5_truth_gate_3_six_loopholes_e8_honest_convergence_critic_
     );
     assert_eq!(seed_ex.escalation_tier, 2);
     assert!(
-        seed_ex.fast_settlement_only,
-        "Tier-1 probe without verdict must escalate with fast_settlement_only=true!"
+        !seed_ex.fast_settlement_only,
+        "G-03: Tier-1 -> Tier-2 capability escalation must preserve fast_settlement_only == false!"
     );
     assert!(
         !st_ex.notes.contains_key(COMPLETION_GATE_SETTLED_NOTE_ID),
@@ -2361,8 +2372,10 @@ async fn issue_107_directed_mode_skips_blind_seed_and_enforces_e8_falsification_
         "E8 FalsificationCritic must still audit Narrowed verdicts in Directed mode!"
     );
     assert!(
-        !audit.unprobed_write_endpoints.is_empty(),
-        "Passive JS unprobed write endpoints should still be tracked for visibility: {audit:?}"
+        audit.unprobed_write_endpoints.is_empty()
+            && audit.untested_static_candidates_count >= 2
+            && !audit.untested_static_candidates.is_empty(),
+        "Passive unconfirmed JS write candidates must stay out of blocking `unprobed_write_endpoints` while remaining visible in `untested_static_candidates`: {audit:?}"
     );
     assert!(audit.is_coverage_satisfied, "audit={audit:?}");
     assert_eq!(audit.phase, CaseExecutionPhase::Completed);

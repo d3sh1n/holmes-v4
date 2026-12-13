@@ -72,11 +72,16 @@ pub enum ProductModelEntryKind {
     Unknown,
 }
 
+fn default_cognitive_basis_inferred() -> CognitiveBasis {
+    CognitiveBasis::Inferred
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct ProductModelEntry {
     pub id: String,
     pub kind: ProductModelEntryKind,
     pub statement: String,
+    #[serde(default = "default_cognitive_basis_inferred")]
     pub basis: CognitiveBasis,
     #[serde(default)]
     pub artifact_hashes: BTreeSet<String>,
@@ -224,6 +229,11 @@ impl ImplementationAssumption {
     }
 }
 
+pub use crate::attempt::{
+    Attempt, AttemptOutcome, AttemptStatus, AttemptTokenUsage, AttributionConfidence,
+    CoverageEvidenceLevel, EvidenceLink, EvidenceRelation, EvidenceSubject,
+};
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum HypothesisStatus {
@@ -231,6 +241,7 @@ pub enum HypothesisStatus {
     Active,
     Supported,
     Refuted,
+    Inconclusive,
     Parked,
     DeadEnd,
 }
@@ -262,6 +273,8 @@ pub struct Hypothesis {
     pub supporting_artifacts: BTreeSet<String>,
     #[serde(default)]
     pub contrary_artifacts: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deep_required: bool,
     pub updated_at_revision: u64,
 }
 
@@ -283,6 +296,42 @@ impl Hypothesis {
             .chain(self.contrary_artifacts.iter())
         {
             ensure(valid_hash(h), "hypothesis artifact hash is malformed")?;
+        }
+        Ok(())
+    }
+
+    /// Deep-research evidence-backing invariant (`WP5` / `11.2`):
+    /// - `Supported` requires `>= 1` supporting artifact hash or supporting `EvidenceLink`;
+    /// - `Refuted` requires `>= 1` contrary artifact hash or contrary/negative-control `EvidenceLink`.
+    pub fn validate_evidence_backing(&self, evidence_links: &[EvidenceLink]) -> Result<()> {
+        match self.status {
+            HypothesisStatus::Supported => {
+                let has_link = evidence_links.iter().any(|l| {
+                    matches!(&l.subject, EvidenceSubject::Hypothesis { id } if id == &self.id)
+                        && l.relation.is_supporting()
+                });
+                ensure(
+                    !self.supporting_artifacts.is_empty() || has_link,
+                    format!(
+                        "Supported hypothesis '{}' requires at least one supporting artifact or supporting EvidenceLink",
+                        self.id
+                    ),
+                )?;
+            }
+            HypothesisStatus::Refuted => {
+                let has_link = evidence_links.iter().any(|l| {
+                    matches!(&l.subject, EvidenceSubject::Hypothesis { id } if id == &self.id)
+                        && l.relation.is_contradicting()
+                });
+                ensure(
+                    !self.contrary_artifacts.is_empty() || has_link,
+                    format!(
+                        "Refuted hypothesis '{}' requires at least one contrary artifact or Contradicting/NegativeControl EvidenceLink",
+                        self.id
+                    ),
+                )?;
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -597,6 +646,31 @@ pub enum IntentStatus {
     Merged,
 }
 
+impl IntentStatus {
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::Exhausted | Self::Pruned | Self::Merged
+        )
+    }
+}
+
+/// Kernel-stamped provenance for deterministic System-1 / seed / sweep intents (`v4.2.3` `P1.5`).
+/// Never writable via LLM tool arguments.
+#[derive(
+    Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum System1IntentOrigin {
+    Tier0SeedRecon,
+    EpochSurfaceRecon,
+    AnomalyDeepStrike,
+    CapabilityUnlockStrike,
+    ErrorOracleFastVerify,
+    KernelAutoBridgedGapChain,
+    CompletionSweep,
+}
+
 /// Shared blackboard frontier unit for Dual-Frequency Swarm + Strategist + Reactive Graph Search.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct Intent {
@@ -625,6 +699,8 @@ pub struct Intent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hypothesis_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_attempt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claimed_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_expires_at_ms: Option<u64>,
@@ -650,6 +726,9 @@ pub struct Intent {
     /// Number of execution / retry attempts (drives exploration decay & escalation ladder).
     #[serde(default)]
     pub attempt_count: u32,
+    /// Dedicated persisted Worker task panic counter (`D1` / `N-A`, decoupled from normal `attempt_count` re-opens).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub panic_count: u32,
     /// Escalation tier (`0` = T1 Fast Breadth, `1` = Fresh-Eyes Retry, `2` = T2 Strong General).
     #[serde(default)]
     pub escalation_tier: u8,
@@ -682,9 +761,29 @@ pub struct Intent {
     pub mutates_shared_session: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub setup_chain: Vec<String>,
+    /// Optional crystallized `WirePlanSpec` (`plan_id`) for `Stage 0..k-1` 0-token prerequisite
+    /// state hydration prior to Worker `TurnRunner` start (`v4.5` Wave 1A/1B).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prerequisite_plan_id: Option<String>,
+    /// Optional conjunctive `PrerequisiteSet` (`v4.5` Wave 2) evaluated alongside `required_capabilities`.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::capability::PrerequisiteSet::is_empty"
+    )]
+    pub prerequisites: crate::capability::PrerequisiteSet,
+    /// First-creator role stamped immutably by the kernel on initial `Event::IntentUpserted` (`v4.2.3` `P1.5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by_role: Option<ActorRole>,
+    /// Kernel-only deterministic System-1 / seed / sweep provenance (`v4.2.3` `P1.5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system1_origin: Option<System1IntentOrigin>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub created_at_ms: u64,
     pub updated_at_revision: u64,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 impl Default for Intent {
@@ -703,6 +802,7 @@ impl Default for Intent {
             source_primitive_ids: BTreeSet::new(),
             fills_gap_ids: BTreeSet::new(),
             hypothesis_id: None,
+            active_attempt_id: None,
             claimed_by: None,
             lease_expires_at_ms: None,
             merged_into: None,
@@ -712,6 +812,7 @@ impl Default for Intent {
             lineage_capsule_hash: None,
             evidence_artifact_hashes: BTreeSet::new(),
             attempt_count: 0,
+            panic_count: 0,
             escalation_tier: 0,
             parked_by_guard: false,
             deferred_by_focus: false,
@@ -726,6 +827,10 @@ impl Default for Intent {
             surface_profile: SurfaceProfile::HttpCore,
             mutates_shared_session: false,
             setup_chain: Vec::new(),
+            prerequisite_plan_id: None,
+            prerequisites: crate::capability::PrerequisiteSet::default(),
+            created_by_role: None,
+            system1_origin: None,
             created_at_ms: 0,
             updated_at_revision: 0,
         }
@@ -760,6 +865,12 @@ impl Intent {
         }
         if let Some(hash) = &self.lineage_capsule_hash {
             ensure(valid_hash(hash), "intent lineage_capsule_hash is malformed")?;
+        }
+        if let Some(ref aid) = self.active_attempt_id {
+            ensure(valid_id(aid), "intent active_attempt_id is invalid")?;
+        }
+        if let Some(ref hid) = self.hypothesis_id {
+            ensure(valid_id(hid), "intent hypothesis_id is invalid")?;
         }
         if let Some(ref dc) = self.domain_cell {
             ensure(valid_text(dc, 256), "intent domain_cell is invalid")?;
@@ -1029,17 +1140,18 @@ impl DeadEnd {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum NoteKind {
     Strategy,
+    #[default]
     Modeling,
     OperatorHint,
     IntentCalibration,
     Learning,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct CognitionNote {
     pub id: String,
     pub kind: NoteKind,
@@ -1051,6 +1163,9 @@ pub struct CognitionNote {
     /// Set only by Operator calibration on an `IntentCalibration` note.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calibrated_confirmed: Option<bool>,
+    /// True when produced by an external-intel tainted Worker/Intent (`v4.4` `A7` `S1`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub taint_carrying: bool,
     pub recorded_at_revision: u64,
 }
 
@@ -1084,11 +1199,20 @@ pub struct StaleReference {
 #[serde(rename_all = "snake_case")]
 pub enum AnomalyLeadKind {
     #[default]
+    #[serde(alias = "error_oracle")]
     ErrorOracleFastVerify,
+    #[serde(alias = "cross_role_leak")]
     CrossRoleBusinessLeak,
+    #[serde(
+        alias = "auth_5xx_vs_anon_4xx",
+        alias = "auth_5xx_vs_anon4xx",
+        alias = "auth5xx_vs_anon_4xx"
+    )]
     Auth5xxVsAnon4xx,
+    #[serde(alias = "state_transition", alias = "state_machine")]
     StateTransitionAnomaly,
     CapabilityUnlock,
+    #[serde(alias = "hypothesis")]
     HypothesisDriven,
     CrossModuleDataflow,
 }
@@ -1117,6 +1241,10 @@ pub struct AnomalyLead {
     pub observed_status: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub risk_area: Option<String>,
+    /// Kernel-tracked follow-up intent spawned from this lead (`v4.2.3` `P2.11`).
+    /// Lead stays `resolved == false` until the spawned intent terminates or a covering Finding is filed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawned_intent_id: Option<String>,
     #[serde(default)]
     pub resolved: bool,
     #[serde(default)]
@@ -1159,6 +1287,12 @@ impl AnomalyLead {
             ensure(
                 valid_text(ra, 64),
                 "anomaly lead risk_area must be non-empty and <= 64 bytes",
+            )?;
+        }
+        if let Some(ref iid) = self.spawned_intent_id {
+            ensure(
+                valid_id(iid),
+                "anomaly lead spawned_intent_id must be a valid intent id",
             )?;
         }
         for h in &self.evidence_artifact_hashes {

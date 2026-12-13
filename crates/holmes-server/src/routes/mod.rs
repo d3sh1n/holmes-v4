@@ -34,8 +34,9 @@ use self::cases::{
     get_case_graph, list_cases,
 };
 use self::evolution::{
-    get_evolution, patch_evolution_operator, post_evolution_operator, post_evolution_snapshot,
-    put_evolution_playbook, put_evolution_tuning,
+    get_evolution, get_evolution_dr_report, get_experience_telemetry, patch_evolution_operator,
+    post_evolution_challenger, post_evolution_challenger_promote, post_evolution_operator,
+    post_evolution_snapshot, put_evolution_playbook, put_evolution_tuning,
 };
 use self::findings_reports::{
     all_findings, confirm_finding_append, curate_case_findings, detach_finding_instance,
@@ -43,11 +44,12 @@ use self::findings_reports::{
     revoke_mind_palace, sign_finding, verify_finding, verify_finding_instance,
 };
 use self::missions::{
-    control_case, post_chat, post_hint, start_mission, stop_mission, upsert_case_goal,
+    control_case, post_chat, post_hint, scale_mission, start_mission, stop_mission,
+    upsert_case_goal,
 };
 use self::policy_bans::{
-    add_case_ban, confirm_case_hold, decide_discovered_asset, lift_case_ban, patch_policy,
-    post_targets, release_case_hold, resolve_approval,
+    add_case_ban, confirm_case_hold, decide_discovered_asset, isolate_case_scope, lift_case_ban,
+    patch_policy, post_targets, release_case_hold, resolve_approval,
 };
 use self::programs::{
     create_program, decide_program_asset, delete_program, get_overview, get_program, list_programs,
@@ -107,11 +109,13 @@ pub fn router(state: AppState) -> Router {
         .route("/cases/{id}/shell", post(run_shell))
         .route("/cases/{id}/http", post(run_http_replay))
         .route("/cases/{id}/mission/start", post(start_mission))
+        .route("/cases/{id}/mission/scale", patch(scale_mission))
         .route("/cases/{id}/mission/stop", post(stop_mission))
         .route("/cases/{id}/chat", post(post_chat))
         .route("/cases/{id}/hint", post(post_hint))
         .route("/cases/{id}/control", post(control_case))
         .route("/cases/{id}/policy", patch(patch_policy).put(patch_policy))
+        .route("/cases/{id}/scope/isolate", post(isolate_case_scope))
         .route("/cases/{id}/bans", post(add_case_ban))
         .route("/cases/{id}/bans/{rule_id}", delete(lift_case_ban))
         .route(
@@ -179,6 +183,16 @@ pub fn router(state: AppState) -> Router {
         .route("/settings/mcp", get(list_mcp).post(add_mcp))
         .route("/settings/mcp/{server_name}", delete(delete_mcp))
         .route("/evolution", get(get_evolution))
+        .route(
+            "/evolution/experience-telemetry",
+            get(get_experience_telemetry),
+        )
+        .route("/evolution/dr-report", get(get_evolution_dr_report))
+        .route("/evolution/challenger", post(post_evolution_challenger))
+        .route(
+            "/evolution/challenger/promote",
+            post(post_evolution_challenger_promote),
+        )
         .route("/evolution/tuning", put(put_evolution_tuning))
         .route("/evolution/playbooks/{id}", put(put_evolution_playbook))
         .route("/evolution/operators", post(post_evolution_operator))

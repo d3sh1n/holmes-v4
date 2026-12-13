@@ -12,11 +12,59 @@
 //! prompt. Nothing here calls a model.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 
-use holmes_kernel::{ActorRole, Intent, IntentStatus};
+use holmes_kernel::{ActorRole, AttemptTokenUsage, Intent, IntentStatus};
 use holmes_runtime::RuntimeBroker;
 use serde::Serialize;
 use serde_json::Value;
+
+/// Live task-local attempt telemetry accumulator so atomic `AttemptSettlementCommitted` inside
+/// `complete_intent` captures up-to-date token usage and tool call counts.
+#[derive(Clone, Default)]
+pub struct ActiveAttemptMetrics {
+    inner: Arc<Mutex<(AttemptTokenUsage, u32)>>,
+}
+
+impl ActiveAttemptMetrics {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_llm_usage(&self, prompt: u64, completion: u64, cached: u64) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.0.prompt_tokens = g.0.prompt_tokens.saturating_add(prompt);
+            g.0.completion_tokens = g.0.completion_tokens.saturating_add(completion);
+            g.0.cached_tokens = g.0.cached_tokens.saturating_add(cached);
+            g.0.total_tokens = g.0.prompt_tokens.saturating_add(g.0.completion_tokens);
+        }
+    }
+
+    pub fn inc_tool_call(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.1 = g.1.saturating_add(1);
+        }
+    }
+
+    pub fn snapshot(&self) -> (AttemptTokenUsage, u32) {
+        self.inner.lock().map(|g| *g).unwrap_or_default()
+    }
+}
+
+tokio::task_local! {
+    static ACTIVE_ATTEMPT_METRICS: ActiveAttemptMetrics;
+}
+
+pub async fn with_active_attempt_metrics<F: std::future::Future>(
+    metrics: ActiveAttemptMetrics,
+    fut: F,
+) -> F::Output {
+    ACTIVE_ATTEMPT_METRICS.scope(metrics, fut).await
+}
+
+pub fn current_active_attempt_metrics() -> Option<(AttemptTokenUsage, u32)> {
+    ACTIVE_ATTEMPT_METRICS.try_with(|m| m.snapshot()).ok()
+}
 
 /// Media type of a persisted capsule.
 pub const CAPSULE_MEDIA_TYPE: &str = "application/vnd.holmes.lineage-capsule+json";
@@ -225,6 +273,8 @@ fn gist_of(value: &Value, is_error: bool) -> String {
 #[derive(Serialize)]
 struct Capsule<'a> {
     schema: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attempt_id: Option<&'a str>,
     intent_id: &'a str,
     intent_title: &'a str,
     kind: &'a str,
@@ -279,6 +329,36 @@ pub fn persist_capsule(
     settlement_summary: Option<&str>,
     finished_at_ms: u64,
 ) -> Option<String> {
+    let active_aid = holmes_runtime::current_active_attempt_id();
+    persist_capsule_for_attempt(
+        broker,
+        worker_id,
+        intent,
+        active_aid.as_deref(),
+        trace,
+        final_status,
+        final_text,
+        settlement_summary,
+        finished_at_ms,
+    )
+}
+
+/// Store a capsule scoped strictly to `attempt_id` when `Some` (collecting executions
+/// exclusively from `state.executions_by_attempt[aid]`, 100% isolated from overlapping/prior
+/// attempts on the same `intent_id`), falling back to `intent_id + started_at_ms` ONLY when
+/// `attempt_id` is `None` (`10.1 #4`).
+#[allow(clippy::too_many_arguments)]
+pub fn persist_capsule_for_attempt(
+    broker: &RuntimeBroker,
+    worker_id: &str,
+    intent: &Intent,
+    attempt_id: Option<&str>,
+    trace: &AttemptTrace,
+    final_status: IntentStatus,
+    final_text: &str,
+    settlement_summary: Option<&str>,
+    finished_at_ms: u64,
+) -> Option<String> {
     if trace.is_empty() {
         return None;
     }
@@ -287,14 +367,25 @@ pub fn persist_capsule(
     let mut ordered_artifacts: Vec<String> = Vec::new();
     let mut seen_artifacts: BTreeSet<String> = BTreeSet::new();
     let mut findings: BTreeSet<String> = BTreeSet::new();
-    let mut execs: Vec<_> = state
-        .executions
-        .values()
-        .filter(|execution| {
-            execution.intent_id.as_deref() == Some(intent.id.as_str())
-                && execution.started_at_ms >= started
-        })
-        .collect();
+    let mut execs: Vec<_> = match attempt_id {
+        Some(aid) => state
+            .executions_by_attempt
+            .get(aid)
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(|eid| state.executions.get(eid))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        None => state
+            .executions
+            .values()
+            .filter(|execution| {
+                execution.intent_id.as_deref() == Some(intent.id.as_str())
+                    && execution.started_at_ms >= started
+            })
+            .collect(),
+    };
     execs.sort_by_key(|e| (e.started_at_ms, e.id.as_str()));
     for execution in execs {
         for hash in &execution.artifact_hashes {
@@ -329,6 +420,7 @@ pub fn persist_capsule(
     };
     let capsule = Capsule {
         schema: "holmes.lineage_capsule.v1",
+        attempt_id,
         intent_id: &intent.id,
         intent_title: &intent.title,
         kind: &kind,

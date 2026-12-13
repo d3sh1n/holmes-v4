@@ -1293,6 +1293,7 @@ async fn role_matrix_worker_fs_isolation_chat_bans_and_synthesized_spec_regressi
                 "id": "f-no-spec-leak",
                 "title": "Structured JSON leak auto-synthesizes HttpReplay",
                 "class": "sensitive_data_exposure",
+                "claim_kind": "read",
                 "severity_candidate": "high",
                 "target": format!("{origin}/api/leak"),
                 "summary": "Auto-synthesized from cited on-wire JSON leak artifact",
@@ -1327,6 +1328,7 @@ async fn role_matrix_worker_fs_isolation_chat_bans_and_synthesized_spec_regressi
                 "id": "f-synth-leak",
                 "title": "Unauthenticated token leak on /api/leak",
                 "class": "sensitive_data_exposure",
+                "claim_kind": "read",
                 "severity_candidate": "high",
                 "target": format!("{origin}/api/leak"),
                 "summary": "Leaks internal token",
@@ -1371,6 +1373,7 @@ async fn role_matrix_worker_fs_isolation_chat_bans_and_synthesized_spec_regressi
                 "id": "f-synth-empty",
                 "title": "Empty response claim",
                 "class": "web_api",
+                "claim_kind": "read",
                 "severity_candidate": "low",
                 "target": format!("{origin}/empty"),
                 "summary": "Empty",
@@ -1596,7 +1599,7 @@ async fn issue_91_end_to_end_digest_seed_guard_truncation_strategist_and_crystal
                 conditions: Vec::new(),
                 artifact_hashes: [art.hash.clone()].into(),
                 reusable_tool_id: None,
-                verified: false,
+                verified: true,
                 recorded_at_revision: 0,
                 ..holmes_kernel::Primitive::default()
             },
@@ -1848,11 +1851,40 @@ async fn issue_91_end_to_end_digest_seed_guard_truncation_strategist_and_crystal
             let seen_srv = Arc::clone(&seen_srv);
             let hits_srv = Arc::clone(&hits_srv);
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 16384];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                let raw = String::from_utf8_lossy(&buf[..n]);
-                let body_part = raw.split("\r\n\r\n").nth(1).unwrap_or("{}");
-                let parsed: Value = serde_json::from_str(body_part).unwrap_or_else(|_| json!({}));
+                let mut buf = Vec::with_capacity(16384);
+                let mut tmp = [0u8; 4096];
+                let mut content_len = 0usize;
+                let mut hdr_end_opt = None;
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if hdr_end_opt.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        hdr_end_opt = Some(pos + 4);
+                        let head = String::from_utf8_lossy(&buf[..pos]);
+                        for line in head.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(hend) = hdr_end_opt
+                        && buf.len() >= hend + content_len
+                    {
+                        break;
+                    }
+                }
+                let body_part = hdr_end_opt
+                    .and_then(|hend| buf.get(hend..hend.saturating_add(content_len).min(buf.len())))
+                    .map(|b| String::from_utf8_lossy(b))
+                    .unwrap_or_else(|| "{}".into());
+                let parsed: Value = serde_json::from_str(&body_part).unwrap_or_else(|_| json!({}));
                 let mt = parsed["max_tokens"].as_u64().unwrap_or(0);
                 seen_srv.lock().unwrap().push(mt);
                 let idx = hits_srv.fetch_add(1, Ordering::SeqCst);
@@ -2150,6 +2182,7 @@ async fn issue_83_agent_untrusted_preview_post_batch_reduction_trace_merge_and_p
                                         "id": "f-debug-leak",
                                         "title": "Debug leak exposed",
                                         "class": "sensitive_data_exposure",
+                                        "claim_kind": "read",
                                         "severity_candidate": "high",
                                         "target": orig_str,
                                         "summary": "Debug configuration leaked unauthenticated",
@@ -2938,6 +2971,7 @@ async fn issue_100_program_sync_idempotency_set_focus_targets_atomic_trace_and_t
                 "id": "f-brace-100",
                 "title": "Exposed app.php namespace endpoints",
                 "class": "cloud_infra_misconfig",
+                "claim_kind": "read",
                 "severity_candidate": "medium",
                 "target": "https://prod.example.com/app.php/{oauth,api,test}/",
                 "summary": "Multiple front-controller sub-namespaces exposed without auth.",

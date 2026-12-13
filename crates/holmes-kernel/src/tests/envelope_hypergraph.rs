@@ -514,6 +514,7 @@ fn issue_85_method_aware_endpoint_coverage_survives_get_404_and_template_normali
         response_envelope_deny_hint: false,
         envelope_verdict: None,
         business_code: None,
+        attempt_id: None,
     };
     store
         .append_latest(
@@ -561,6 +562,7 @@ fn issue_85_method_aware_endpoint_coverage_survives_get_404_and_template_normali
         response_envelope_deny_hint: false,
         envelope_verdict: None,
         business_code: None,
+        attempt_id: None,
     };
     store
         .append_latest(
@@ -618,6 +620,7 @@ fn issue_85_method_aware_endpoint_coverage_survives_get_404_and_template_normali
         response_envelope_deny_hint: false,
         envelope_verdict: None,
         business_code: None,
+        attempt_id: None,
     };
     store
         .append_latest(
@@ -927,6 +930,7 @@ fn wave1_extract_operation_and_5d_penetration_ledger() {
             response_envelope_deny_hint: false,
             envelope_verdict: None,
             business_code: None,
+            attempt_id: None,
         }
     };
 
@@ -1323,6 +1327,7 @@ fn wave1_outer_gate_safety_anomaly_filter_valves_ids_and_completion_audit() {
         response_envelope_deny_hint: false,
         envelope_verdict: None,
         business_code: None,
+        attempt_id: None,
     };
 
     // 2. Authenticated `403` across 4 distinct routes MUST reach `HandlerReached` and NEVER cluster in `OuterGateEquivalenceClass`!
@@ -1850,6 +1855,7 @@ fn review_fix_5d_graphql_completion_audit_and_ids_outer_gate_decay_and_anon_call
                         endpoint: None,
                         intel_usage: None,
                         denial_kind: None,
+                        attempt_id: None,
                     },
                 },
             )
@@ -1895,6 +1901,7 @@ fn review_fix_5d_graphql_completion_audit_and_ids_outer_gate_decay_and_anon_call
             response_envelope_deny_hint: false,
             envelope_verdict: None,
             business_code: None,
+            attempt_id: None,
         }
     };
 
@@ -1940,23 +1947,14 @@ fn review_fix_5d_graphql_completion_audit_and_ids_outer_gate_decay_and_anon_call
         )
         .unwrap();
     // Evaluate `gql:me` axes completely — `gql:allOrders` is STILL `Unprobed`, so completion MUST remain false!
+    let me_epoch = store.read_arc().unwrap().credential_epoch;
     store
-        .record_risk_coverage(
+        .record_operation_axes_evaluated(
             ActorRole::Worker,
             "w1",
-            RiskCoverageEntry {
-                surface_key: format!("POST {origin}/graphql [gql:me]"),
-                risk_area: "idor_bac".into(),
-                outcome: RiskCoverageOutcome::NoIssueObserved,
-                reason: "[kernel-footprint][axes:param_error_oracle,input_injection_or_traversal,authz_cross_role,mass_assignment_echo] Verified gql:me".into(),
-                artifact_hashes: [gql_me_art.hash.clone()].into(),
-                owner_control_artifact_hash: None,
-                readback_artifact_hash: None,
-                inferred_guard_mechanism: None,
-                finding_id: None,
-                recorded_by: "w1".into(),
-                updated_at_revision: 0,
-            },
+            FiveDimOperationKey::new(origin, "/graphql", "POST", "gql:me", me_epoch),
+            [crate::RequiredAxis::ParamErrorOracle].into(),
+            [gql_me_art.hash.clone()].into(),
         )
         .unwrap();
     {
@@ -2033,7 +2031,8 @@ fn review_fix_5d_graphql_completion_audit_and_ids_outer_gate_decay_and_anon_call
         );
     }
 
-    // Evaluating required axes on `gql:allOrders` promotes it to `Evaluated` and satisfies coverage!
+    // v4.2.3 P0.1: Free-text `axes:` in `NoIssueObserved.reason` MUST NOT smuggle axes into `penetration_ledger`,
+    // whereas structured `record_operation_axes_evaluated` promotes `gql:allOrders` to `Evaluated`!
     store
         .record_risk_coverage(
             ActorRole::Worker,
@@ -2042,7 +2041,7 @@ fn review_fix_5d_graphql_completion_audit_and_ids_outer_gate_decay_and_anon_call
                 surface_key: format!("POST {origin}/graphql [gql:allOrders]"),
                 risk_area: "idor_bac".into(),
                 outcome: RiskCoverageOutcome::NoIssueObserved,
-                reason: "[kernel-footprint][axes:param_error_oracle,input_injection_or_traversal,authz_cross_role,mass_assignment_echo] Verified cross-role & mass-assignment axes".into(),
+                reason: "[kernel-footprint][axes:param_error_oracle,input_injection_or_traversal,authz_cross_role,mass_assignment_echo] Free-text axes string".into(),
                 artifact_hashes: [all_orders_art.hash.clone()].into(),
                 owner_control_artifact_hash: None,
                 readback_artifact_hash: None,
@@ -2051,6 +2050,37 @@ fn review_fix_5d_graphql_completion_audit_and_ids_outer_gate_decay_and_anon_call
                 recorded_by: "w1".into(),
                 updated_at_revision: 0,
             },
+        )
+        .unwrap();
+    {
+        let st = store.read_arc().unwrap();
+        let k_orders = FiveDimOperationKey::new(
+            origin,
+            "/graphql",
+            "POST",
+            "gql:allOrders",
+            st.credential_epoch,
+        );
+        assert_eq!(
+            st.penetration_ledger[&k_orders].depth,
+            PenetrationDepth::HandlerReached,
+            "Free-text axes: in RiskCoverageEntry.reason must NEVER stamp penetration_ledger axes"
+        );
+    }
+    let epoch_now = store.read_arc().unwrap().credential_epoch;
+    store
+        .record_operation_axes_evaluated(
+            ActorRole::Worker,
+            "w1",
+            FiveDimOperationKey::new(origin, "/graphql", "POST", "gql:allOrders", epoch_now),
+            [
+                crate::RequiredAxis::ParamErrorOracle,
+                crate::RequiredAxis::InputInjectionOrTraversal,
+                crate::RequiredAxis::AuthzCrossRole,
+                crate::RequiredAxis::MassAssignmentEcho,
+            ]
+            .into(),
+            [all_orders_art.hash.clone()].into(),
         )
         .unwrap();
     {
@@ -2097,6 +2127,7 @@ fn review_fix_5d_graphql_completion_audit_and_ids_outer_gate_decay_and_anon_call
         response_envelope_deny_hint: false,
         envelope_verdict: None,
         business_code: None,
+        attempt_id: None,
     };
     let gate_art_a = store
         .store_artifact(
@@ -2351,6 +2382,7 @@ fn v42_stage1_physical_axes_operation_axes_event_hold_deferred_and_c1_gate() {
                     response_envelope_deny_hint: false,
                     envelope_verdict: None,
                     business_code: None,
+                    attempt_id: None,
                 }],
             },
         )
@@ -2710,6 +2742,7 @@ fn v42_stage1_physical_axes_operation_axes_event_hold_deferred_and_c1_gate() {
                 content: "Paused pending operator review of held intent".into(),
                 artifact_hashes: BTreeSet::new(),
                 calibrated_confirmed: None,
+                taint_carrying: false,
                 recorded_at_revision: 0,
             },
         )
@@ -2749,6 +2782,7 @@ fn v42_stage1_physical_axes_operation_axes_event_hold_deferred_and_c1_gate() {
                     response_envelope_deny_hint: false,
                     envelope_verdict: None,
                     business_code: None,
+                    attempt_id: None,
                 }],
             },
         )
@@ -2806,6 +2840,7 @@ fn v42_stage1_physical_axes_operation_axes_event_hold_deferred_and_c1_gate() {
                 content: "Paused again".into(),
                 artifact_hashes: BTreeSet::new(),
                 calibrated_confirmed: None,
+                taint_carrying: false,
                 recorded_at_revision: 0,
             },
         )
@@ -3113,6 +3148,7 @@ fn stage2_envelope_calibration_pending_chat_hold_and_state_flow_hardening() {
             endpoint: None,
             intel_usage: None,
             denial_kind: Some(DenialKind::PendingChatHold),
+            attempt_id: None,
         })
         .unwrap();
     assert_eq!(
@@ -3421,6 +3457,9 @@ fn stage2_envelope_calibration_pending_chat_hold_and_state_flow_hardening() {
                         verification_hash: Some(spec_hash.clone()),
                         repair_hint: None,
                         verifier_model: None,
+                        max_severity: None,
+                        claim_hash: None,
+                        expired: false,
                     },
                 },
             )
@@ -3483,6 +3522,9 @@ fn stage2_envelope_calibration_pending_chat_hold_and_state_flow_hardening() {
                     verification_hash: Some(inst_spec.canonical_hash()),
                     repair_hint: None,
                     verifier_model: None,
+                    max_severity: None,
+                    claim_hash: None,
+                    expired: false,
                 },
             },
         )
@@ -3505,6 +3547,9 @@ fn stage2_envelope_calibration_pending_chat_hold_and_state_flow_hardening() {
                     verification_hash: Some(inst_spec.canonical_hash()),
                     repair_hint: None,
                     verifier_model: None,
+                    max_severity: None,
+                    claim_hash: None,
+                    expired: false,
                 },
             },
         )
@@ -3533,6 +3578,9 @@ fn stage2_envelope_calibration_pending_chat_hold_and_state_flow_hardening() {
                             verification_hash: Some(inst_spec.canonical_hash()),
                             repair_hint: None,
                             verifier_model: None,
+                            max_severity: None,
+                            claim_hash: None,
+                            expired: false,
                         },
                     },
                 )
@@ -3558,6 +3606,9 @@ fn stage2_envelope_calibration_pending_chat_hold_and_state_flow_hardening() {
                         verification_hash: Some(inst_spec.canonical_hash()),
                         repair_hint: None,
                         verifier_model: None,
+                        max_severity: None,
+                        claim_hash: None,
+                        expired: false,
                     },
                 },
             )
@@ -3600,6 +3651,9 @@ fn stage2_envelope_calibration_pending_chat_hold_and_state_flow_hardening() {
                         verification_hash: None,
                         repair_hint: None,
                         verifier_model: None,
+                        max_severity: None,
+                        claim_hash: None,
+                        expired: false,
                     },
                 },
             )
@@ -3624,6 +3678,9 @@ fn stage2_envelope_calibration_pending_chat_hold_and_state_flow_hardening() {
                         verification_hash: None,
                         repair_hint: None,
                         verifier_model: None,
+                        max_severity: None,
+                        claim_hash: None,
+                        expired: false,
                     },
                 },
             )

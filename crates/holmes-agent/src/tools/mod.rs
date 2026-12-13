@@ -15,7 +15,8 @@ mod workspace_exec;
 
 pub use browser_auth::is_native_browser_tool;
 pub use cognition::{
-    build_risk_coverage_summary_json, detect_semantic_duplicate_intent,
+    build_risk_coverage_summary_json, contains_hard_captcha_solver_library,
+    detect_semantic_duplicate_intent, is_prohibited_captcha_solver_execution,
     is_prohibited_captcha_solver_text,
 };
 pub use policy_intel::{
@@ -23,8 +24,10 @@ pub use policy_intel::{
     sync_operator_ban_rules,
 };
 
+pub(crate) use cognition::derive_settlement_evidence_links;
 pub(crate) use findings::{
     auto_merge_duplicate_findings_in_ledger, build_compact_findings_batch_json,
+    try_extract_step0_original_artifact_replay,
 };
 pub(crate) use policy_intel::{
     extract_operator_directives_and_bans, intent_should_settle_as_hold_deferred,
@@ -331,11 +334,17 @@ impl ToolExecutor {
                     | "record_dead_end"
                     | "record_cognition_note"
                     | "upsert_intent"
+                    | "govern_existing_intent"
+                    | "dismiss_anomaly_lead"
                     | "upsert_goal"
                     | "upsert_gap"
                     | "upsert_product_model"
                     | "upsert_invariant"
                     | "upsert_hypothesis"
+                    | "upsert_workflow_state_graph"
+                    | "bind_capability_contract"
+                    | "bind_prerequisite_set"
+                    | "upsert_cross_origin_trust_edge"
                     | "defer_direction"
                     | "search_mind_palace"
                     | "query_estate_graph"
@@ -348,6 +357,9 @@ impl ToolExecutor {
                     "web_surface_probe"
                         | "http_request"
                         | "http_batch"
+                        | "http_workflow"
+                        | "crystallize_wire_plan"
+                        | "run_differential_experiment"
                         | "auth_diff_probe"
                         | "browser_render"
                         | "oob_probe"
@@ -355,6 +367,7 @@ impl ToolExecutor {
                         | "calibrate_origin_baseline"
                         | "record_risk_coverage"
                         | "record_anomaly_lead"
+                        | "dismiss_anomaly_lead"
                         | "search_traffic"
                         | "shell_exec"
                         | "fs_read"
@@ -372,7 +385,11 @@ impl ToolExecutor {
                         | "invalidate_primitive"
                         | "record_dead_end"
                         | "record_cognition_note"
+                        | "upsert_product_model"
+                        | "upsert_invariant"
                         | "upsert_hypothesis"
+                        | "upsert_workflow_state_graph"
+                        | "bind_capability_contract"
                         | "save_auth_profile"
                         | "search_mind_palace"
                         | "query_estate_graph"
@@ -385,6 +402,7 @@ impl ToolExecutor {
                 tool_name,
                 "http_request"
                     | "http_batch"
+                    | "http_workflow"
                     | "browser_render"
                     | "shell_exec"
                     | "fs_read"
@@ -465,7 +483,7 @@ impl ToolExecutor {
             )
         {
             let started = now_ms();
-            let _ = self.broker.store().record_execution(ExecutionRecord {
+            let _ = self.broker.record_execution_attributed(ExecutionRecord {
                 id: format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]),
                 actor: ctx.actor,
                 actor_id: ctx.actor_id.clone(),
@@ -482,6 +500,7 @@ impl ToolExecutor {
                 endpoint: None,
                 intel_usage: None,
                 denial_kind: Some(DenialKind::RiskGateDenied),
+                attempt_id: None,
             });
             return ToolExecutionOutput {
                 content: json!({ "error": reason }).to_string(),
@@ -506,15 +525,14 @@ impl ToolExecutor {
 
         match self.execute_native(ctx, tool_name, args).await {
             Ok((val, proposed_id)) => {
-                let rendered =
-                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
                 let content = if tool_name == "http_batch" {
+                    let compact = format_compact_http_batch_json(&val);
                     crate::engine::fold_tool_output(
-                        &rendered,
+                        &compact,
                         self.effective_tuning().max_tool_output_chars,
                     )
                 } else {
-                    rendered
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
                 };
                 ToolExecutionOutput {
                     content,
@@ -567,6 +585,9 @@ impl ToolExecutor {
             | "calibrate_origin_baseline"
             | "search_traffic"
             | "http_batch"
+            | "http_workflow"
+            | "crystallize_wire_plan"
+            | "run_differential_experiment"
             | "read_endpoint_coverage"
             | "auth_diff_probe"
             | "oob_probe"
@@ -595,6 +616,7 @@ impl ToolExecutor {
 
             "record_risk_coverage"
             | "record_anomaly_lead"
+            | "dismiss_anomaly_lead"
             | "upsert_product_model"
             | "upsert_invariant"
             | "upsert_assumption"
@@ -602,10 +624,15 @@ impl ToolExecutor {
             | "upsert_goal"
             | "discover_asset"
             | "upsert_intent"
+            | "govern_existing_intent"
             | "complete_intent"
             | "record_primitive"
             | "invalidate_primitive"
             | "upsert_gap"
+            | "upsert_workflow_state_graph"
+            | "bind_capability_contract"
+            | "bind_prerequisite_set"
+            | "upsert_cross_origin_trust_edge"
             | "record_dead_end"
             | "record_cognition_note"
             | "record_note"
@@ -698,6 +725,10 @@ pub(super) fn opt_ver_ref(args: &Value, id_key: &str, ver_key: &str) -> Option<V
         object_id: id,
         version: ver,
     })
+}
+
+pub(crate) fn clip_utf8_bytes_public(s: &str, max_bytes: usize) -> String {
+    clip_utf8_bytes(s, max_bytes)
 }
 
 pub(super) fn clip_utf8_bytes(s: &str, max_bytes: usize) -> String {
@@ -820,4 +851,41 @@ pub(super) fn resolve_single_artifact_hash(state: &holmes_kernel::CaseState, raw
         }
     }
     stripped
+}
+
+/// Render `http_batch` JSON compactly (1 single-line JSON object per row in `results`)
+/// so a full 16-item batch with CJK previews stays `< 7,000` chars (`< 12,000` fold threshold,
+/// zero head-tail folding) while remaining 100% valid `serde_json` JSON.
+pub(crate) fn format_compact_http_batch_json(val: &Value) -> String {
+    let Some(obj) = val.as_object() else {
+        return serde_json::to_string(val).unwrap_or_else(|_| val.to_string());
+    };
+    let mut lines: Vec<String> = Vec::new();
+    lines.push("{".to_string());
+    let total_keys = obj.len();
+    for (idx, (k, v)) in obj.iter().enumerate() {
+        let comma = if idx + 1 < total_keys { "," } else { "" };
+        let key_json = serde_json::to_string(k).unwrap_or_else(|_| format!("\"{k}\""));
+        if k == "results"
+            && let Some(arr) = v.as_array()
+        {
+            if arr.is_empty() {
+                lines.push(format!("  {key_json}: []{comma}"));
+            } else {
+                lines.push(format!("  {key_json}: ["));
+                let n = arr.len();
+                for (r_idx, row) in arr.iter().enumerate() {
+                    let r_comma = if r_idx + 1 < n { "," } else { "" };
+                    let row_s = serde_json::to_string(row).unwrap_or_else(|_| row.to_string());
+                    lines.push(format!("    {row_s}{r_comma}"));
+                }
+                lines.push(format!("  ]{comma}"));
+            }
+        } else {
+            let v_s = serde_json::to_string(v).unwrap_or_else(|_| v.to_string());
+            lines.push(format!("  {key_json}: {v_s}{comma}"));
+        }
+    }
+    lines.push("}".to_string());
+    lines.join("\n")
 }

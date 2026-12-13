@@ -642,6 +642,9 @@ async fn slice_a2_runtime_traffic_index_self_heal_har_import_scope_and_provenanc
         appends_to: None,
         base_severity_candidate: None,
         instances: Vec::new(),
+        claim_kind: None,
+        attempt_id: None,
+        claim: None,
     };
 
     let har_only_err = store

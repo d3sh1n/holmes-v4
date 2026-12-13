@@ -12,7 +12,7 @@ use holmes_kernel::{
 use url::Url;
 use uuid::Uuid;
 
-use super::http_client::{denied_observation, wire_observation};
+use super::http_client::{denied_observation_with_state, wire_observation_with_state};
 use super::{
     HttpProbeRequest, HttpProbeResponse, MAX_HTTP_CAPTURE_BYTES, RuntimeBroker,
     detect_binary_response, operator_ban_error, pending_chat_hold_error,
@@ -64,8 +64,18 @@ impl RuntimeBroker {
         if let Some(rule) = state.policy.denied_by(&host, parsed.path()) {
             let err = operator_ban_error(rule);
             let denied_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
-            let endpoint = denied_observation(&denied_id, "GET", &parsed, None, None, None, actor);
-            let _ = self.store.record_execution(ExecutionRecord {
+            let endpoint = denied_observation_with_state(
+                Some(&state),
+                &denied_id,
+                "GET",
+                &parsed,
+                None,
+                &BTreeMap::new(),
+                None,
+                None,
+                actor,
+            );
+            let _ = self.record_execution_attributed(ExecutionRecord {
                 id: denied_id,
                 actor,
                 actor_id: actor_id.to_string(),
@@ -82,14 +92,25 @@ impl RuntimeBroker {
                 endpoint,
                 intel_usage: None,
                 denial_kind: Some(DenialKind::HardDenyRule),
+                attempt_id: None,
             });
             return Err(err);
         }
         if let Some(hold) = state.policy.held_by(&host, parsed.path()) {
             let err = pending_chat_hold_error(hold);
             let denied_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]);
-            let endpoint = denied_observation(&denied_id, "GET", &parsed, None, None, None, actor);
-            let _ = self.store.record_execution(ExecutionRecord {
+            let endpoint = denied_observation_with_state(
+                Some(&state),
+                &denied_id,
+                "GET",
+                &parsed,
+                None,
+                &BTreeMap::new(),
+                None,
+                None,
+                actor,
+            );
+            let _ = self.record_execution_attributed(ExecutionRecord {
                 id: denied_id,
                 actor,
                 actor_id: actor_id.to_string(),
@@ -106,6 +127,7 @@ impl RuntimeBroker {
                 endpoint,
                 intel_usage: None,
                 denial_kind: Some(DenialKind::PendingChatHold),
+                attempt_id: None,
             });
             return Err(err);
         }
@@ -247,7 +269,7 @@ impl RuntimeBroker {
                     }
                 });
                 let err = RuntimeError::Denied(msg);
-                let _ = self.store.record_execution(ExecutionRecord {
+                let _ = self.record_execution_attributed(ExecutionRecord {
                     id: exec_id,
                     actor,
                     actor_id: actor_id.to_string(),
@@ -264,6 +286,7 @@ impl RuntimeBroker {
                     endpoint: None,
                     intel_usage: None,
                     denial_kind: Some(denial_kind),
+                    attempt_id: None,
                 });
                 return Err(err);
             }
@@ -286,7 +309,7 @@ impl RuntimeBroker {
             format!("DOM {url_str}"),
             &serde_json::to_vec_pretty(&capture)?,
         )?;
-        let updated = self.store.record_execution(ExecutionRecord {
+        let updated = self.record_execution_attributed(ExecutionRecord {
             id: exec_id.clone(),
             actor,
             actor_id: actor_id.to_string(),
@@ -303,6 +326,7 @@ impl RuntimeBroker {
             endpoint: None,
             intel_usage: None,
             denial_kind: None,
+            attempt_id: None,
         })?;
         let _ = self.events.send(RuntimeEvent::ExecutionFinished {
             case_id: updated.case_id.clone(),
@@ -429,7 +453,17 @@ impl RuntimeBroker {
                     "browser `slot_a` '{slot_a_name}' is not active — call `browser_launch` first"
                 ))
             })?;
-        let hdrs_a = build_slot_request_headers(&slot_a, &validated_url, &extra_headers).await;
+        let slot_a_bus = format!(
+            "browser:{}",
+            crate::browser::sanitize_slot_name(slot_a_name)
+        );
+        let hdrs_a = build_slot_request_headers(
+            &slot_a,
+            &validated_url,
+            &extra_headers,
+            Some((&self.session_bus, &slot_a_bus, state.credential_epoch)),
+        )
+        .await;
 
         let is_b_anon = matches!(
             slot_b_name.trim().to_ascii_lowercase().as_str(),
@@ -445,7 +479,17 @@ impl RuntimeBroker {
             });
             stripped
         } else if let Some(slot_b) = self.browser_manager.get_slot(slot_b_name).await {
-            build_slot_request_headers(&slot_b, &validated_url, &extra_headers).await
+            let slot_b_bus = format!(
+                "browser:{}",
+                crate::browser::sanitize_slot_name(slot_b_name)
+            );
+            build_slot_request_headers(
+                &slot_b,
+                &validated_url,
+                &extra_headers,
+                Some((&self.session_bus, &slot_b_bus, state.credential_epoch)),
+            )
+            .await
         } else {
             return Err(RuntimeError::Denied(format!(
                 "browser `slot_b` '{slot_b_name}' is not active (pass `slot_b=\"anon\"` for unauthenticated comparison or launch `{slot_b_name}` first)"
@@ -670,6 +714,16 @@ impl RuntimeBroker {
         let content_type = Some(ct_raw.chars().take(128).collect::<String>());
         let eff_origin = holmes_kernel::normalize_web_origin_url(canonical_url)
             .unwrap_or_else(|| parsed.origin().ascii_serialization());
+        let render_slot_id = format!("browser:{}", crate::browser::sanitize_slot_name(actor_id));
+        let _ = self.sync_exchange_headers_to_session_bus(
+            &eff_origin,
+            &render_slot_id,
+            None,
+            state.credential_epoch,
+            &set_cookies,
+            &resp_headers,
+            Some(exec_id),
+        );
         let hard_soft_404 = !is_binary
             && crate::telemetry::is_calibrated_hard_spa_soft_404(
                 state,
@@ -679,7 +733,8 @@ impl RuntimeBroker {
                 &resp_headers,
                 &resp_bytes,
             );
-        let endpoint = wire_observation(
+        let endpoint = wire_observation_with_state(
+            Some(state),
             exec_id,
             "GET",
             parsed,
@@ -699,7 +754,7 @@ impl RuntimeBroker {
             if is_binary { &[] } else { &resp_bytes },
             Some(meta.hash.clone()),
         );
-        let updated = self.store.record_execution(ExecutionRecord {
+        let updated = self.record_execution_attributed(ExecutionRecord {
             id: exec_id.to_string(),
             actor,
             actor_id: actor_id.to_string(),
@@ -716,6 +771,7 @@ impl RuntimeBroker {
             endpoint,
             intel_usage: None,
             denial_kind: None,
+            attempt_id: None,
         })?;
         let _ = self.sync_traffic_index();
         let _ = self.events.send(RuntimeEvent::TrafficCaptured {
@@ -814,17 +870,52 @@ async fn extract_slot_origin_cookies(
     pairs.join("; ")
 }
 
-async fn build_slot_request_headers(
+pub(super) async fn build_slot_request_headers(
     slot: &crate::browser::BrowserSlot,
     target_url: &Url,
     extra: &BTreeMap<String, String>,
+    session_bus_sync: Option<(&crate::session_bus::OriginSessionBus, &str, u64)>,
 ) -> BTreeMap<String, String> {
     let mut out = extra.clone();
-    if !out.keys().any(|k| k.eq_ignore_ascii_case("cookie")) {
-        let cookie_str = extract_slot_origin_cookies(slot, target_url).await;
-        if !cookie_str.is_empty() {
-            out.insert("Cookie".into(), cookie_str);
+    let slot_cookie_str = extract_slot_origin_cookies(slot, target_url).await;
+    let mut merged_cookies: BTreeMap<String, String> = BTreeMap::new();
+    if let Some((bus, bus_slot_id, epoch)) = session_bus_sync {
+        if let Some(existing_bus_jar) = bus.slot_cookies(target_url.as_str(), bus_slot_id) {
+            merged_cookies.extend(existing_bus_jar);
         }
+        if !slot_cookie_str.is_empty() {
+            let synthetic_set_cookies: Vec<String> = slot_cookie_str
+                .split(';')
+                .map(str::trim)
+                .filter(|s| s.contains('='))
+                .map(ToOwned::to_owned)
+                .collect();
+            if !synthetic_set_cookies.is_empty() {
+                let _ = bus.store_set_cookies(
+                    target_url.as_str(),
+                    bus_slot_id,
+                    None,
+                    epoch,
+                    &synthetic_set_cookies,
+                    None,
+                );
+            }
+        }
+    }
+    for pair in slot_cookie_str.split(';') {
+        if let Some((ck, cv)) = pair.trim().split_once('=')
+            && !ck.trim().is_empty()
+        {
+            merged_cookies.insert(ck.trim().to_string(), cv.trim().to_string());
+        }
+    }
+    if !out.keys().any(|k| k.eq_ignore_ascii_case("cookie")) && !merged_cookies.is_empty() {
+        let cookie_str = merged_cookies
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        out.insert("Cookie".into(), cookie_str);
     }
     if !out.keys().any(|k| k.eq_ignore_ascii_case("authorization"))
         && let Ok(res) = slot

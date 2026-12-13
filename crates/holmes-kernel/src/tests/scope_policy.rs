@@ -273,6 +273,7 @@ fn organization_wildcard_exclusions_osint_hosts_and_auto_promotion_guard() {
                     id: "leaked".into(),
                     path: "/etc".into(),
                     commit: None,
+                    bound_web_origin: None,
                 },
                 confidence: AssetConfidence::High,
                 attribution_evidence: "Should never auto-mount local paths".into(),
@@ -1097,6 +1098,7 @@ fn issue_90_web_intel_policy_fold_provenance_and_risk_fallback() {
                     id: "order-svc".into(),
                     path: "/srv/repos/order-svc".into(),
                     commit: None,
+                    bound_web_origin: None,
                 },
                 TargetSpec::WebOrigin {
                     origin: "https://app.example.test".into(),
@@ -1469,6 +1471,7 @@ fn slice_a1_issue94_and_95_scoped_taint_proxy_measurement_origin_dedup_soft500_r
                 derived_allowed_urls: Vec::new(),
             }),
             denial_kind: None,
+            attempt_id: None,
         })
         .unwrap();
     let st_taint = store.read_arc().unwrap();
@@ -1531,6 +1534,7 @@ fn slice_a1_issue94_and_95_scoped_taint_proxy_measurement_origin_dedup_soft500_r
             endpoint: None,
             intel_usage: None,
             denial_kind: None,
+            attempt_id: None,
         })
         .unwrap();
     assert!(
@@ -1578,6 +1582,7 @@ fn slice_a1_issue94_and_95_scoped_taint_proxy_measurement_origin_dedup_soft500_r
             endpoint: None,
             intel_usage: None,
             denial_kind: None,
+            attempt_id: None,
         })
         .unwrap();
     store
@@ -1598,6 +1603,7 @@ fn slice_a1_issue94_and_95_scoped_taint_proxy_measurement_origin_dedup_soft500_r
             endpoint: None,
             intel_usage: None,
             denial_kind: None,
+            attempt_id: None,
         })
         .unwrap();
     let st_corr = store.read_arc().unwrap();
@@ -1640,6 +1646,7 @@ fn slice_a1_issue94_and_95_scoped_taint_proxy_measurement_origin_dedup_soft500_r
                         response_envelope_deny_hint: false,
                         envelope_verdict: None,
                         business_code: None,
+                        attempt_id: None,
                     }],
                     source: "http_request".into(),
                 },
@@ -1746,6 +1753,9 @@ fn slice_a1_issue94_and_95_scoped_taint_proxy_measurement_origin_dedup_soft500_r
                 appends_to: None,
                 base_severity_candidate: None,
                 instances: Vec::new(),
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -2017,6 +2027,7 @@ fn issue_100_post_intel_approved_pattern_scoped_taint_program_sync_and_focus_tar
                 derived_allowed_urls: Vec::new(),
             }),
             denial_kind: None,
+            attempt_id: None,
         })
         .unwrap();
     assert!(st_after_intel.has_ingested_external_intel);
@@ -2287,6 +2298,7 @@ fn issue_102_worker_per_intent_taint_scoping_and_elite_bypass_playbooks() {
                 derived_allowed_urls: Vec::new(),
             }),
             denial_kind: None,
+            attempt_id: None,
         })
         .unwrap();
 
@@ -2331,6 +2343,7 @@ fn issue_102_worker_per_intent_taint_scoping_and_elite_bypass_playbooks() {
                 derived_allowed_urls: Vec::new(),
             }),
             denial_kind: None,
+            attempt_id: None,
         })
         .unwrap();
     let st_lead = store.read_arc().unwrap();

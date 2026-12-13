@@ -73,5 +73,8 @@ pub(super) fn sample_finding(id: &str, target: &str, needle: &str, proposed_rev:
         appends_to: None,
         instances: Vec::new(),
         base_severity_candidate: Some(SeverityCandidate::High),
+        claim_kind: None,
+        attempt_id: None,
+        claim: None,
     }
 }

@@ -29,6 +29,9 @@ impl CaseState {
             if existing.risk_area.is_none() {
                 existing.risk_area = incoming.risk_area;
             }
+            if incoming.spawned_intent_id.is_some() {
+                existing.spawned_intent_id = incoming.spawned_intent_id;
+            }
             existing.resolved = incoming.resolved;
             if !incoming.summary.trim().is_empty() {
                 existing.summary = incoming.summary;
@@ -58,6 +61,9 @@ impl CaseState {
             }
             if existing.risk_area.is_none() {
                 existing.risk_area = incoming.risk_area;
+            }
+            if existing.spawned_intent_id.is_none() && incoming.spawned_intent_id.is_some() {
+                existing.spawned_intent_id = incoming.spawned_intent_id;
             }
             return false;
         }
@@ -258,6 +264,7 @@ impl CaseState {
                     risk_area: Some("idor_bac".into()),
                     resolved: false,
                     recorded_at_revision: self.revision,
+                    spawned_intent_id: None,
                 });
             } else if prior_other_role_2xx {
                 let mut evidence = BTreeSet::new();
@@ -289,6 +296,7 @@ impl CaseState {
                     risk_area: Some("idor_bac".into()),
                     resolved: false,
                     recorded_at_revision: self.revision,
+                    spawned_intent_id: None,
                 });
             }
         }
@@ -339,6 +347,7 @@ impl CaseState {
                     risk_area: Some("business_logic".into()),
                     resolved: false,
                     recorded_at_revision: self.revision,
+                    spawned_intent_id: None,
                 });
             } else if !is_authenticated
                 && (400..500).contains(&status)
@@ -384,6 +393,7 @@ impl CaseState {
                     risk_area: Some("business_logic".into()),
                     resolved: false,
                     recorded_at_revision: self.revision,
+                    spawned_intent_id: None,
                 });
             }
         }

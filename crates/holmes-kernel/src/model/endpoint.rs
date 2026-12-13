@@ -85,6 +85,118 @@ pub struct OriginEnvelopeCalibration {
     pub success_codes: BTreeMap<String, CalibrationSource>,
 }
 
+/// Validate a bounded RFC 6901 JSON Pointer (`1..=64` bytes, starts with `'/'`, depth `1..=6`).
+pub fn validate_bounded_json_pointer(pointer: &str) -> Result<()> {
+    ensure(
+        !pointer.is_empty() && pointer.len() <= 64 && pointer.starts_with('/'),
+        "JSON pointer must start with '/' and be 1..=64 bytes",
+    )?;
+    let segments: Vec<&str> = pointer[1..].split('/').collect();
+    ensure(
+        !segments.is_empty() && segments.len() <= 6 && segments.iter().all(|s| !s.is_empty()),
+        "JSON pointer must have between 1 and 6 non-empty path segments",
+    )?;
+    let bytes = pointer.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'~' {
+            ensure(
+                idx + 1 < bytes.len() && matches!(bytes[idx + 1], b'0' | b'1'),
+                "JSON pointer contains invalid RFC 6901 '~' escape (expected ~0 or ~1)",
+            )?;
+            idx += 2;
+        } else {
+            idx += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Per-origin protocol operation extraction rule (`WP8` `B1-Core`).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OperationExtractorRule {
+    Header { name: String },
+    QueryParam { name: String },
+    JsonPointer { pointer: String },
+}
+
+impl OperationExtractorRule {
+    pub fn is_forbidden_auth_header(name: &str) -> bool {
+        matches!(
+            name.trim().to_ascii_lowercase().as_str(),
+            "authorization" | "cookie" | "set-cookie" | "proxy-authorization" | "x-api-key"
+        )
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Header { name } => {
+                let t = name.trim();
+                ensure(
+                    !t.is_empty()
+                        && t.len() <= 64
+                        && t.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+                    "operation extractor header name must be 1..=64 ASCII [A-Za-z0-9_-] bytes",
+                )?;
+                ensure(
+                    !Self::is_forbidden_auth_header(t),
+                    format!(
+                        "header '{t}' is a credential/authentication header and cannot be used as an operation extractor"
+                    ),
+                )?;
+            }
+            Self::QueryParam { name } => {
+                let t = name.trim();
+                ensure(
+                    !t.is_empty()
+                        && t.len() <= 64
+                        && !t.chars().any(|c| {
+                            c.is_whitespace()
+                                || c.is_control()
+                                || matches!(c, '&' | '=' | '?' | '#')
+                        }),
+                    "operation extractor query parameter name must be 1..=64 valid bytes",
+                )?;
+            }
+            Self::JsonPointer { pointer } => {
+                validate_bounded_json_pointer(pointer)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Calibrated per-origin RPC/action & response business-code extractors (`WP8` `B1-Core`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct OriginProtocolExtractors {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operation_extractors: Vec<OperationExtractorRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_pointer: Option<String>,
+}
+
+impl OriginProtocolExtractors {
+    pub fn validate(&self) -> Result<()> {
+        ensure(
+            self.operation_extractors.len() <= 4,
+            "origin protocol operation_extractors cannot exceed 4 rules",
+        )?;
+        for rule in &self.operation_extractors {
+            rule.validate()?;
+        }
+        if let Some(ref ptr) = self.code_pointer {
+            validate_bounded_json_pointer(ptr)?;
+        }
+        ensure(
+            !self.operation_extractors.is_empty() || self.code_pointer.is_some(),
+            "origin protocol extractors must specify at least one operation_extractor or code_pointer",
+        )?;
+        Ok(())
+    }
+}
+
 /// One request's worth of endpoint evidence, folded into the coverage ledger.
 ///
 /// `role` is who the request ran as (`none`, `verifier`, `proxy`, or a credential-vault
@@ -120,6 +232,8 @@ pub struct EndpointObservation {
     pub artifact_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
     /// True when the runtime saw the exchange on the wire; false when a script
     /// self-reported it (such evidence is a claim, never proof).
     pub on_wire: bool,
@@ -220,6 +334,12 @@ impl EndpointObservation {
                 "endpoint observation artifact hash is malformed",
             )?;
         }
+        if let Some(ref aid) = self.attempt_id {
+            ensure(
+                crate::valid_id(aid),
+                "endpoint observation attempt_id is invalid",
+            )?;
+        }
         Ok(())
     }
 
@@ -234,28 +354,73 @@ impl EndpointObservation {
         trimmed.is_empty() || trimmed == Self::DEFAULT_OPERATION
     }
 
+    /// Unified `op:*` vector namespace resolver (`WP8` `14.2`):
+    /// preserves `op:rpc:*`, `op:act:*`, `op:hdr:*`, and `op:gql:*`, mapping only bare legacy
+    /// `op:GetUser` / `op:mutation updateUser` into `gql:<atom>`.
+    pub fn operation_from_vector(raw: &str) -> String {
+        let trimmed = raw.trim();
+        let Some(after_op) = trimmed.strip_prefix("op:") else {
+            return Self::DEFAULT_OPERATION.to_string();
+        };
+        let body = after_op.trim();
+        if body.is_empty() || body.eq_ignore_ascii_case("anonymous") || body == "__overflow__" {
+            return Self::DEFAULT_OPERATION.to_string();
+        }
+        for ns in ["rpc:", "act:", "hdr:", "gql:"] {
+            if let Some(rest) = body.strip_prefix(ns) {
+                let atom = if ns == "gql:" {
+                    rest.split_whitespace().last().unwrap_or(rest).trim()
+                } else {
+                    rest.trim()
+                };
+                if !atom.is_empty()
+                    && !atom.eq_ignore_ascii_case("anonymous")
+                    && let Some(san) = sanitize_operation_atom(atom)
+                {
+                    return format!("{ns}{san}");
+                }
+                return Self::DEFAULT_OPERATION.to_string();
+            }
+        }
+        let cleaned = body.split_whitespace().last().unwrap_or(body).trim();
+        if !cleaned.is_empty()
+            && !cleaned.eq_ignore_ascii_case("anonymous")
+            && let Some(san) = sanitize_operation_atom(cleaned)
+        {
+            return format!("gql:{san}");
+        }
+        Self::DEFAULT_OPERATION.to_string()
+    }
+
     pub fn effective_operation(&self) -> String {
         let trimmed = self.operation.trim();
         if !trimmed.is_empty() && trimmed != Self::DEFAULT_OPERATION {
             return trimmed.to_string();
         }
-        if let Some(gql_op) = self.vector.trim().strip_prefix("op:") {
-            let cleaned = gql_op.split_whitespace().last().unwrap_or(gql_op).trim();
-            if !cleaned.is_empty()
-                && cleaned != "anonymous"
-                && let Some(san) = sanitize_operation_atom(cleaned)
-            {
-                return format!("gql:{san}");
-            }
+        let from_vec = Self::operation_from_vector(&self.vector);
+        if from_vec != Self::DEFAULT_OPERATION {
+            return from_vec;
         }
         Self::DEFAULT_OPERATION.to_string()
     }
 
     /// Extract canonical 5-D `operation` discriminator from HTTP method, URL/path, and optional body preview.
     pub fn extract_operation(
-        _method: &str,
+        method: &str,
         url_or_path: &str,
         body_preview: Option<&str>,
+    ) -> String {
+        Self::extract_operation_with_spec(method, url_or_path, None, body_preview, None)
+    }
+
+    /// Extract canonical 5-D `operation` discriminator using verified `OriginProtocolExtractors`
+    /// and built-in RPC header / gRPC / Query / GraphQL / JSON-RPC pipelines (`WP8` `14.2`).
+    pub fn extract_operation_with_spec(
+        _method: &str,
+        url_or_path: &str,
+        req_headers: Option<&BTreeMap<String, String>>,
+        body_preview: Option<&str>,
+        spec: Option<&OriginProtocolExtractors>,
     ) -> String {
         let raw_target = url_or_path.trim();
         let no_frag = raw_target
@@ -276,7 +441,100 @@ impl EndpointObservation {
             (no_frag.to_string(), None)
         };
 
-        // 1. URL/path query discriminator: `action`, `op`, `cmd`, or `method`.
+        let parsed_json_obj = body_preview.and_then(|b| {
+            let trimmed = b.trim();
+            if trimmed.starts_with('{') && trimmed.len() <= 512 * 1024 {
+                serde_json::from_str::<serde_json::Value>(trimmed).ok()
+            } else {
+                None
+            }
+        });
+
+        let lookup_header = |want: &str| -> Option<&str> {
+            let hdrs = req_headers?;
+            hdrs.iter()
+                .find(|(k, _)| k.trim().eq_ignore_ascii_case(want))
+                .map(|(_, v)| v.trim())
+                .filter(|v| !v.is_empty())
+        };
+
+        // 0. Verified per-origin `spec.operation_extractors` in deterministic slice order.
+        if let Some(ext_spec) = spec {
+            for rule in &ext_spec.operation_extractors {
+                match rule {
+                    OperationExtractorRule::Header { name } => {
+                        let want = name.trim();
+                        if !OperationExtractorRule::is_forbidden_auth_header(want)
+                            && let Some(raw_val) = lookup_header(want)
+                        {
+                            let unquoted = raw_val.trim_matches(['"', '\'']);
+                            if let Some(san) = sanitize_operation_atom(unquoted) {
+                                return format!("hdr:{san}");
+                            }
+                        }
+                    }
+                    OperationExtractorRule::QueryParam { name } => {
+                        let want = name.trim();
+                        if let Some(ref query) = query_opt {
+                            for pair in query.split('&') {
+                                let Some((raw_k, raw_v)) = pair.split_once('=') else {
+                                    continue;
+                                };
+                                let k = percent_decode_lossy(raw_k);
+                                if k.trim().eq_ignore_ascii_case(want) {
+                                    let decoded_v = percent_decode_lossy(raw_v);
+                                    if let Some(san) = sanitize_operation_atom(&decoded_v) {
+                                        return format!("act:{san}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    OperationExtractorRule::JsonPointer { pointer } => {
+                        if let Some(ref root) = parsed_json_obj
+                            && let Some(val) = root.pointer(pointer)
+                            && let Some(s) = val.as_str()
+                            && let Some(san) = sanitize_operation_atom(s)
+                        {
+                            return format!("rpc:{san}");
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1. Built-in standard RPC headers (`x-amz-target`, `x-rpc-method`, `x-action`, `soapaction`)
+        //    plus `content-type: application/grpc*` path `Service/Method`.
+        for std_hdr in ["x-amz-target", "x-rpc-method", "x-action", "soapaction"] {
+            if let Some(raw_val) = lookup_header(std_hdr) {
+                let unquoted = raw_val.trim_matches(['"', '\'']).trim();
+                let cleaned = if std_hdr == "soapaction"
+                    && (unquoted.starts_with("http://") || unquoted.starts_with("https://"))
+                    && let Ok(u) = Url::parse(unquoted)
+                {
+                    u.path().trim_matches('/').to_string()
+                } else {
+                    unquoted.to_string()
+                };
+                if let Some(san) = sanitize_operation_atom(&cleaned) {
+                    return format!("hdr:{san}");
+                }
+            }
+        }
+        if let Some(ct) = lookup_header("content-type") {
+            let ct_lc = ct.to_ascii_lowercase();
+            if ct_lc.starts_with("application/grpc") {
+                let segs: Vec<&str> = path_str.split('/').filter(|s| !s.is_empty()).collect();
+                if segs.len() >= 2 {
+                    let svc_method = format!("{}/{}", segs[segs.len() - 2], segs[segs.len() - 1]);
+                    if let Some(san) = sanitize_operation_atom(&svc_method) {
+                        return format!("rpc:{san}");
+                    }
+                }
+            }
+        }
+
+        // 2. URL/path query discriminator: `action`, `op`, `cmd`, or `method`.
         if let Some(ref query) = query_opt {
             for pair in query.split('&') {
                 let Some((raw_k, raw_v)) = pair.split_once('=') else {
@@ -297,16 +555,8 @@ impl EndpointObservation {
 
         let path_lc = path_str.to_ascii_lowercase();
         let path_is_graphql = path_lc.contains("graphql");
-        let parsed_json_obj = body_preview.and_then(|b| {
-            let trimmed = b.trim();
-            if trimmed.starts_with('{') && trimmed.len() <= 512 * 1024 {
-                serde_json::from_str::<serde_json::Value>(trimmed).ok()
-            } else {
-                None
-            }
-        });
 
-        // 2. GraphQL operation extraction (`operationName` or first top-level selection field).
+        // 3. GraphQL operation extraction (`operationName` or first top-level selection field).
         if let Some(serde_json::Value::Object(ref map)) = parsed_json_obj {
             let op_name = map
                 .get("operationName")
@@ -363,7 +613,7 @@ impl EndpointObservation {
             }
         }
 
-        // 3. JSON-RPC or `/rpc` / `/gateway` method/action extraction.
+        // 4. JSON-RPC or `/rpc` / `/gateway` method/action extraction.
         if let Some(serde_json::Value::Object(ref map)) = parsed_json_obj {
             let has_jsonrpc = map.contains_key("jsonrpc");
             let is_rpc_or_gateway_path = path_lc
@@ -471,6 +721,63 @@ impl EndpointObservation {
         content_type: Option<&str>,
         body: &[u8],
     ) -> (EnvelopeVerdict, Option<String>) {
+        Self::classify_envelope_physical_with_code_pointer(status, content_type, body, None)
+    }
+
+    /// Protocol-spec-aware response envelope classifier (`WP8` `14.2`): extracts `business_code`
+    /// via `spec.code_pointer` first (falling back to top-level code keys), runs the deterministic
+    /// physical classifier, and applies `OriginEnvelopeCalibration` (`denied_codes` / `success_codes`)
+    /// while strictly preserving the 3-state `EnvelopeVerdict`.
+    pub fn classify_envelope_with_spec(
+        status: u16,
+        content_type: Option<&str>,
+        body: &[u8],
+        spec: Option<&OriginProtocolExtractors>,
+        calibration: Option<&OriginEnvelopeCalibration>,
+    ) -> (EnvelopeVerdict, Option<String>) {
+        let code_ptr = spec.and_then(|s| s.code_pointer.as_deref());
+        let (mut verdict, business_code) = Self::classify_envelope_physical_with_code_pointer(
+            status,
+            content_type,
+            body,
+            code_ptr,
+        );
+        if let Some(ref code) = business_code
+            && let Some(cal) = calibration
+        {
+            if cal.denied_codes.contains(code) {
+                verdict = EnvelopeVerdict::BusinessDenied;
+            } else if verdict == EnvelopeVerdict::Ambiguous && cal.success_codes.contains_key(code)
+            {
+                verdict = EnvelopeVerdict::BusinessSuccess;
+            }
+        }
+        (verdict, business_code)
+    }
+
+    fn extract_scalar_business_code(val: &serde_json::Value) -> Option<(Option<i64>, String)> {
+        if let Some(n) = val.as_i64() {
+            Some((Some(n), n.to_string()))
+        } else if let Some(u) = val.as_u64() {
+            Some((i64::try_from(u).ok(), u.to_string()))
+        } else if let Some(s) = val.as_str() {
+            let t = s.trim();
+            if !t.is_empty() && t.len() <= 64 {
+                Some((t.parse::<i64>().ok(), t.to_string()))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    fn classify_envelope_physical_with_code_pointer(
+        status: u16,
+        content_type: Option<&str>,
+        body: &[u8],
+        code_pointer: Option<&str>,
+    ) -> (EnvelopeVerdict, Option<String>) {
         const CODE_KEYS: [&str; 5] = ["code", "errcode", "errCode", "error_code", "status_code"];
         const POSITIVE_PAYLOAD_KEYS: [&str; 10] = [
             "data",
@@ -509,30 +816,30 @@ impl EndpointObservation {
         if !ct_is_json && !trimmed.starts_with(b"{") {
             return (EnvelopeVerdict::BusinessSuccess, None);
         }
-        let Ok(serde_json::Value::Object(map)) =
-            serde_json::from_slice::<serde_json::Value>(trimmed)
-        else {
+        let Ok(root_val) = serde_json::from_slice::<serde_json::Value>(trimmed) else {
+            return (EnvelopeVerdict::BusinessSuccess, None);
+        };
+        let Some(map) = root_val.as_object() else {
             return (EnvelopeVerdict::BusinessSuccess, None);
         };
 
         let mut raw_code_i64: Option<i64> = None;
         let mut business_code: Option<String> = None;
-        for key in CODE_KEYS {
-            let Some(val) = map.get(key) else {
-                continue;
-            };
-            if let Some(n) = val.as_i64() {
-                raw_code_i64 = Some(n);
-                business_code = Some(n.to_string());
-                break;
-            } else if let Some(u) = val.as_u64() {
-                business_code = Some(u.to_string());
-                break;
-            } else if let Some(s) = val.as_str() {
-                let t = s.trim();
-                if !t.is_empty() && t.len() <= 64 {
-                    raw_code_i64 = t.parse::<i64>().ok();
-                    business_code = Some(t.to_string());
+        if let Some(ptr) = code_pointer
+            && let Some(val) = root_val.pointer(ptr)
+            && let Some((parsed_i64, code_str)) = Self::extract_scalar_business_code(val)
+        {
+            raw_code_i64 = parsed_i64;
+            business_code = Some(code_str);
+        }
+        if business_code.is_none() {
+            for key in CODE_KEYS {
+                let Some(val) = map.get(key) else {
+                    continue;
+                };
+                if let Some((parsed_i64, code_str)) = Self::extract_scalar_business_code(val) {
+                    raw_code_i64 = parsed_i64;
+                    business_code = Some(code_str);
                     break;
                 }
             }
@@ -739,6 +1046,14 @@ pub struct EndpointRoleOutcome {
     /// and near-identical body length (`<= 4` bytes delta).
     #[serde(default)]
     pub same_outcome_streak: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_business_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_content_type: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub last_envelope_deny_hint: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_physical_verdict: Option<EnvelopeVerdict>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -754,6 +1069,9 @@ pub struct EndpointMethodCoverage {
     pub last_status: Option<u16>,
     /// Distinct status codes seen, capped.
     pub statuses: Vec<u16>,
+    /// True when confirmed via non-canary differential probe, OpenAPI/Sitemap schema, or traffic import (`v4.2.2` `P4.1`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub static_confirmed: bool,
 }
 
 /// Coverage of one `origin + path_template`, with methods as children and a
@@ -962,6 +1280,10 @@ pub const MAX_SELF_REPORTED_ENDPOINT_NODES: usize = 1024;
 /// Cap on observations carried by one `EndpointsObserved` event.
 pub const MAX_ENDPOINT_OBSERVATIONS_PER_EVENT: usize = 500;
 pub(crate) const MAX_ENDPOINT_VECTORS_PER_METHOD: usize = 32;
+/// Independent per-method quota for `op:*` RPC/GraphQL/Action operation vectors (`WP8` `14.2`).
+pub const MAX_OPERATION_VECTORS_PER_METHOD: usize = 256;
+/// Overflow accumulator vector key when a single method exceeds `MAX_OPERATION_VECTORS_PER_METHOD`.
+pub const OPERATION_VECTOR_OVERFLOW_KEY: &str = "op:__overflow__";
 pub(crate) const MAX_ENDPOINT_ROLES_PER_VECTOR: usize = 32;
 pub(crate) const MAX_ENDPOINT_STATUSES: usize = 12;
 pub(crate) const MAX_ENDPOINT_INTENTS: usize = 16;

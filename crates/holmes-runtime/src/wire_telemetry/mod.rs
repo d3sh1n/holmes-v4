@@ -139,7 +139,7 @@ impl RuntimeBroker {
         let state = self.store().read_arc()?;
 
         for (op_key, axes) in &footprint.satisfied_required_axes {
-            if axes.is_empty() {
+            if axes.is_empty() || !state.is_business_operation_eligible_for_axes(op_key) {
                 continue;
             }
             let already_evaluated = state
@@ -596,7 +596,7 @@ pub(crate) fn extract_wire_footprint_from_store(
             }
         }
 
-        if !op_satisfied_axes.is_empty() {
+        if !op_satisfied_axes.is_empty() && state.is_business_operation_eligible_for_axes(&op_key) {
             footprint
                 .satisfied_required_axes
                 .insert(op_key, op_satisfied_axes);

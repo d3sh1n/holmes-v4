@@ -631,12 +631,8 @@ impl ResponsesStreamAccumulator {
 
 impl OpenAiCompatibleProvider {
     pub fn new(name: String, base_url: String, api_key: String) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(20))
-            .timeout(Duration::from_secs(180))
-            .build()?;
         let norm_url = base_url.trim_end_matches('/').to_string();
+        let client = super::streaming_retry::build_llm_http_client(&norm_url)?;
         let opencode_mode = is_opencode_endpoint(&norm_url);
         let semaphore = shared_provider_semaphore(&norm_url, &api_key);
         let vip_semaphore = shared_vip_provider_semaphore(&norm_url, &api_key);
@@ -1341,7 +1337,11 @@ impl LlmProvider for OpenAiCompatibleProvider {
                 m.remove("prompt_cache_key");
             }
             let (status, text) = send_and_read_text_with_retry_permitted(sem, &self.name, || {
-                let r = self.client.post(&url).json(&payload);
+                let r = self
+                    .client
+                    .post(&url)
+                    .timeout(Duration::from_secs(180))
+                    .json(&payload);
                 self.decorate_request(r, proto)
             })
             .await?;
@@ -1422,7 +1422,11 @@ impl LlmProvider for OpenAiCompatibleProvider {
             .await?;
             let status = resp.status();
             if !status.is_success() {
-                let text = resp.text().await.unwrap_or_default();
+                let text = tokio::time::timeout(Duration::from_secs(30), resp.text())
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or_default();
                 drop(attempt_permit);
                 if status == reqwest::StatusCode::BAD_REQUEST
                     && !strip_cache_key
@@ -1474,9 +1478,15 @@ impl LlmProvider for OpenAiCompatibleProvider {
                 .unwrap_or("")
                 .to_ascii_lowercase();
             if ct.contains("application/json") {
-                let body_res = resp.json::<Value>().await;
+                let body_res =
+                    tokio::time::timeout(Duration::from_secs(30), resp.json::<Value>()).await;
                 drop(attempt_permit);
-                let body = body_res?;
+                let body = body_res.map_err(|_| {
+                    AgentError::Provider(format!(
+                        "{} non-SSE JSON fallback body read timed out after 30s",
+                        self.name
+                    ))
+                })??;
                 let parsed = Self::parse_body_for_protocol(&body, proto)?;
                 if let Some(cb) = &tracked_cb
                     && !parsed.text.is_empty()

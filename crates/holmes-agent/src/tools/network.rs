@@ -2,12 +2,23 @@
 
 use super::browser_auth::{apply_auth_profile_for_url, list_auth_profile_names};
 use super::cognition::build_risk_coverage_summary_json;
-use super::{ToolContext, ToolExecutor, clip_utf8_bytes, now_ms, opt_str, opt_str_vec, req_str};
-use holmes_kernel::{ActorRole, EndpointCoverageFilter, EndpointCoverageNode, Primitive};
-use holmes_runtime::{
-    DEFAULT_TRAFFIC_SEARCH_LIMIT, DnsLookupRequest, HttpProbeRequest, MAX_HTTP_BATCH_ITEMS,
-    MAX_TRAFFIC_SEARCH_LIMIT, RuntimeBroker, RuntimeEvent, TrafficSearchQuery,
+use super::{
+    ToolContext, ToolExecutor, clip_utf8_bytes, now_ms, opt_str, opt_str_set, opt_str_vec, req_str,
+    resolve_artifact_hashes,
 };
+use holmes_kernel::{
+    ActorRole, EndpointCoverageFilter, EndpointCoverageNode, EvidenceLink, EvidenceRelation,
+    EvidenceSubject, HttpRaceMode, OperationExtractorRule, OriginProtocolExtractors, Primitive,
+};
+use holmes_runtime::{
+    DEFAULT_TRAFFIC_SEARCH_LIMIT, DnsLookupRequest, HttpCohortOptions, HttpProbeRequest,
+    MAX_CONCURRENCY_COHORT_STREAMS, MAX_TRAFFIC_SEARCH_LIMIT, MintOobCanaryRequest, RuntimeBroker,
+    RuntimeEvent, TrafficSearchQuery,
+};
+
+pub(crate) const MAX_AGENT_HTTP_BATCH_ITEMS: usize = 16;
+pub(crate) const MAX_AGENT_HTTP_BATCH_TOTAL_BYTES: usize = 16_384;
+pub(crate) const MAX_AGENT_HTTP_BATCH_SINGLE_BODY_BYTES: usize = 4_096;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -86,47 +97,111 @@ impl ToolExecutor {
                 let raw_origin = req_str(&args, "origin")?;
                 let origin = holmes_kernel::normalize_web_origin_url(&raw_origin)
                     .unwrap_or_else(|| raw_origin.trim().to_string());
-                let status_u64 = args.get("status").and_then(Value::as_u64).ok_or(
-                    "calibrate_origin_baseline requires integer `status` (e.g. 500 or 200)",
-                )?;
-                if !(100..=599).contains(&status_u64) {
-                    return Err(format!(
-                        "invalid HTTP status {status_u64} (expected 100..=599)"
-                    ));
-                }
-                let status = status_u64 as u16;
-                let body_len = args.get("body_len").and_then(Value::as_u64).unwrap_or(0);
-                let body_contains = opt_str(&args, "body_contains")
-                    .map(|s| clip_utf8_bytes(s.trim(), 256))
-                    .filter(|s| !s.is_empty());
                 let note = opt_str(&args, "note")
                     .map(|s| clip_utf8_bytes(s.trim(), 256))
                     .filter(|s| !s.is_empty());
-                let state = store
-                    .calibrate_origin_baseline(
-                        ctx.actor,
-                        &ctx.actor_id,
-                        origin.clone(),
-                        status,
-                        body_len,
-                        body_contains,
-                        note,
-                    )
-                    .map_err(|e| e.to_string())?;
+
+                let mut extractor_rules: Vec<OperationExtractorRule> = Vec::new();
+                if let Some(raw_arr) = args.get("operation_extractors").and_then(Value::as_array) {
+                    for (idx, item) in raw_arr.iter().enumerate() {
+                        let rule = parse_operation_extractor_rule_json(item)
+                            .map_err(|e| format!("invalid operation_extractors[{idx}]: {e}"))?;
+                        extractor_rules.push(rule);
+                    }
+                }
+                let code_pointer = opt_str(&args, "code_pointer")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let has_protocol_spec = !extractor_rules.is_empty() || code_pointer.is_some();
+
+                let status_opt = match args.get("status") {
+                    Some(v) if !v.is_null() => {
+                        let code = v.as_u64().ok_or(
+                            "calibrate_origin_baseline `status` must be an integer (100..=599)",
+                        )?;
+                        if !(100..=599).contains(&code) {
+                            return Err(format!("invalid HTTP status {code} (expected 100..=599)"));
+                        }
+                        Some(code as u16)
+                    }
+                    _ => None,
+                };
+
+                if status_opt.is_none() && !has_protocol_spec {
+                    return Err(
+                        "calibrate_origin_baseline requires integer `status` (e.g. 500 or 200) and/or protocol extractors (`operation_extractors` / `code_pointer`)"
+                            .into(),
+                    );
+                }
+
+                let mut latest_state = None;
+                let mut calibrated_status = None;
+                let mut calibrated_body_len = None;
+                if let Some(status) = status_opt {
+                    let body_len = args.get("body_len").and_then(Value::as_u64).unwrap_or(0);
+                    let body_contains = opt_str(&args, "body_contains")
+                        .map(|s| clip_utf8_bytes(s.trim(), 256))
+                        .filter(|s| !s.is_empty());
+                    let st = store
+                        .calibrate_origin_baseline(
+                            ctx.actor,
+                            &ctx.actor_id,
+                            origin.clone(),
+                            status,
+                            body_len,
+                            body_contains,
+                            note.clone(),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    calibrated_status = Some(status);
+                    calibrated_body_len = Some(body_len);
+                    latest_state = Some(st);
+                }
+
+                if has_protocol_spec {
+                    let cur_state = store.read_arc().map_err(|e| e.to_string())?;
+                    let mut raw_hashes = opt_str_set(&args, "evidence_hashes");
+                    if raw_hashes.is_empty() {
+                        raw_hashes = opt_str_set(&args, "artifact_hashes");
+                    }
+                    let resolved_hashes = resolve_artifact_hashes(&cur_state, raw_hashes);
+                    let spec = OriginProtocolExtractors {
+                        operation_extractors: extractor_rules,
+                        code_pointer,
+                    };
+                    let st = store
+                        .calibrate_origin_protocol(
+                            ctx.actor,
+                            &ctx.actor_id,
+                            origin.clone(),
+                            spec,
+                            resolved_hashes,
+                            note,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    latest_state = Some(st);
+                }
+
+                let state = latest_state
+                    .or_else(|| store.read_arc().ok())
+                    .ok_or_else(|| "failed to read CaseState after calibration".to_string())?;
                 let _ = self.broker.events().send(RuntimeEvent::CaseUpdated {
                     case_id: state.case_id.clone(),
                     revision: state.revision,
                 });
-                Ok((
-                    json!({
-                        "revision": state.revision,
-                        "origin": origin,
-                        "status": status,
-                        "body_len": body_len,
-                        "calibrated": true,
-                    }),
-                    None,
-                ))
+                let mut resp = json!({
+                    "revision": state.revision,
+                    "origin": origin,
+                    "calibrated": true,
+                });
+                if let Some(st_code) = calibrated_status {
+                    resp["status"] = json!(st_code);
+                    resp["body_len"] = json!(calibrated_body_len.unwrap_or(0));
+                }
+                if has_protocol_spec {
+                    resp["protocol_calibrated"] = json!(true);
+                }
+                Ok((resp, None))
             }
 
             "search_traffic" => {
@@ -168,10 +243,44 @@ impl ToolExecutor {
                     .get("requests")
                     .and_then(Value::as_array)
                     .ok_or("http_batch needs a `requests` array")?;
-                if requests.len() > MAX_HTTP_BATCH_ITEMS {
+                let raw_race_mode = opt_str(&args, "race_mode")
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "none".to_string());
+                let parsed_race_mode: Option<HttpRaceMode> = match raw_race_mode.as_str() {
+                    "none" => None,
+                    "concurrent_burst" => Some(HttpRaceMode::ConcurrentBurst),
+                    "h2_single_packet" => Some(HttpRaceMode::H2SinglePacket),
+                    "h1_last_byte" => Some(HttpRaceMode::H1LastByte),
+                    other => {
+                        return Err(format!(
+                            "unsupported http_batch `race_mode` '{other}' (expected 'none' | 'concurrent_burst' | 'h2_single_packet' | 'h1_last_byte')"
+                        ));
+                    }
+                };
+                let max_items = if parsed_race_mode.is_some() {
+                    MAX_CONCURRENCY_COHORT_STREAMS
+                } else {
+                    MAX_AGENT_HTTP_BATCH_ITEMS
+                };
+                if requests.is_empty() {
+                    return Err("http_batch `requests` array must contain at least 1 item".into());
+                }
+                if requests.len() > max_items {
                     return Err(format!(
-                        "http_batch is limited to {MAX_HTTP_BATCH_ITEMS} requests per call (got {})",
+                        "http_batch is limited to {max_items} requests per call (got {}); split into smaller batches or use crystallize_tool",
                         requests.len()
+                    ));
+                }
+                let max_total_bytes = if parsed_race_mode.is_some() {
+                    MAX_AGENT_HTTP_BATCH_TOTAL_BYTES.saturating_add(8_192)
+                } else {
+                    MAX_AGENT_HTTP_BATCH_TOTAL_BYTES
+                };
+                let serialized_len = serde_json::to_vec(&args).map(|b| b.len()).unwrap_or(0);
+                if serialized_len > max_total_bytes {
+                    return Err(format!(
+                        "http_batch arguments exceed {max_total_bytes} serialized JSON bytes (got {serialized_len} bytes); keep batches <= {max_items} requests and each body <= {MAX_AGENT_HTTP_BATCH_SINGLE_BODY_BYTES} bytes"
                     ));
                 }
                 let default_role = opt_str(&args, "auth_profile");
@@ -233,6 +342,14 @@ impl ToolExecutor {
                         Some(Value::Number(n)) => Some(n.to_string()),
                         _ => None,
                     };
+                    if let Some(ref b) = body
+                        && b.len() > MAX_AGENT_HTTP_BATCH_SINGLE_BODY_BYTES
+                    {
+                        return Err(format!(
+                            "requests[{index}].body exceeds {MAX_AGENT_HTTP_BATCH_SINGLE_BODY_BYTES} bytes (got {} bytes); use http_request or crystallize_tool for large payloads",
+                            b.len()
+                        ));
+                    }
                     let label = opt_str(request, "label");
                     let probe_req = HttpProbeRequest {
                         method: method.to_string(),
@@ -248,7 +365,8 @@ impl ToolExecutor {
                             .unwrap_or(false),
                         auth_role: role.clone(),
                     };
-                    if self.ablation.endpoint_ledger
+                    if parsed_race_mode.is_none()
+                        && self.ablation.endpoint_ledger
                         && !req_force
                         && let Some(cached) =
                             self.broker.lookup_exact_wire_dedup(ctx.actor, &probe_req)
@@ -270,6 +388,8 @@ impl ToolExecutor {
                                 body_len: cached.body_len,
                                 artifact_hash: Some(cached.artifact_hash),
                                 execution_id: Some(cached.execution_id),
+                                body_preview: None,
+                                redirect_location: None,
                                 error: None,
                             },
                             true,
@@ -278,6 +398,66 @@ impl ToolExecutor {
                     }
                     live_indices.push(index);
                     items.push((label, probe_req));
+                }
+
+                if let Some(race_mode) = parsed_race_mode {
+                    let repeat = match args.get("repeat") {
+                        Some(v) if !v.is_null() => {
+                            let r = v
+                                .as_u64()
+                                .ok_or("http_batch `repeat` must be an integer in 2..=20")?;
+                            if !(2..=20).contains(&r) {
+                                return Err(format!(
+                                    "http_batch `repeat` must be in 2..=20 (got {r})"
+                                ));
+                            }
+                            r as usize
+                        }
+                        _ => {
+                            if items.len() == 1 {
+                                8
+                            } else {
+                                1
+                            }
+                        }
+                    };
+                    let settle_ms = match args.get("settle_ms") {
+                        Some(v) if !v.is_null() => {
+                            let ms = v
+                                .as_u64()
+                                .ok_or("http_batch `settle_ms` must be an integer in 10..=250")?;
+                            if !(10..=250).contains(&ms) {
+                                return Err(format!(
+                                    "http_batch `settle_ms` must be in 10..=250 (got {ms})"
+                                ));
+                            }
+                            ms
+                        }
+                        _ => 50,
+                    };
+                    let cohort = self
+                        .broker
+                        .http_concurrency_cohort(
+                            ctx.actor,
+                            &ctx.actor_id,
+                            items,
+                            HttpCohortOptions {
+                                mode: race_mode,
+                                repeat,
+                                settle_ms,
+                                fail_warmup_at_index: None,
+                            },
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let extra_secrets =
+                        holmes_kernel::harvest_case_vault_secret_literals(store.directory(), 8);
+                    let payload = format_compact_concurrency_cohort_json(
+                        &raw_race_mode,
+                        &cohort,
+                        &extra_secrets,
+                    );
+                    return Ok((payload, None));
                 }
                 let dedup_cached_count = cached_outcomes.len();
                 let (sent_count, stopped_early, duration_ms, merged_outcomes) = if items.is_empty()
@@ -353,6 +533,9 @@ impl ToolExecutor {
                             // A 12-char prefix resolves through `artifact:<prefix>` lookups.
                             row["artifact"] = json!(&hash[..12]);
                         }
+                        if let Some(loc) = &outcome.redirect_location {
+                            row["location"] = json!(loc);
+                        }
                         let is_uniform_fault = outcome.status.is_some_and(|status| {
                             post_batch_state.as_ref().is_some_and(|st| {
                                 holmes_kernel::normalize_web_origin_url(&outcome.url).is_some_and(
@@ -381,15 +564,26 @@ impl ToolExecutor {
                                     | holmes_kernel::EndpointSignal::Denied
                                     | holmes_kernel::EndpointSignal::NeedsApproval
                             )
-                            && let Some(hash) = &outcome.artifact_hash
-                            && let Some(preview) = build_http_batch_untrusted_preview(
-                                store,
-                                hash,
-                                preview_bytes,
-                                &extra_secrets,
-                            )
                         {
-                            row["untrusted_preview"] = json!(preview);
+                            let cap_chars = preview_bytes.min(200);
+                            let inline_prev = outcome
+                                .body_preview
+                                .as_deref()
+                                .and_then(|raw| sanitize_batch_preview_str(raw, cap_chars, &extra_secrets))
+                                .or_else(|| {
+                                    outcome.artifact_hash.as_deref().and_then(|hash| {
+                                        build_http_batch_untrusted_preview(
+                                            store,
+                                            hash,
+                                            preview_bytes,
+                                            &extra_secrets,
+                                        )
+                                        .map(|s| s.chars().take(200).collect::<String>())
+                                    })
+                                });
+                            if let Some(preview) = inline_prev {
+                                row["untrusted_preview"] = json!(preview);
+                            }
                         }
                         if let Some(error) = &outcome.error {
                             row["error"] = json!(error.chars().take(160).collect::<String>());
@@ -583,6 +777,121 @@ impl ToolExecutor {
                 }
                 Ok((out_val, None))
             }
+            "http_workflow" => {
+                let resume_id = opt_str(&args, "resume_from_execution_id");
+                let spec: holmes_kernel::WirePlanSpec = if let Some(spec_val) =
+                    args.get("spec").or_else(|| args.get("plan"))
+                    && !spec_val.is_null()
+                {
+                    serde_json::from_value(spec_val.clone())
+                        .map_err(|e| format!("invalid `WirePlanSpec` in `http_workflow`: {e}"))?
+                } else if args.get("steps").is_some() {
+                    serde_json::from_value(args.clone()).map_err(|e| {
+                        format!("invalid inline `WirePlanSpec` in `http_workflow`: {e}")
+                    })?
+                } else if let Some(pid) = opt_str(&args, "plan_id") {
+                    let st = store.read_arc().map_err(|e| e.to_string())?;
+                    st.crystallized_wire_plans.get(&pid).cloned().ok_or_else(|| {
+                        format!(
+                            "http_workflow `plan_id` '{pid}' not found in `CaseState.crystallized_wire_plans` (pass `spec` inline or call `crystallize_wire_plan` first)"
+                        )
+                    })?
+                } else {
+                    return Err(
+                        "http_workflow requires either `spec` (a `WirePlanSpec` object) or `plan_id` (an existing crystallized wire plan)".into(),
+                    );
+                };
+                let run = self
+                    .broker
+                    .execute_wire_plan(
+                        ctx.actor,
+                        &ctx.actor_id,
+                        ctx.active_intent_id.clone(),
+                        spec,
+                        resume_id.as_deref(),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok((run.folded_summary, None))
+            }
+
+            "crystallize_wire_plan" => {
+                let plan_id = opt_str(&args, "plan_id");
+                let execution_ids: Vec<String> = args
+                    .get("execution_ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let eff_attempt = self
+                    .broker
+                    .resolve_effective_attempt_id(ctx.active_intent_id.as_deref());
+                let (plan, source_ids) = self
+                    .broker
+                    .crystallize_wire_plan_from_executions(
+                        ctx.actor,
+                        &ctx.actor_id,
+                        plan_id,
+                        &execution_ids,
+                        eff_attempt.as_deref(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                Ok((
+                    json!({
+                        "crystallized": true,
+                        "plan_id": plan.plan_id,
+                        "spec_hash": plan.canonical_spec_hash(),
+                        "step_count": plan.steps.len(),
+                        "source_execution_ids": source_ids,
+                        "spec": plan,
+                    }),
+                    None,
+                ))
+            }
+
+            "run_differential_experiment" => {
+                let exp_val = args
+                    .get("experiment")
+                    .cloned()
+                    .unwrap_or_else(|| args.clone());
+                let experiment: holmes_kernel::DifferentialExperiment =
+                    serde_json::from_value(exp_val).map_err(|e| {
+                        format!(
+                            "invalid `DifferentialExperiment` in `run_differential_experiment`: {e}"
+                        )
+                    })?;
+                let (record, run) = self
+                    .broker
+                    .execute_differential_experiment(
+                        ctx.actor,
+                        &ctx.actor_id,
+                        ctx.active_intent_id.clone(),
+                        experiment,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok((
+                    json!({
+                        "differential_experiment_id": record.id,
+                        "hypothesis_id": record.experiment.hypothesis_id,
+                        "competing_hypothesis_ids": record.experiment.competing_hypothesis_ids,
+                        "verdict": record.verdict,
+                        "summary": record.summary,
+                        "wire_plan_execution_id": record.wire_plan_execution_id,
+                        "baseline_artifact_hash": record.baseline_artifact_hash,
+                        "perturbation_artifact_hash": record.perturbation_artifact_hash,
+                        "readback_artifact_hash": record.readback_artifact_hash,
+                        "wire_plan_summary": run.folded_summary,
+                    }),
+                    None,
+                ))
+            }
+
             other => Err(format!("unknown tool '{other}'")),
         }
     }
@@ -723,6 +1032,7 @@ pub(super) async fn execute_auth_diff_probe(
     }
 
     let mut matrix = Vec::new();
+    let mut captured_wire: Vec<(String, u16, bool, String, String)> = Vec::new();
     for prof in &profiles {
         let mut h = base_headers.clone();
         apply_auth_profile_for_url(broker, prof, &url, &mut h)?;
@@ -750,6 +1060,13 @@ pub(super) async fn execute_auth_diff_probe(
             .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
             .map(|(_, v)| v.clone())
             .unwrap_or_default();
+        captured_wire.push((
+            prof.clone(),
+            res.status,
+            res.soft_404_hint.is_some(),
+            res.execution_id.clone(),
+            res.artifact_hash.clone(),
+        ));
         matrix.push(json!({
             "profile": prof,
             "status": res.status,
@@ -761,6 +1078,86 @@ pub(super) async fn execute_auth_diff_probe(
             "body_snippet": res.body_preview.chars().take(280).collect::<String>(),
             "artifact_hash": res.artifact_hash,
         }));
+    }
+
+    if captured_wire.len() >= 2
+        && let Ok(cur_state) = broker.store().read_arc()
+    {
+        let attempt_id = holmes_runtime::current_active_attempt_id()
+            .or_else(|| {
+                ctx.active_intent_id
+                    .as_deref()
+                    .and_then(|iid| cur_state.intents.get(iid))
+                    .and_then(|i| i.active_attempt_id.clone())
+            })
+            .unwrap_or_else(|| "att-auth-diff".to_string());
+        let cell_key = cur_state
+            .resolve_observation_by_artifact(&captured_wire[0].4)
+            .map(|obs| {
+                clip_utf8_bytes(
+                    &format!(
+                        "{} {}{} [{}]::idor_bac",
+                        obs.method,
+                        obs.origin,
+                        obs.path_template,
+                        obs.effective_operation()
+                    ),
+                    384,
+                )
+            })
+            .unwrap_or_else(|| {
+                clip_utf8_bytes(
+                    &format!("{} {}::idor_bac", method.trim().to_ascii_uppercase(), url),
+                    384,
+                )
+            });
+        let subject = EvidenceSubject::CoverageCell { key: cell_key };
+        let is_anon_role = |p: &str| -> bool {
+            let t = p.trim();
+            t.is_empty()
+                || t.eq_ignore_ascii_case("none")
+                || t.eq_ignore_ascii_case("unauth")
+                || t.eq_ignore_ascii_case("anonymous")
+        };
+        let owner_idx = captured_wire
+            .iter()
+            .position(|(p, st, soft404, _, _)| {
+                !is_anon_role(p) && (200..300).contains(st) && !soft404
+            })
+            .or_else(|| {
+                captured_wire
+                    .iter()
+                    .position(|(p, _, _, _, _)| !is_anon_role(p))
+            });
+        let mut links = Vec::with_capacity(captured_wire.len());
+        for (idx, (prof, status, _, exec_id, art_hash)) in captured_wire.iter().enumerate() {
+            if exec_id.is_empty() || art_hash.len() != 64 {
+                continue;
+            }
+            let relation = if is_anon_role(prof) {
+                EvidenceRelation::Anonymous
+            } else if Some(idx) == owner_idx {
+                EvidenceRelation::OwnerBaseline
+            } else {
+                EvidenceRelation::Attacker
+            };
+            links.push(EvidenceLink {
+                attempt_id: attempt_id.clone(),
+                execution_id: exec_id.clone(),
+                artifact_hash: art_hash.clone(),
+                relation,
+                subject: subject.clone(),
+                note: Some(clip_utf8_bytes(
+                    &format!("auth_diff_probe role='{prof}' status={status}"),
+                    256,
+                )),
+            });
+        }
+        if !links.is_empty() {
+            let _ = broker
+                .store()
+                .link_evidence(ctx.actor, &ctx.actor_id, links);
+        }
     }
 
     let mut alerts = Vec::new();
@@ -863,7 +1260,67 @@ pub(super) async fn execute_oob_probe(
 
     let action = req_str(args, "action")?;
     match action.as_str() {
-        "start_local" => {
+        "start_local" | "mint_canary" => {
+            if let Some(daemon) = broker.oob_daemon() {
+                let cur_state = broker.store().read_arc().map_err(|e| e.to_string())?;
+                daemon.register_case_store(&cur_state.case_id, broker.store().clone());
+                let sink_url = opt_str(args, "sink_url")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let sink_method = opt_str(args, "sink_method")
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .filter(|s| !s.is_empty());
+                let sink_param = opt_str(args, "sink_param")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let target_surface = sink_url.as_ref().map(|u| {
+                    let m_prefix = sink_method
+                        .as_deref()
+                        .map(|m| format!("{m} "))
+                        .unwrap_or_default();
+                    let p_suffix = sink_param
+                        .as_deref()
+                        .map(|p| format!(" [param:{p}]"))
+                        .unwrap_or_default();
+                    clip_utf8_bytes(&format!("{m_prefix}{u}{p_suffix}"), 240)
+                });
+                let ttl_secs = args.get("ttl_secs").and_then(Value::as_u64);
+                let canary = daemon
+                    .mint_canary(MintOobCanaryRequest {
+                        case_id: cur_state.case_id.clone(),
+                        actor: ctx.actor,
+                        actor_id: ctx.actor_id.clone(),
+                        intent_id: ctx.active_intent_id.clone(),
+                        hypothesis_id: opt_str(args, "hypothesis_id"),
+                        finding_id: opt_str(args, "finding_id"),
+                        target_surface,
+                        ttl_secs,
+                    })
+                    .map_err(|e| e.to_string())?;
+                let port = daemon.port();
+                let callback_url = daemon.callback_url_for(&canary.token, "");
+                let loopback_url = format!("http://127.0.0.1:{port}/{}", canary.token);
+                let docker_host_url =
+                    format!("http://host.docker.internal:{port}/{}", canary.token);
+                let lan_url =
+                    detect_local_lan_ip().map(|ip| format!("http://{ip}:{port}/{}", canary.token));
+                return Ok(json!({
+                    "token": canary.token,
+                    "port": port,
+                    "callback_url": callback_url,
+                    "js_callback_url": daemon.callback_url_for(&canary.token, ".js"),
+                    "gif_callback_url": daemon.callback_url_for(&canary.token, ".gif"),
+                    "loopback_url": loopback_url,
+                    "docker_host_url": docker_host_url,
+                    "lan_url": lan_url,
+                    "attempt_id": canary.attempt_id,
+                    "expires_at_ms": canary.expires_at_ms,
+                    "ttl_secs": ttl_secs.unwrap_or(holmes_runtime::OOB_DEFAULT_TTL_SECS),
+                    "persistent_daemon": true,
+                    "usage": "Inject `callback_url` (or `.js`/`.gif` variant, or `docker_host_url`/`lan_url` for container/LAN targets) via a gated target request, then call `oob_probe(action=\"poll_local\", token=...)` or submit `propose_finding(..., verification={ kind: \"async_oob\", token, trigger_spec })`.",
+                }));
+            }
+
             let allow_lan = args
                 .get("allow_lan")
                 .and_then(Value::as_bool)
@@ -1015,6 +1472,23 @@ pub(super) async fn execute_oob_probe(
 
         "poll_local" => {
             let token = req_str(args, "token")?;
+            if let Ok(st) = broker.store().read_arc()
+                && let Some(canary) = st.oob_canaries.get(&token)
+            {
+                let cb_url = broker
+                    .oob_daemon()
+                    .map(|d| d.callback_url_for(&canary.token, ""))
+                    .unwrap_or_else(|| format!("oob://{}", canary.token));
+                return Ok(json!({
+                    "token": canary.token,
+                    "callback_url": cb_url,
+                    "attempt_id": canary.attempt_id,
+                    "expires_at_ms": canary.expires_at_ms,
+                    "hit_count": canary.hits.len(),
+                    "hits": canary.hits,
+                    "persistent_daemon": broker.oob_daemon().is_some(),
+                }));
+            }
             let entry = oob_registry()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1061,9 +1535,202 @@ pub(super) async fn execute_oob_probe(
         }
 
         other => Err(format!(
-            "unsupported oob_probe action '{other}' (expected start_local | poll_local | poll_external)"
+            "unsupported oob_probe action '{other}' (expected start_local | mint_canary | poll_local | poll_external)"
         )),
     }
+}
+
+fn parse_operation_extractor_rule_json(
+    raw: &Value,
+) -> std::result::Result<OperationExtractorRule, String> {
+    if let Ok(direct) = serde_json::from_value::<OperationExtractorRule>(raw.clone()) {
+        direct.validate().map_err(|e| e.to_string())?;
+        return Ok(direct);
+    }
+    let Some(obj) = raw.as_object() else {
+        return Err("extractor rule must be a JSON object".into());
+    };
+    let kind_lc = obj
+        .get("kind")
+        .or_else(|| obj.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let rule = match kind_lc.as_str() {
+        "header" => {
+            let name = obj
+                .get("name")
+                .or_else(|| obj.get("header"))
+                .and_then(Value::as_str)
+                .ok_or("header extractor requires `name`")?;
+            OperationExtractorRule::Header {
+                name: name.trim().to_string(),
+            }
+        }
+        "query_param" | "query" | "param" => {
+            let name = obj
+                .get("name")
+                .or_else(|| obj.get("param"))
+                .or_else(|| obj.get("query_param"))
+                .and_then(Value::as_str)
+                .ok_or("query_param extractor requires `name`")?;
+            OperationExtractorRule::QueryParam {
+                name: name.trim().to_string(),
+            }
+        }
+        "json_pointer" | "body_json_pointer" | "json" | "pointer" => {
+            let ptr = obj
+                .get("pointer")
+                .or_else(|| obj.get("json_pointer"))
+                .or_else(|| obj.get("path"))
+                .and_then(Value::as_str)
+                .ok_or("json_pointer extractor requires `pointer`")?;
+            OperationExtractorRule::JsonPointer {
+                pointer: ptr.trim().to_string(),
+            }
+        }
+        other => {
+            return Err(format!(
+                "unsupported extractor kind '{other}' (expected 'header' | 'query_param' | 'json_pointer')"
+            ));
+        }
+    };
+    rule.validate().map_err(|e| e.to_string())?;
+    Ok(rule)
+}
+
+fn format_compact_concurrency_cohort_json(
+    race_mode: &str,
+    cohort: &holmes_runtime::HttpCohortResponse,
+    extra_secrets: &[String],
+) -> Value {
+    struct ClusterAcc {
+        status: Option<u16>,
+        signal: holmes_kernel::EndpointSignal,
+        body_len: usize,
+        count: usize,
+        indices: Vec<usize>,
+        sample_artifact: Option<String>,
+        sample_preview: Option<String>,
+        sample_error: Option<String>,
+    }
+
+    let mut cluster_order: Vec<(Option<u16>, String, usize, String)> = Vec::new();
+    let mut clusters_map: std::collections::HashMap<
+        (Option<u16>, String, usize, String),
+        ClusterAcc,
+    > = std::collections::HashMap::new();
+    let mut streams: Vec<Value> = Vec::with_capacity(cohort.batch.outcomes.len());
+
+    for out in &cohort.batch.outcomes {
+        let short_art = out
+            .artifact_hash
+            .as_deref()
+            .map(|h| h[..h.len().min(12)].to_string());
+        let clean_prev = out
+            .body_preview
+            .as_deref()
+            .and_then(|raw| sanitize_batch_preview_str(raw, 96, extra_secrets));
+        let clean_err = out
+            .error
+            .as_deref()
+            .map(|e| e.chars().take(96).collect::<String>());
+        let discr = clean_err
+            .clone()
+            .or_else(|| clean_prev.as_deref().map(|p| p.chars().take(40).collect()))
+            .unwrap_or_default();
+        let key = (out.status, format!("{:?}", out.signal), out.body_len, discr);
+        let acc = clusters_map.entry(key.clone()).or_insert_with(|| {
+            cluster_order.push(key);
+            ClusterAcc {
+                status: out.status,
+                signal: out.signal,
+                body_len: out.body_len,
+                count: 0,
+                indices: Vec::new(),
+                sample_artifact: short_art.clone(),
+                sample_preview: clean_prev,
+                sample_error: clean_err.clone(),
+            }
+        });
+        acc.count += 1;
+        acc.indices.push(out.index);
+        if acc.sample_artifact.is_none() {
+            acc.sample_artifact = short_art.clone();
+        }
+
+        let mut row = json!({
+            "#": out.index,
+            "status": out.status,
+            "len": out.body_len,
+        });
+        if let Some(ref lbl) = out.label {
+            row["label"] = json!(clip_utf8_bytes(lbl, 32));
+        }
+        if let Some(ref art) = short_art {
+            row["artifact"] = json!(art);
+        }
+        if let Some(ref err) = clean_err {
+            row["error"] = json!(clip_utf8_bytes(err, 72));
+        }
+        streams.push(row);
+    }
+
+    let clusters: Vec<Value> = cluster_order
+        .into_iter()
+        .take(10)
+        .filter_map(|k| clusters_map.remove(&k))
+        .map(|c| {
+            let mut obj = json!({
+                "status": c.status,
+                "signal": c.signal,
+                "len": c.body_len,
+                "count": c.count,
+                "streams": c.indices,
+            });
+            if let Some(art) = c.sample_artifact {
+                obj["sample_artifact"] = json!(art);
+            }
+            if let Some(prev) = c.sample_preview {
+                obj["sample_preview"] = json!(prev);
+            }
+            if let Some(err) = c.sample_error {
+                obj["sample_error"] = json!(err);
+            }
+            obj
+        })
+        .collect();
+
+    let mut payload = json!({
+        "race_mode": race_mode,
+        "sent": cohort.batch.sent,
+        "duration_ms": cohort.batch.duration_ms,
+        "telemetry": {
+            "coordination_mode": cohort.telemetry.coordination_mode,
+            "stream_count": cohort.telemetry.stream_count,
+            "local_write_spread_us": cohort.telemetry.local_write_spread_us,
+            "response_spread_ms": cohort.telemetry.response_spread_ms,
+            "status_histogram": cohort.telemetry.status_histogram,
+        },
+        "clusters": clusters,
+        "results": streams,
+        "note": "Client-coordinated cohort (`local_write_spread_us` measures client dispatch window only; verify persistent server-side state via readback before proposing a race finding).",
+    });
+
+    if serde_json::to_string(&payload)
+        .map(|s| s.len())
+        .unwrap_or(0)
+        >= 4_400
+        && let Some(arr) = payload.get_mut("clusters").and_then(Value::as_array_mut)
+    {
+        for item in arr {
+            if let Some(m) = item.as_object_mut() {
+                m.remove("sample_preview");
+            }
+        }
+    }
+    payload
 }
 
 pub(super) fn detect_local_lan_ip() -> Option<String> {
@@ -1071,6 +1738,24 @@ pub(super) fn detect_local_lan_ip() -> Option<String> {
     sock.connect("8.8.8.8:80").ok()?;
     let ip = sock.local_addr().ok()?.ip();
     (!ip.is_loopback() && !ip.is_unspecified()).then(|| ip.to_string())
+}
+
+pub(super) fn sanitize_batch_preview_str(
+    raw: &str,
+    max_chars: usize,
+    extra_secrets: &[String],
+) -> Option<String> {
+    if max_chars == 0 || raw.trim().is_empty() || raw.starts_with("[BINARY RESPONSE") {
+        return None;
+    }
+    let sanitized = holmes_kernel::strip_ansi_and_control_chars(raw);
+    let neutralized = holmes_kernel::neutralize_recon_control_markers(&sanitized);
+    let redacted = holmes_kernel::redact_with_extra_secrets(&neutralized, extra_secrets);
+    let trimmed = redacted.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(max_chars.min(200)).collect())
 }
 
 pub(super) fn build_http_batch_untrusted_preview(

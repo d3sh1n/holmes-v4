@@ -1,5 +1,7 @@
 //! Holmes v4 async `axum` backend, single-binary embedded SPA, and Case mission manager.
 
+#![forbid(clippy::disallowed_methods)]
+
 pub mod auth;
 pub mod report;
 pub mod routes;
@@ -22,10 +24,13 @@ use holmes_kernel::{
     EstateGraphStore, MAX_TEXT_BYTES, MindPalaceStore, UpstreamProxyConfig,
     derive_program_seed_from_case,
 };
-use holmes_runtime::{ApprovalHub, RuntimeBroker, RuntimeEvent, SharedGlobalProxy};
+use holmes_runtime::{
+    ApprovalHub, AsyncOobWakeupHook, PersistentOobConfig, PersistentOobDaemon, RuntimeBroker,
+    RuntimeEvent, SharedGlobalProxy,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, OnceCell, broadcast};
 
 pub const VERSION: &str = "4.0.0";
 
@@ -79,6 +84,7 @@ pub struct AppState {
     pub mcp_registry: McpRegistry,
     pub estate_graph: Arc<dyn EstateGraphStore>,
     pub global_proxy: SharedGlobalProxy,
+    pub oob_daemon: Arc<OnceCell<Arc<PersistentOobDaemon>>>,
 }
 
 impl AppState {
@@ -120,9 +126,16 @@ impl AppState {
             mcp_registry: McpRegistry::new(),
             estate_graph,
             global_proxy: Arc::new(std::sync::RwLock::new(global_proxy_cfg)),
+            oob_daemon: Arc::new(OnceCell::new()),
         };
         let _ = state.evolution_store().ensure_seeded();
         state.sync_programs_and_migrate_orphans();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let st_bg = state.clone();
+            handle.spawn(async move {
+                let _ = st_bg.ensure_oob_daemon().await;
+            });
+        }
         Ok(state)
     }
 
@@ -159,6 +172,88 @@ impl AppState {
 
     pub fn estate_dir(&self) -> PathBuf {
         self.root_dir.join("platform/estate")
+    }
+
+    pub fn oob_dir(&self) -> PathBuf {
+        self.root_dir.join("platform/oob")
+    }
+
+    /// Start (or return) the platform-wide `PersistentOobDaemon` under `<root>/platform/oob`
+    /// (`require_exact_port: false` so concurrent test `AppState` instances never collide on ports)
+    /// and wire its `AsyncOobWakeupHook` to wake `CaseOperationalState::Active` cases (`14.4`).
+    pub async fn ensure_oob_daemon(&self) -> Option<Arc<PersistentOobDaemon>> {
+        let app_clone = self.clone();
+        self.oob_daemon
+            .get_or_try_init(|| async move {
+                let mut cfg = PersistentOobConfig::new(app_clone.oob_dir());
+                cfg.require_exact_port = false;
+                if let Ok(pub_url) = std::env::var("HOLMES_OOB_PUBLIC_URL")
+                    && !pub_url.trim().is_empty()
+                {
+                    cfg.oob_public_url = Some(pub_url);
+                }
+                let daemon = PersistentOobDaemon::start(cfg).await?;
+                for (cid, dir) in app_clone.list_case_dirs() {
+                    daemon.register_case_store(&cid, CaseStore::new(dir));
+                }
+                let app_for_hook = app_clone.clone();
+                let hook: AsyncOobWakeupHook = Arc::new(move |notif| {
+                    let app = app_for_hook.clone();
+                    Box::pin(async move {
+                        let Some(dir) = app.case_dir(&notif.case_id) else {
+                            return;
+                        };
+                        let Ok(st) = CaseStore::new(&dir).read_arc() else {
+                            return;
+                        };
+                        if st.operational_state != holmes_kernel::CaseOperationalState::Active {
+                            return;
+                        }
+                        let existing_oob = app.oob_daemon.get().cloned();
+                        if let Some(broker) = app
+                            .ensure_live_broker_with_oob(&notif.case_id, existing_oob)
+                            .await
+                        {
+                            let ready_fids = holmes_agent::graph::nodes::verifier::collect_ready_oob_wakeup_finding_ids(
+                                &broker,
+                                &notif.token,
+                                notif.finding_id.as_deref(),
+                            );
+                            let live_mission = {
+                                let guard = app.live_cases.lock().await;
+                                guard
+                                    .get(&notif.case_id)
+                                    .and_then(|lc| lc.mission.clone())
+                                    .filter(|m| !m.is_stopped())
+                            };
+                            for fid in ready_fids {
+                                let dispatched_to_reactor = live_mission
+                                    .as_ref()
+                                    .is_some_and(|handle| handle.wake_oob_verification(fid.clone()));
+                                if !dispatched_to_reactor {
+                                    holmes_agent::graph::nodes::verifier::run_standalone_oob_verification(
+                                        broker.clone(),
+                                        None,
+                                        fid,
+                                    )
+                                    .await;
+                                }
+                            }
+                            if let Ok(post_st) = broker.store().read_arc() {
+                                let _ = broker.events().send(RuntimeEvent::CaseUpdated {
+                                    case_id: post_st.case_id.clone(),
+                                    revision: post_st.revision,
+                                });
+                            }
+                        }
+                    })
+                });
+                daemon.set_async_wakeup_hook(Some(hook));
+                Ok::<_, holmes_runtime::RuntimeError>(daemon)
+            })
+            .await
+            .ok()
+            .cloned()
     }
 
     pub fn estate_graph(&self) -> Arc<dyn EstateGraphStore> {
@@ -226,13 +321,23 @@ impl AppState {
             let pid = match &st.program_id {
                 Some(existing_pid) => existing_pid.clone(),
                 None => {
-                    let (derived_id, _) = derive_program_seed_from_case(&st);
+                    let (derived_id, derived_name) = if st.policy.isolate_case_scope {
+                        let (_, dname) = derive_program_seed_from_case(&st);
+                        (
+                            holmes_kernel::derive_isolated_program_id(&st.case_id),
+                            Some(dname),
+                        )
+                    } else {
+                        let (did, _) = derive_program_seed_from_case(&st);
+                        (did, None)
+                    };
                     let focus: Vec<String> = st.targets.keys().cloned().collect();
+                    let ledger_pname = derived_name.as_deref().and_then(program_name_for_ledger);
                     if let Ok(updated) = store.link_program(
                         ActorRole::Runtime,
                         "program-migrator",
                         &derived_id,
-                        None,
+                        ledger_pname,
                         focus,
                     ) {
                         st = updated;
@@ -240,16 +345,24 @@ impl AppState {
                     derived_id
                 }
             };
-            let _ = pstore.sync_from_case(&pid, &st);
-            let _ = self.estate_graph.sync_case_state(&pid, &st);
+            let is_own_solo = holmes_kernel::is_dedicated_isolated_program_id(&pid, &st.case_id);
+            if !st.policy.isolate_case_scope || is_own_solo {
+                let _ = pstore.sync_from_case(&pid, &st);
+            }
+            if !st.policy.isolate_case_scope
+                && !holmes_kernel::is_dedicated_isolated_program_prefix(&pid)
+            {
+                let _ = self.estate_graph.sync_case_state(&pid, &st);
+            }
             if let Ok(program) = pstore.load(&pid) {
                 Self::record_program_name(&dir, &st, &program);
             }
             // Migrate any legacy cleartext `workspace/auth_profiles.json` into `<case_dir>/vault/`
-            // first, then non-destructively merge real Case vault profiles upward into Program
-            // shared vault (`#4`, `#95` Step 1).
+            // first; only merge real Case vault profiles upward into Program shared vault when
+            // the Case is NOT isolated on a shared parent AssetProgram (`A6`).
             let _ = holmes_runtime::ensure_case_vault_synced(&store);
-            if let Some(raw) = holmes_runtime::read_vault_file_raw(&dir)
+            if (!st.policy.isolate_case_scope || is_own_solo)
+                && let Some(raw) = holmes_runtime::read_vault_file_raw(&dir)
                 && !raw.trim().is_empty()
             {
                 let existing_prog_auth = pstore.read_shared_file(&pid, "auth_profiles.json");
@@ -264,6 +377,9 @@ impl AppState {
         let now_ms = holmes_kernel::unix_millis();
         if let Ok(programs) = pstore.list() {
             for prog in &programs {
+                if holmes_kernel::is_dedicated_isolated_program_prefix(&prog.id) {
+                    continue;
+                }
                 let _ = self.estate_graph.import_legacy_program_and_palace(
                     prog,
                     Some(&mp_store),
@@ -300,11 +416,26 @@ impl AppState {
 
     /// Return (or initialize) the live `RuntimeBroker` for an existing Case.
     pub async fn ensure_live_broker(&self, case_id: &str) -> Option<RuntimeBroker> {
+        let oob = self.ensure_oob_daemon().await;
+        self.ensure_live_broker_with_oob(case_id, oob).await
+    }
+
+    async fn ensure_live_broker_with_oob(
+        &self,
+        case_id: &str,
+        oob: Option<Arc<PersistentOobDaemon>>,
+    ) -> Option<RuntimeBroker> {
         let dir = self.case_dir(case_id)?;
         let mut guard = self.live_cases.lock().await;
         if let Some(live) = guard.get(case_id) {
             if live.broker.estate_graph().is_none() {
                 live.broker.set_estate_graph(Some(self.estate_graph()));
+            }
+            if let Some(ref daemon) = oob {
+                if live.broker.oob_daemon().is_none() {
+                    live.broker.set_oob_daemon(Some(Arc::clone(daemon)));
+                }
+                daemon.register_case_store(case_id, live.broker.store().clone());
             }
             live.broker.set_global_proxy_handle(self.global_proxy());
             return Some(live.broker.clone());
@@ -314,6 +445,10 @@ impl AppState {
         let broker = RuntimeBroker::new(store, ApprovalHub::new(), tx).ok()?;
         broker.set_evolution_store(Some(self.evolution_store()));
         broker.set_estate_graph(Some(self.estate_graph()));
+        if let Some(ref daemon) = oob {
+            broker.set_oob_daemon(Some(Arc::clone(daemon)));
+            daemon.register_case_store(case_id, broker.store().clone());
+        }
         broker.set_global_proxy_handle(self.global_proxy());
         guard.insert(
             case_id.to_string(),
@@ -340,6 +475,7 @@ impl AppState {
 
     /// Inspect native Rust CDP browser runtime readiness + reconnect persisted MCP servers on startup.
     pub async fn reconnect_saved_mcp_servers(&self) {
+        let _ = self.ensure_oob_daemon().await;
         let opt_out_env = std::env::var("HOLMES_DISABLE_BUNDLED_BROWSER")
             .ok()
             .is_some_and(|v| {

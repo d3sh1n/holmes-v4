@@ -51,6 +51,7 @@ pub enum CaseExecutionPhase {
     Active,
     BlockedOnPrerequisites,
     Stalled,
+    WaitingAsyncOob,
     NeedsOperatorReview,
     Completed,
     Paused,
@@ -110,6 +111,8 @@ pub enum TargetSpec {
         path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         commit: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bound_web_origin: Option<String>,
     },
     /// Binary, mobile package, firmware image, or PCAP mounted into the sandbox.
     BinaryFile {
@@ -174,6 +177,16 @@ impl TargetSpec {
                 | Self::WebOrigin { .. }
                 | Self::HostPort { .. }
                 | Self::Cidr { .. }
+        )
+    }
+
+    /// True ONLY for broad multi-asset estate scopes (`Organization` or `DomainWildcard`),
+    /// whereas concrete single-point targets (`WebOrigin`, `HostPort`, `Cidr`, `RepoPath`,
+    /// `BinaryFile`, `ContainerLab`) return `false` (`v4.4 A6`).
+    pub fn is_broad_estate_target(&self) -> bool {
+        matches!(
+            self,
+            Self::Organization { .. } | Self::DomainWildcard { .. }
         )
     }
 
@@ -391,6 +404,19 @@ impl TargetSpec {
                     protocol: protocol.clone(),
                 }
             }
+            Self::RepoPath {
+                id,
+                path,
+                commit,
+                bound_web_origin,
+            } => Self::RepoPath {
+                id: id.clone(),
+                path: path.clone(),
+                commit: commit.clone(),
+                bound_web_origin: bound_web_origin
+                    .as_deref()
+                    .and_then(normalize_web_origin_url),
+            },
             other => other.clone(),
         }
     }
@@ -525,11 +551,22 @@ impl TargetSpec {
                     ensure(n.len() <= MAX_SUMMARY_BYTES, "target notes exceed limit")?;
                 }
             }
-            Self::RepoPath { id, path, commit } => {
+            Self::RepoPath {
+                id,
+                path,
+                commit,
+                bound_web_origin,
+            } => {
                 ensure(valid_id(id), "repo target id is invalid")?;
                 ensure(valid_text(path, 1024), "repo target path is invalid")?;
                 if let Some(c) = commit {
                     ensure(valid_text(c, 128), "repo commit reference is invalid")?;
+                }
+                if let Some(bwo) = bound_web_origin {
+                    ensure(
+                        normalize_web_origin_url(bwo).is_some(),
+                        "repo target bound_web_origin must be a valid bare http(s)://host[:port] origin",
+                    )?;
                 }
             }
             Self::BinaryFile {

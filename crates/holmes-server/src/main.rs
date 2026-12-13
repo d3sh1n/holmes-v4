@@ -378,6 +378,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut goals: Vec<String> = Vec::new();
             let mut program_id: Option<String> = None;
             let mut cli_ignore_risk: Option<bool> = None;
+            let mut cli_isolate_scope: Option<bool> = None;
             let mut i = 0usize;
             while i < rest.len() {
                 match rest[i].as_str() {
@@ -387,6 +388,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     "--ignore-risk" => {
                         cli_ignore_risk = Some(true);
+                    }
+                    "--isolate-scope" => {
+                        cli_isolate_scope = Some(true);
+                    }
+                    "--shared-scope" | "--shared-program-scope" => {
+                        cli_isolate_scope = Some(false);
                     }
                     "--org" => {
                         i += 1;
@@ -471,6 +478,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             id: format!("repo-{}", targets.len() + 1),
                             path,
                             commit: None,
+                            bound_web_origin: None,
                         });
                     }
                     "--goal" => {
@@ -513,8 +521,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             let store = CaseStore::new(&case_dir);
+            targets = holmes_kernel::expand_target_specs(targets)?;
             let mut policy = BoundaryPolicy::default();
             let mut resolved_prog_name: Option<String> = None;
+            let effective_isolate = if program_id.is_some() {
+                cli_isolate_scope.unwrap_or(false)
+            } else {
+                cli_isolate_scope
+                    .unwrap_or_else(|| targets.iter().all(|t| !t.is_broad_estate_target()))
+            };
+            policy.isolate_case_scope = effective_isolate;
+            if program_id.is_none() && effective_isolate {
+                let mut dummy = holmes_kernel::CaseState {
+                    case_id: case_id.to_string(),
+                    ..Default::default()
+                };
+                for t in &targets {
+                    dummy.targets.insert(t.canonical_key(), t.clone());
+                }
+                let (_, derived_name) = holmes_kernel::derive_program_seed_from_case(&dummy);
+                if !derived_name.trim().is_empty() {
+                    resolved_prog_name = Some(derived_name);
+                }
+                program_id = Some(holmes_kernel::derive_isolated_program_id(&case_id));
+            }
             if let Some(ref pid) = program_id {
                 let mut prog_roots = Vec::new();
                 if let Ok(custom_root) = std::env::var("HOLMES_ROOT")
@@ -529,8 +559,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 for proot in prog_roots {
                     let pstore = holmes_kernel::AssetProgramStore::new(proot);
                     if let Ok(prog) = pstore.load(pid) {
-                        policy.auto_promote_high_confidence_assets =
-                            prog.auto_promote_high_confidence_assets;
+                        policy.auto_promote_high_confidence_assets = if effective_isolate {
+                            false
+                        } else {
+                            prog.auto_promote_high_confidence_assets
+                        };
                         policy.osint_allowed_hosts = prog.osint_allowed_hosts;
                         policy.web_intel = prog.web_intel;
                         policy.ignore_risk_approvals = prog.ignore_risk_approvals;
@@ -541,6 +574,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         break;
                     }
                 }
+            }
+            if effective_isolate {
+                policy.auto_promote_high_confidence_assets = false;
             }
             if let Some(ignore_risk) = cli_ignore_risk {
                 policy.ignore_risk_approvals = ignore_risk;

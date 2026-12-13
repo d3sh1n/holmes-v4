@@ -495,6 +495,19 @@ pub struct BoundaryPolicy {
     /// Sticky LLM provider selection persisted per Case (`#107`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_provider_id: Option<String>,
+    /// Single-point Web/target hard isolation (`v4.4 A6`): prevents cross-Case Scope,
+    /// Credential Vault, `RECON_STATE.md`, `EstateGraph`, and `Mind Palace` EpisodicCard bleed.
+    #[serde(default)]
+    pub isolate_case_scope: bool,
+    /// Operator-only explicit cross-Origin credential sharing peers (`WP8` `B1-Session`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub origin_session_peers: BTreeMap<String, BTreeSet<String>>,
+    /// Operator risk switch permitting client-coordinated HTTP race experiments (`WP9` `B2a`).
+    #[serde(default)]
+    pub allow_http_race: bool,
+    /// Operator risk switch allowing stage-completion when async OOB findings remain pending/expired (`WP9` `B2b`).
+    #[serde(default)]
+    pub accept_pending_async_oob_risk: bool,
 }
 
 fn default_enable_sandbox_proxy() -> bool {
@@ -1205,6 +1218,10 @@ impl Default for BoundaryPolicy {
             mission_mode: MissionMode::Autonomous,
             enable_sandbox_proxy: true,
             preferred_provider_id: None,
+            isolate_case_scope: false,
+            origin_session_peers: BTreeMap::new(),
+            allow_http_race: false,
+            accept_pending_async_oob_risk: false,
         }
     }
 }
@@ -1295,6 +1312,40 @@ impl BoundaryPolicy {
                 !pid.trim().is_empty() && pid.len() <= 128,
                 "preferred_provider_id must be non-empty and <= 128 bytes",
             )?;
+        }
+        ensure(
+            self.origin_session_peers.len() <= 64,
+            "origin_session_peers exceeds 64 origins",
+        )?;
+        for (src, peers) in &self.origin_session_peers {
+            let norm_src = super::finding::normalize_web_origin_url(src).ok_or_else(|| {
+                crate::Error::Denied(format!(
+                    "origin_session_peers key '{src}' must be a valid bare http(s)://host[:port] origin"
+                ))
+            })?;
+            ensure(
+                src == &norm_src,
+                format!(
+                    "origin_session_peers key '{src}' must be in canonical normalized form '{norm_src}'"
+                ),
+            )?;
+            ensure(
+                peers.len() <= 32,
+                format!("origin_session_peers for '{src}' exceeds 32 peers"),
+            )?;
+            for peer in peers {
+                let norm_peer = super::finding::normalize_web_origin_url(peer).ok_or_else(|| {
+                    crate::Error::Denied(format!(
+                        "origin_session_peers peer '{peer}' must be a valid bare http(s)://host[:port] origin"
+                    ))
+                })?;
+                ensure(
+                    peer == &norm_peer,
+                    format!(
+                        "origin_session_peers peer '{peer}' must be in canonical normalized form '{norm_peer}'"
+                    ),
+                )?;
+            }
         }
         self.web_intel.validate()?;
         Ok(())
@@ -1390,6 +1441,26 @@ impl BoundaryPolicy {
             .preferred_provider_id
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty() && s.len() <= 128);
+        let mut norm_peers_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (raw_src, raw_peers) in &pol.origin_session_peers {
+            if norm_peers_map.len() >= 64 {
+                break;
+            }
+            let Some(norm_src) = super::finding::normalize_web_origin_url(raw_src) else {
+                continue;
+            };
+            let entry = norm_peers_map.entry(norm_src).or_default();
+            for raw_p in raw_peers {
+                if entry.len() >= 32 {
+                    break;
+                }
+                if let Some(norm_p) = super::finding::normalize_web_origin_url(raw_p) {
+                    entry.insert(norm_p);
+                }
+            }
+        }
+        norm_peers_map.retain(|_, v| !v.is_empty());
+        pol.origin_session_peers = norm_peers_map;
         pol
     }
 

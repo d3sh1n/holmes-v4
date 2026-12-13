@@ -8,6 +8,76 @@ use holmes_kernel::{
 };
 use std::collections::BTreeSet;
 
+/// Cognitive planning layer Anti-CAPTCHA check (`v4.2.2` `P2.2`):
+/// Rejects intents/leads that explicitly plan concrete OCR/image-processing or 3rd-party CAPTCHA
+/// solving libraries (`ddddocr`, `pytesseract`, `easyocr`, `paddleocr`, `2captcha`, `capsolver`,
+/// or `PIL`/`cv2` combined with a challenge target), without false-blocking natural Chinese/English
+/// observational notes about skipping, avoiding, or routing around CAPTCHA gates.
+pub fn contains_hard_captcha_solver_library(text: &str) -> bool {
+    let lc = text.to_ascii_lowercase();
+    let has_unambiguous_solver_pkg = [
+        "ddddocr",
+        "pytesseract",
+        "easyocr",
+        "paddleocr",
+        "2captcha",
+        "anticaptcha",
+        "capsolver",
+        "yescaptcha",
+        "captcha_ocr",
+        "captcha-ocr",
+        "captcha_solver",
+        "captcha-solver",
+    ]
+    .iter()
+    .any(|kw| lc.contains(kw));
+    if has_unambiguous_solver_pkg {
+        return true;
+    }
+
+    let mentions_challenge = [
+        "captcha",
+        "验证码",
+        "图形验证",
+        "图片验证",
+        "滑块验证",
+        "点选验证",
+        "turnstile",
+        "recaptcha",
+        "hcaptcha",
+        "geetest",
+        "极验",
+        "altcha",
+        "cf_chl",
+    ]
+    .iter()
+    .any(|kw| lc.contains(kw));
+    if !mentions_challenge {
+        return false;
+    }
+
+    [
+        "tesseract",
+        "from pil",
+        "import pil",
+        "pillow",
+        "image.open(",
+        "imageops",
+        "imagefilter",
+        "import cv2",
+        "cv2.",
+        "opencv",
+    ]
+    .iter()
+    .any(|kw| lc.contains(kw))
+}
+
+/// Execution-layer Anti-CAPTCHA Hard Gate (`v4.2.2` `P2.2`): full solver/OCR/code inspection
+/// enforced on `shell_exec`, `fs_write(run_now_args)`, and `crystallize_tool`.
+pub fn is_prohibited_captcha_solver_execution(code_or_cmd: &str) -> bool {
+    is_prohibited_captcha_solver_text(code_or_cmd)
+}
+
 /// Platform Anti-CAPTCHA Hard Gate (`v4.1`): returns `true` when an intent, anomaly lead,
 /// crystallized tool, or shell command attempts OCR, image processing, or automated solving
 /// of CAPTCHA / Turnstile / reCAPTCHA / hCaptcha / slider challenges.
@@ -208,7 +278,15 @@ pub(in crate::tools) fn detect_retest_promote_churn_intent(
     None
 }
 
-pub(in crate::tools) fn is_census_or_sweep_intent(id: &str, title: &str, desc: &str) -> bool {
+pub(in crate::tools) fn is_census_or_sweep_intent(
+    kind: IntentKind,
+    id: &str,
+    title: &str,
+    desc: &str,
+) -> bool {
+    if kind == IntentKind::ModuleMap {
+        return false;
+    }
     const HIGH_SPECIFICITY_SWEEP_MARKERS: &[&str] = &[
         "offline quantification",
         "离线量化",
@@ -217,12 +295,14 @@ pub(in crate::tools) fn is_census_or_sweep_intent(id: &str, title: &str, desc: &
         "cost-factor census",
         "quantify admin-class",
     ];
-    let id_title_lc = format!("{id} {title}").to_ascii_lowercase();
-    if id_title_lc.contains("census")
-        || id_title_lc.contains("普查")
-        || HIGH_SPECIFICITY_SWEEP_MARKERS
-            .iter()
-            .any(|kw| id_title_lc.contains(kw))
+    let id_lc = id.trim().to_ascii_lowercase();
+    if id_lc.contains("-census") || id_lc.starts_with("census-") || id_lc == "census" {
+        return true;
+    }
+    let id_title_lc = format!("{id_lc} {}", title.to_ascii_lowercase());
+    if HIGH_SPECIFICITY_SWEEP_MARKERS
+        .iter()
+        .any(|kw| id_title_lc.contains(kw))
     {
         return true;
     }

@@ -229,8 +229,17 @@ pub(super) async fn get_program(
             if let Ok(ov) = store.overview() {
                 child_cases.push(ov);
             }
-            for f in st.findings.values() {
-                findings.push(json!({ "case_id": cid, "finding": f }));
+            if let Some(idx) =
+                holmes_kernel::ProjectionSqliteIndex::open_if_fresh_for_state(&store, &st)
+                && let Ok(summary) = idx.query_findings_summary()
+            {
+                for f in summary.findings {
+                    findings.push(json!({ "case_id": cid, "finding": f }));
+                }
+            } else {
+                for f in st.findings.values() {
+                    findings.push(json!({ "case_id": cid, "finding": f }));
+                }
             }
         }
     }
@@ -379,6 +388,8 @@ pub(super) async fn post_program_targets(
             let store = CaseStore::new(dir);
             if let Ok(st) = store.read_arc()
                 && st.program_id.as_deref() == Some(program_id.as_str())
+                && (!st.policy.isolate_case_scope
+                    || holmes_kernel::is_dedicated_isolated_program_id(&program_id, &st.case_id))
             {
                 let effective_remove: Vec<String> = remove_keys
                     .iter()
@@ -431,6 +442,8 @@ pub(super) async fn decide_program_asset(
             let store = CaseStore::new(dir);
             if let Ok(st) = store.read_arc()
                 && st.program_id.as_deref() == Some(program_id.as_str())
+                && (!st.policy.isolate_case_scope
+                    || holmes_kernel::is_dedicated_isolated_program_id(&program_id, &st.case_id))
             {
                 if req.approve {
                     if st.discovered_assets.contains_key(&asset_id) {
@@ -519,10 +532,14 @@ pub(super) async fn write_program_shared_file(
                 // Pull in any roles discovered inside child Cases first, then overlay `req.content` on top
                 // so operator edits win for edited roles while child Case roles are preserved!
                 for (_, dir) in state.list_case_dirs() {
-                    let is_child = CaseStore::new(&dir)
-                        .read_arc()
-                        .ok()
-                        .is_some_and(|st| st.program_id.as_deref() == Some(program_id.as_str()));
+                    let is_child = CaseStore::new(&dir).read_arc().ok().is_some_and(|st| {
+                        st.program_id.as_deref() == Some(program_id.as_str())
+                            && (!st.policy.isolate_case_scope
+                                || holmes_kernel::is_dedicated_isolated_program_id(
+                                    &program_id,
+                                    &st.case_id,
+                                ))
+                    });
                     if !is_child {
                         continue;
                     }
@@ -576,28 +593,74 @@ pub(super) async fn write_program_shared_file(
             && crate::parse_auth_profiles_list(&final_content)
                 .ok()
                 .is_some_and(|v| !v.is_empty());
-        let prog_deleted_lines = if req.filename == "RECON_STATE.md" && !req.replace {
-            let eff_base = req
-                .base_content
-                .as_deref()
-                .filter(|b| !b.trim().is_empty())
-                .or(existing_prog.as_deref());
-            crate::compute_recon_deleted_lines(eff_base, &req.content)
+        let (prog_deleted_lines, prog_tombstones) = if req.filename == "RECON_STATE.md" {
+            let eff_base = if req.replace && req.base_content.is_none() {
+                None
+            } else {
+                req.base_content
+                    .as_deref()
+                    .filter(|b| !b.trim().is_empty())
+                    .or(existing_prog.as_deref())
+            };
+            let (_, new_tombs) = holmes_kernel::diff_operator_recon_edit(eff_base, &req.content);
+            let mut merged_tombs = if req.replace && req.base_content.is_none() {
+                std::collections::BTreeSet::new()
+            } else {
+                pstore
+                    .read_shared_file(&program_id, "recon_tombstones.json")
+                    .map(|raw| holmes_kernel::parse_tombstones_json_or_lines(&raw))
+                    .unwrap_or_default()
+            };
+            for t in new_tombs {
+                if merged_tombs.len() >= holmes_kernel::MAX_RECON_TOMBSTONES {
+                    break;
+                }
+                merged_tombs.insert(t);
+            }
+            for line in req.content.lines() {
+                let tr = line.trim();
+                if !tr.is_empty() {
+                    merged_tombs.remove(&holmes_kernel::operator_line_tombstone_key(tr));
+                }
+            }
+            if !merged_tombs.is_empty() {
+                let _ = pstore.write_shared_file(
+                    &program_id,
+                    "recon_tombstones.json",
+                    &holmes_kernel::serialize_tombstones_capped(&merged_tombs),
+                );
+            }
+            let del_lines = if !req.replace {
+                crate::compute_recon_deleted_lines(eff_base, &req.content)
+            } else {
+                std::collections::HashSet::new()
+            };
+            (del_lines, merged_tombs)
         } else {
-            std::collections::HashSet::new()
+            (
+                std::collections::HashSet::new(),
+                std::collections::BTreeSet::new(),
+            )
         };
         let mut child_brokers = Vec::new();
         for (cid, dir) in state.list_case_dirs() {
-            let matches_prog = CaseStore::new(&dir)
-                .read_arc()
-                .ok()
-                .is_some_and(|st| st.program_id.as_deref() == Some(program_id.as_str()));
+            let matches_prog = CaseStore::new(&dir).read_arc().ok().is_some_and(|st| {
+                st.program_id.as_deref() == Some(program_id.as_str())
+                    && (!st.policy.isolate_case_scope
+                        || holmes_kernel::is_dedicated_isolated_program_id(
+                            &program_id,
+                            &st.case_id,
+                        ))
+            });
             if !matches_prog {
                 continue;
             }
             if let Some(broker) = state.ensure_live_broker(&cid).await {
                 if req.filename == "RECON_STATE.md" && !req.replace {
-                    let cur_case_recon = broker.fs_read("RECON_STATE.md", None, None).ok();
+                    let cur_case_recon = broker
+                        .fs_read("RECON_STATE.md", None, None)
+                        .ok()
+                        .map(|raw| holmes_kernel::diff_operator_recon_edit(None, &raw).0);
                     let pruned_case = crate::apply_recon_line_deletions(
                         cur_case_recon.as_deref(),
                         &prog_deleted_lines,
@@ -606,15 +669,19 @@ pub(super) async fn write_program_shared_file(
                         .base_content
                         .as_deref()
                         .filter(|b| !b.trim().is_empty())
-                        .or(existing_prog.as_deref());
+                        .or(existing_prog.as_deref())
+                        .map(|b| holmes_kernel::diff_operator_recon_edit(None, b).0);
                     final_content = crate::merge_recon_markdown_three_way(
-                        child_base,
+                        child_base.as_deref(),
                         Some(&pruned_case),
                         &final_content,
                     );
                 }
                 child_brokers.push(broker);
             }
+        }
+        if req.filename == "RECON_STATE.md" {
+            let _ = pstore.write_shared_file(&program_id, "RECON_STATE.md", &final_content);
         }
         for broker in child_brokers {
             if req.filename == "auth_profiles.json" {
@@ -655,6 +722,11 @@ pub(super) async fn write_program_shared_file(
                             revision: updated.revision,
                         });
                     }
+                continue;
+            }
+            if req.filename == "RECON_STATE.md" {
+                let _ =
+                    broker.ingest_operator_recon_edit(None, &final_content, true, &prog_tombstones);
                 continue;
             }
             if let Ok(meta) = broker.fs_write(

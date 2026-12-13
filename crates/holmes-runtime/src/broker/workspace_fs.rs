@@ -8,7 +8,8 @@ use holmes_kernel::{ActorRole, ArtifactMeta, CaseState, TargetSpec};
 use regex::Regex;
 
 use super::{
-    FileSearchHit, MAX_READ_BYTES, MAX_SEARCH_FILE_BYTES, MAX_SEARCH_HITS_PER_LINE, RuntimeBroker,
+    DEFAULT_FS_READ_WINDOW_CHARS, FileSearchHit, FsReadOptions, MAX_READ_BYTES,
+    MAX_SEARCH_FILE_BYTES, MAX_SEARCH_HITS_PER_LINE, MAX_WINDOWED_READ_BYTES, RuntimeBroker,
     SEARCH_SNIPPET_RADIUS_CHARS,
 };
 use crate::sandbox::{
@@ -133,9 +134,13 @@ impl RuntimeBroker {
             && !path_spec.starts_with("artifacts/")
             && !path_spec.starts_with("repo:")
             && !path_spec.starts_with("binary:")
-            && normalize_workspace_rel_path(path_spec).eq_ignore_ascii_case("auth_profiles.json")
         {
-            let _ = self.ensure_vault_synced();
+            let norm_spec = normalize_workspace_rel_path(path_spec);
+            if norm_spec.eq_ignore_ascii_case("auth_profiles.json") {
+                let _ = self.ensure_vault_synced();
+            } else if norm_spec.eq_ignore_ascii_case("RECON_STATE.md") {
+                self.maybe_refresh_materialized_recon_on_read(path_spec);
+            }
         }
         let state = self.store.read_arc()?;
         let path = self.resolve_readable_path(&state, path_spec)?;
@@ -168,9 +173,13 @@ impl RuntimeBroker {
             && !path_spec.starts_with("artifacts/")
             && !path_spec.starts_with("repo:")
             && !path_spec.starts_with("binary:")
-            && normalize_workspace_rel_path(path_spec).eq_ignore_ascii_case("auth_profiles.json")
         {
-            let _ = self.ensure_vault_synced();
+            let norm_spec = normalize_workspace_rel_path(path_spec);
+            if norm_spec.eq_ignore_ascii_case("auth_profiles.json") {
+                let _ = self.ensure_vault_synced();
+            } else if norm_spec.eq_ignore_ascii_case("RECON_STATE.md") {
+                self.maybe_refresh_materialized_recon_on_read(path_spec);
+            }
         }
         let state = self.store.read_arc()?;
         let path = self.resolve_readable_path(&state, path_spec)?;
@@ -211,6 +220,148 @@ impl RuntimeBroker {
             }
         }
         Ok(out.join("\n"))
+    }
+
+    /// Windowed `5 MiB` reader for Agent `fs_read`, supporting `byte_offset`, `max_chars`,
+    /// `around_match` (case-insensitive substring windowing for single-line minified JS bundles),
+    /// and automatic `<= 10,800`-char slicing when reading oversized single-line payloads so
+    /// `TurnRunner` never burns turns on useless line-based pagination hints.
+    pub fn fs_read_with_options(&self, path_spec: &str, opts: FsReadOptions) -> Result<String> {
+        let has_window_opts = opts.byte_offset.is_some()
+            || opts.max_chars.is_some()
+            || opts
+                .around_match
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        if !has_window_opts && (opts.start_line.is_some() || opts.end_line.is_some()) {
+            let line_out = self.fs_read(path_spec, opts.start_line, opts.end_line)?;
+            if line_out.chars().count() <= DEFAULT_FS_READ_WINDOW_CHARS {
+                return Ok(line_out);
+            }
+            let clipped: String = line_out
+                .chars()
+                .take(DEFAULT_FS_READ_WINDOW_CHARS)
+                .collect();
+            let next_off = clipped.len();
+            return Ok(format!(
+                "{clipped}\n[SINGLE-LINE / OVERSIZED LINE AUTO-WINDOWED at {DEFAULT_FS_READ_WINDOW_CHARS} chars — paginate via fs_read(path=\"{path_spec}\", byte_offset={next_off}, max_chars=10000) or around_match=\"...\"]"
+            ));
+        }
+
+        if !path_spec.starts_with("artifact:")
+            && !path_spec.starts_with("artifacts/")
+            && !path_spec.starts_with("repo:")
+            && !path_spec.starts_with("binary:")
+        {
+            let norm_spec = normalize_workspace_rel_path(path_spec);
+            if norm_spec.eq_ignore_ascii_case("auth_profiles.json") {
+                let _ = self.ensure_vault_synced();
+            } else if norm_spec.eq_ignore_ascii_case("RECON_STATE.md") {
+                self.maybe_refresh_materialized_recon_on_read(path_spec);
+            }
+        }
+        let state = self.store.read_arc()?;
+        let path = self.resolve_readable_path(&state, path_spec)?;
+        let file = open_nofollow_read(&path)?;
+        let declared_len = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
+
+        if !has_window_opts && declared_len <= MAX_READ_BYTES {
+            let mut bytes = Vec::with_capacity(declared_len.clamp(256, MAX_READ_BYTES + 1));
+            file.take(MAX_READ_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            let slice = &bytes[..bytes.len().min(MAX_READ_BYTES)];
+            let text = String::from_utf8_lossy(slice);
+            let total_chars = text.chars().count();
+            let line_count = text.lines().count();
+            if total_chars <= DEFAULT_FS_READ_WINDOW_CHARS || line_count > 8 {
+                return Ok(text.into_owned());
+            }
+            let clipped: String = text.chars().take(DEFAULT_FS_READ_WINDOW_CHARS).collect();
+            let next_byte = clipped.len();
+            return Ok(format!(
+                "[WINDOW byte_offset=0..{next_byte} of {} bytes (minified/long-line auto-window)]\n{clipped}\n[NEXT WINDOW: call fs_read(path=\"{path_spec}\", byte_offset={next_byte}, max_chars=10000) or around_match=\"<keyword>\"]",
+                slice.len()
+            ));
+        }
+
+        let mut bytes = Vec::with_capacity(declared_len.clamp(256, MAX_WINDOWED_READ_BYTES + 1));
+        file.take(MAX_WINDOWED_READ_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        let total_bytes = declared_len.max(bytes.len());
+        let capped_len = bytes.len().min(MAX_WINDOWED_READ_BYTES);
+        let full_slice = &bytes[..capped_len];
+        let full_text = String::from_utf8_lossy(full_slice);
+        let max_chars = opts
+            .max_chars
+            .unwrap_or(DEFAULT_FS_READ_WINDOW_CHARS)
+            .clamp(128, DEFAULT_FS_READ_WINDOW_CHARS);
+
+        let mut start_byte = opts.byte_offset.unwrap_or(0).min(full_text.len());
+        while start_byte < full_text.len() && !full_text.is_char_boundary(start_byte) {
+            start_byte += 1;
+        }
+
+        if let Some(needle_raw) = opts
+            .around_match
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let search_hay = &full_text[start_byte..];
+            let needle_lc = needle_raw.to_ascii_lowercase();
+            let found_rel = search_hay
+                .find(needle_raw)
+                .or_else(|| search_hay.to_ascii_lowercase().find(&needle_lc));
+            let Some(rel_idx) = found_rel else {
+                return Ok(format!(
+                    "[NO MATCH for \"{needle_raw}\" in {path_spec} from byte_offset={start_byte}..{} (total_bytes={total_bytes})]",
+                    full_text.len()
+                ));
+            };
+            let match_byte = start_byte + rel_idx;
+            let half_chars = max_chars / 2;
+            let prefix_text = &full_text[..match_byte];
+            let mut back_bytes = 0usize;
+            for (count, ch) in prefix_text.chars().rev().enumerate() {
+                if count >= half_chars {
+                    break;
+                }
+                back_bytes += ch.len_utf8();
+            }
+            let win_start = match_byte.saturating_sub(back_bytes);
+            let win_str: String = full_text[win_start..].chars().take(max_chars).collect();
+            let win_end = win_start + win_str.len();
+            return Ok(format!(
+                "[MATCH \"{needle_raw}\" at byte {match_byte}; WINDOW byte_offset={win_start}..{win_end} of {total_bytes} bytes]\n{win_str}{}",
+                if win_end < full_text.len() {
+                    format!(
+                        "\n[NEXT MATCH/WINDOW: fs_read(path=\"{path_spec}\", byte_offset={}, around_match=\"{needle_raw}\") or byte_offset={win_end}]",
+                        (match_byte + needle_raw.len()).min(full_text.len())
+                    )
+                } else {
+                    String::new()
+                }
+            ));
+        }
+
+        let win_str: String = full_text[start_byte..].chars().take(max_chars).collect();
+        let end_byte = start_byte + win_str.len();
+        let mut header = format!(
+            "[WINDOW byte_offset={start_byte}..{end_byte} of {total_bytes} bytes{}]",
+            if total_bytes > MAX_WINDOWED_READ_BYTES {
+                " (5 MiB read ceiling)"
+            } else {
+                ""
+            }
+        );
+        header.push('\n');
+        header.push_str(&win_str);
+        if end_byte < full_text.len() {
+            header.push_str(&format!(
+                "\n[NEXT WINDOW: call fs_read(path=\"{path_spec}\", byte_offset={end_byte}, max_chars={max_chars}) or around_match=\"<keyword>\"]"
+            ));
+        }
+        Ok(header)
     }
 
     pub fn fs_write(
@@ -262,6 +413,17 @@ impl RuntimeBroker {
         rel_path: &str,
         content: &[u8],
     ) -> Result<ArtifactMeta> {
+        let norm_rel_check = normalize_workspace_rel_path(rel_path);
+        let is_root_or_intent_recon = norm_rel_check.eq_ignore_ascii_case("RECON_STATE.md")
+            || (norm_rel_check.starts_with("intents/")
+                && norm_rel_check
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|f| f.eq_ignore_ascii_case("RECON_STATE.md")));
+        if is_root_or_intent_recon {
+            let incoming = String::from_utf8_lossy(content);
+            return self.ingest_agent_recon_markdown(actor, actor_id, None, None, &incoming);
+        }
         let _guard = self.fs_write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let sandbox = LocalWorkspaceSandbox::new(self.store.workspace_dir());
         sandbox.prepare()?;

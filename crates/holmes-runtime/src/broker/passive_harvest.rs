@@ -11,7 +11,7 @@ use super::RuntimeBroker;
 
 impl RuntimeBroker {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn harvest_passive_fixtures_and_login_session(
+    pub fn harvest_passive_fixtures_and_login_session(
         &self,
         state: &Arc<CaseState>,
         obs: &EndpointObservation,
@@ -111,13 +111,68 @@ impl RuntimeBroker {
             }
         }
 
-        // 2. Login `2xx` session auto-persistence into Case vault + verified `auth_session` Primitive.
+        // 2. Vault-safe `ParameterDataflowGraph` schema + `SecretMaterialRef` harvesting (`v4.5` Wave 1C).
+        {
+            let snap = latest_state
+                .as_ref()
+                .cloned()
+                .unwrap_or_else(|| Arc::clone(state));
+            let slot_tag = auth_role.unwrap_or("default");
+            let mut secret_refs = self.session_bus.store_set_cookies(
+                &obs.origin,
+                slot_tag,
+                Some(&obs.role),
+                snap.credential_epoch,
+                set_cookies,
+                obs.execution_id.as_deref(),
+            );
+            for (hk, hv) in resp_headers {
+                if crate::session_bus::is_csrf_or_nonce_name(hk) && !hv.trim().is_empty() {
+                    secret_refs.push(self.session_bus.store_ephemeral_secret(
+                        &obs.origin,
+                        slot_tag,
+                        &obs.role,
+                        snap.credential_epoch,
+                        hk,
+                        hv.trim(),
+                        obs.execution_id.as_deref(),
+                    ));
+                }
+            }
+            if (200..300).contains(&status_code) {
+                let _ = self.session_bus.record_protected_endpoint_2xx(
+                    &obs.origin,
+                    slot_tag,
+                    eff_url.path(),
+                );
+            }
+            if let Some(ref exec_id) = obs.execution_id {
+                let resp_keys: Vec<String> =
+                    EndpointObservation::extract_json_body_keys(Some(resp_body_full))
+                        .into_iter()
+                        .collect();
+                if (!resp_keys.is_empty() || !secret_refs.is_empty())
+                    && let Ok(next) = self.store.record_parameter_dataflow_observed(
+                        ActorRole::Runtime,
+                        "runtime-broker",
+                        exec_id.clone(),
+                        resp_keys,
+                        secret_refs,
+                    )
+                {
+                    latest_state = Some(next);
+                }
+            }
+        }
+
+        // 3. Login `2xx` session auto-persistence into Case vault + verified `auth_session` Primitive.
         let snap = latest_state
             .as_ref()
             .cloned()
             .unwrap_or_else(|| Arc::clone(state));
         if let Some(next) = self.maybe_auto_persist_login_session(
             &snap,
+            obs,
             eff_url,
             method_upper,
             auth_role,
@@ -140,6 +195,7 @@ impl RuntimeBroker {
     fn maybe_auto_persist_login_session(
         &self,
         state: &CaseState,
+        obs: &EndpointObservation,
         eff_url: &Url,
         method_upper: &str,
         auth_role: Option<&str>,
@@ -154,7 +210,8 @@ impl RuntimeBroker {
     ) -> Option<Arc<CaseState>> {
         if !(200..300).contains(&status_code)
             || artifact_hash.len() != 64
-            || !is_auth_issuance_endpoint(eff_url.path())
+            || obs.envelope_verdict == Some(holmes_kernel::EnvelopeVerdict::BusinessDenied)
+            || obs.response_envelope_deny_hint
             || crate::telemetry::is_anonymous_or_failed_auth_response(
                 status_code,
                 resp_headers,
@@ -162,6 +219,58 @@ impl RuntimeBroker {
             )
         {
             return None;
+        }
+
+        let on_auth_endpoint = is_auth_issuance_endpoint(eff_url.path());
+        let eff_op = obs.effective_operation();
+        let is_post_rpc_auth_op = method_upper == "POST"
+            && (is_auth_issuance_operation(&eff_op)
+                || extract_req_rpc_operation_hint(req_body)
+                    .as_deref()
+                    .is_some_and(is_auth_issuance_operation));
+        let classify_ctx_path = if !on_auth_endpoint && is_post_rpc_auth_op {
+            format!(
+                "{}/__rpc_login/{}",
+                eff_url.path().trim_end_matches('/'),
+                eff_op
+            )
+        } else {
+            eff_url.path().to_string()
+        };
+        let hybrid_verdict = crate::session_bus::classify_hybrid_login_exchange(
+            &classify_ctx_path,
+            method_upper,
+            status_code,
+            set_cookies,
+            resp_body_full,
+        );
+        if matches!(
+            hybrid_verdict,
+            crate::session_bus::HybridLoginVerdict::CsrfOrNonceRejected { .. }
+        ) {
+            return None;
+        }
+        if !on_auth_endpoint {
+            let allowed_custom_rpc = if is_post_rpc_auth_op {
+                matches!(
+                    hybrid_verdict,
+                    crate::session_bus::HybridLoginVerdict::TentativeSessionIssued { .. }
+                        | crate::session_bus::HybridLoginVerdict::VerifiedAuthenticatedSession { .. }
+                )
+            } else {
+                method_upper == "POST"
+                    && matches!(
+                        hybrid_verdict,
+                        crate::session_bus::HybridLoginVerdict::TentativeSessionIssued {
+                            has_jwt_structure: true,
+                            has_httponly_session_cookie: true,
+                            ..
+                        }
+                    )
+            };
+            if !allowed_custom_rpc {
+                return None;
+            }
         }
 
         let query_lc = eff_url.query().unwrap_or("").to_ascii_lowercase();
@@ -322,7 +431,7 @@ impl RuntimeBroker {
                     return None;
                 }
             }
-            let entry_json = serde_json::json!({
+            let mut entry_json = serde_json::json!({
                 "id": profile_id,
                 "role": profile_id,
                 "allowed_origins": [origin],
@@ -331,10 +440,16 @@ impl RuntimeBroker {
                 "headers": hdr_map,
                 "login_url": eff_url.as_str(),
                 "source": "auto_login_2xx",
+                "source_artifact_hash": artifact_hash,
+                "self_issuable": true,
                 "status": "active",
                 "verified": true,
                 "notes": format!("Auto-persisted from {} {}", method_upper, eff_url.path()),
             });
+            if let Some(obj) = entry_json.as_object_mut() {
+                let ts = crate::vault_structure::describe_vault_entry_structure(obj);
+                obj.insert("token_structure".into(), serde_json::Value::String(ts));
+            }
             let raw_arr = serde_json::to_string(&serde_json::json!([entry_json])).ok()?;
             crate::vault::persist_case_vault_and_projection(&self.store, &raw_arr, false).ok()?;
         }
@@ -343,6 +458,19 @@ impl RuntimeBroker {
         if state.primitives.contains_key(&prim_id) {
             return None;
         }
+        let envelope_tag = {
+            let probe_obj = serde_json::json!({
+                "cookies": cookie_str,
+                "bearer": bearer_token,
+                "headers": hdr_map,
+                "source_artifact_hash": artifact_hash,
+                "self_issuable": true,
+            });
+            probe_obj
+                .as_object()
+                .map(crate::vault_structure::format_vault_envelope_provenance)
+                .unwrap_or_else(|| "envelope=unknown".into())
+        };
         self.store
             .record_primitive(
                 ActorRole::Runtime,
@@ -352,7 +480,7 @@ impl RuntimeBroker {
                     kind: "auth_session".into(),
                     target: origin,
                     summary: format!(
-                        "Verified login session auto-persisted into Vault profile `{profile_id}` via {} {}",
+                        "[{envelope_tag}] Verified login session auto-persisted into Vault profile `{profile_id}` via {} {}",
                         method_upper,
                         eff_url.path()
                     ),
@@ -367,6 +495,49 @@ impl RuntimeBroker {
             )
             .ok()
     }
+}
+
+fn is_auth_issuance_operation(op: &str) -> bool {
+    let lc = op.trim().to_ascii_lowercase();
+    if lc.is_empty() || lc == EndpointObservation::DEFAULT_OPERATION {
+        return false;
+    }
+    if ["logout", "log_out", "signout", "sign_out", "revoke"]
+        .iter()
+        .any(|kw| lc.contains(kw))
+    {
+        return false;
+    }
+    [
+        "login",
+        "signin",
+        "sign_in",
+        "sign-in",
+        "authenticate",
+        "issue_token",
+        "issuetoken",
+    ]
+    .iter()
+    .any(|kw| lc.contains(kw))
+}
+
+fn extract_req_rpc_operation_hint(req_body: Option<&str>) -> Option<String> {
+    let raw = req_body?.trim();
+    if !raw.starts_with('{') || raw.len() > 64 * 1024 {
+        return None;
+    }
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return None;
+    };
+    for key in ["action", "op", "operation", "method", "cmd", "command"] {
+        if let Some(val) = map.get(key).and_then(serde_json::Value::as_str) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && trimmed.len() <= 128 {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn is_auth_issuance_endpoint(path: &str) -> bool {

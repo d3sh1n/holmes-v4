@@ -26,6 +26,7 @@ libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
 tokio-tungstenite = "0.24"
 # Compile-time seams of the `#90` strict-public transport, for loopback stand-ins only.
 holmes-runtime = { path = "../holmes-runtime", features = ["test-hooks"] }

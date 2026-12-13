@@ -375,6 +375,20 @@ pub struct ScopedContextLens {
     pub osint_allowed_hosts: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verified_guard_mechanisms: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub architecture_contracts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live_env_status: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modeling_takeaways: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_pinned_recon: Option<String>,
+    /// Vault-safe `<= 1.5 KiB` parameter/fixture/schema slice (`v4.5` Wave 1C).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed_dataflow_slice: Option<crate::dataflow::TypedDataflowSlice>,
+    /// Compact summary of concurrently `Claimed` sibling intents on overlapping targets (`v4.5` Wave 1C).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inflight_sibling_intents: Vec<String>,
 }
 
 impl CaseState {
@@ -523,7 +537,7 @@ impl CaseState {
         let mut operator_hints: Vec<CognitionNote> = self
             .notes
             .values()
-            .filter(|n| n.kind == NoteKind::OperatorHint)
+            .filter(|n| n.kind == NoteKind::OperatorHint && !n.id.starts_with("note-op-recon"))
             .cloned()
             .collect();
         operator_hints.sort_by(|a, b| b.recorded_at_revision.cmp(&a.recorded_at_revision));
@@ -553,6 +567,18 @@ impl CaseState {
     /// Normalizes equivalent host/scheme/port representations (e.g. `http://10.0.0.1` <-> `10.0.0.1:80`
     /// <-> `10.0.0.1`, plus consolidated multi-port hosts) and supports `*` / empty wildcard fallback.
     pub fn scoped_lens(&self, focus_target: &str) -> ScopedContextLens {
+        self.scoped_lens_for_intent(focus_target, None, false)
+    }
+
+    /// Build a focused neighborhood lens for a Worker operating on `focus_target`, optionally
+    /// prioritizing `modeling_takeaways` matching `domain_cell_or_path_hint` and isolating
+    /// `taint_carrying` notes from untainted Workers (`v4.4` `A7`).
+    pub fn scoped_lens_for_intent(
+        &self,
+        focus_target: &str,
+        domain_cell_or_path_hint: Option<&str>,
+        include_tainted_notes: bool,
+    ) -> ScopedContextLens {
         let consolidated = self.consolidated_host_set();
         let matches_focus = |t: &str| targets_match(t, focus_target, &consolidated);
 
@@ -667,7 +693,9 @@ impl CaseState {
             .notes
             .values()
             .filter(|n| {
-                n.kind == NoteKind::OperatorHint && n.target.as_deref().is_none_or(matches_focus)
+                n.kind == NoteKind::OperatorHint
+                    && !n.id.starts_with("note-op-recon")
+                    && n.target.as_deref().is_none_or(matches_focus)
             })
             .cloned()
             .collect();
@@ -761,6 +789,163 @@ impl CaseState {
             }
         }
 
+        // `v4.4` `A7`: Project bounded 4-slot structured recon memory (`<= 5,800` chars total):
+        // `1,600 (contracts) + 600 (live_env) + 2,160 (domain_cell/path-first takeaways) + 1,440 (operator_pinned)`.
+        let tombstones = self.active_recon_tombstones(&BTreeSet::new());
+        let allow_note = |n: &CognitionNote| -> bool {
+            (!n.taint_carrying || include_tainted_notes)
+                && !tombstones.contains(&n.id)
+                && !n.content.trim().is_empty()
+                && n.target.as_deref().is_none_or(matches_focus)
+        };
+
+        let mut contract_notes: Vec<&CognitionNote> = self
+            .notes
+            .values()
+            .filter(|n| n.id.starts_with("note-contract-") && allow_note(n))
+            .collect();
+        contract_notes.sort_by(|a, b| {
+            b.recorded_at_revision
+                .cmp(&a.recorded_at_revision)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let architecture_contracts: Vec<String> = contract_notes
+            .into_iter()
+            .take(crate::recon_memory::MAX_WORKER_CONTRACTS_COUNT)
+            .map(|n| {
+                crate::recon_memory::collapse_single_line_recon(
+                    &n.content,
+                    crate::recon_memory::MAX_WORKER_CONTRACT_CHARS,
+                )
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let mut env_notes: Vec<&CognitionNote> = self
+            .notes
+            .values()
+            .filter(|n| {
+                n.id.starts_with("note-env-")
+                    && allow_note(n)
+                    && !self.is_env_note_superseded_by_wire(n)
+            })
+            .collect();
+        env_notes.sort_by(|a, b| {
+            b.recorded_at_revision
+                .cmp(&a.recorded_at_revision)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let live_env_status: Vec<String> = env_notes
+            .into_iter()
+            .take(crate::recon_memory::MAX_WORKER_ENV_COUNT)
+            .map(|n| {
+                let body = crate::recon_memory::collapse_single_line_recon(
+                    &n.content,
+                    crate::recon_memory::MAX_WORKER_ENV_CHARS.saturating_sub(14),
+                );
+                crate::recon_memory::clip_unicode_chars(
+                    &format!("[rev {}] {body}", n.recorded_at_revision),
+                    crate::recon_memory::MAX_WORKER_ENV_CHARS,
+                )
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let hint_slug = crate::recon_memory::extract_module_slug_hint(domain_cell_or_path_hint)
+            .or_else(|| crate::recon_memory::extract_module_slug_hint(Some(focus_target)));
+        let mut takeaway_notes: Vec<&CognitionNote> = self
+            .notes
+            .values()
+            .filter(|n| n.id.starts_with("note-takeaway-") && allow_note(n))
+            .collect();
+        takeaway_notes.sort_by(|a, b| {
+            let match_hint = |n: &CognitionNote| -> u8 {
+                if let Some(ref hs) = hint_slug {
+                    let hay = format!("{} {}", n.target.as_deref().unwrap_or(""), n.content)
+                        .to_ascii_lowercase();
+                    if hay.contains(hs.as_str()) {
+                        return 0;
+                    }
+                }
+                1
+            };
+            let settled_tier = |n: &CognitionNote| -> u8 {
+                if crate::recon_memory::is_settled_takeaway_note_id(&n.id) {
+                    0
+                } else {
+                    1
+                }
+            };
+            match_hint(a)
+                .cmp(&match_hint(b))
+                .then_with(|| settled_tier(a).cmp(&settled_tier(b)))
+                .then_with(|| b.recorded_at_revision.cmp(&a.recorded_at_revision))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let modeling_takeaways: Vec<String> = takeaway_notes
+            .into_iter()
+            .take(crate::recon_memory::MAX_WORKER_TAKEAWAYS_COUNT)
+            .map(|n| {
+                crate::recon_memory::collapse_single_line_recon(
+                    &n.content,
+                    crate::recon_memory::MAX_WORKER_TAKEAWAY_CHARS,
+                )
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let operator_pinned_recon = self
+            .notes
+            .get(crate::recon_memory::OPERATOR_RECON_NOTE_ID)
+            .filter(|n| {
+                (!n.taint_carrying || include_tainted_notes) && !n.content.trim().is_empty()
+            })
+            .and_then(|op_note| {
+                let mut lines = Vec::new();
+                for raw_line in op_note.content.lines() {
+                    let t = raw_line.trim();
+                    if !t.is_empty()
+                        && tombstones.contains(&crate::recon_memory::operator_line_tombstone_key(t))
+                    {
+                        continue;
+                    }
+                    lines.push(crate::recon_memory::neutralize_recon_control_markers(
+                        raw_line,
+                    ));
+                }
+                let joined = lines.join("\n").trim().to_string();
+                if joined.is_empty() {
+                    None
+                } else {
+                    Some(crate::recon_memory::clip_unicode_chars(
+                        &joined,
+                        crate::recon_memory::MAX_WORKER_OPERATOR_PINNED_CHARS,
+                    ))
+                }
+            });
+
+        let typed_dataflow_slice = self
+            .parameter_dataflow
+            .project_typed_dataflow_slice(&self.fixture_bag, focus_target);
+        let inflight_sibling_intents: Vec<String> = self
+            .intents
+            .values()
+            .filter(|i| {
+                i.status == crate::cognition::IntentStatus::Claimed
+                    && i.target.as_deref().is_some_and(matches_focus)
+            })
+            .take(8)
+            .map(|i| {
+                format!(
+                    "{} ({:?} by {}): {}",
+                    i.id,
+                    i.kind,
+                    i.claimed_by.as_deref().unwrap_or("worker"),
+                    clip_utf8(&i.title, 96)
+                )
+            })
+            .collect();
+
         ScopedContextLens {
             case_id: self.case_id.clone(),
             objective: self.objective.clone(),
@@ -780,6 +965,12 @@ impl CaseState {
             discovered_assets,
             osint_allowed_hosts: self.policy.osint_allowed_hosts.clone(),
             verified_guard_mechanisms,
+            architecture_contracts,
+            live_env_status,
+            modeling_takeaways,
+            operator_pinned_recon,
+            typed_dataflow_slice,
+            inflight_sibling_intents,
         }
     }
 }

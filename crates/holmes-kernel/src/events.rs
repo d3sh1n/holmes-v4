@@ -2,20 +2,71 @@
 
 use std::collections::BTreeSet;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::attempt::{Attempt, AttemptOutcome, AttemptTokenUsage, EvidenceLink};
+use crate::capability::{CapabilityContract, CrossOriginTrustEdge, PrerequisiteSet};
 use crate::cognition::{
     AnomalyLead, BlockedEdge, CognitionNote, DeadEnd, Gap, Goal, Hypothesis,
     ImplementationAssumption, Intent, Invariant, Primitive, ProductModel,
 };
+use crate::dataflow::SecretMaterialRef;
 use crate::mind_palace::EpisodicCard;
 use crate::model::{
     ActorRole, ApprovalDecision, ApprovalRequest, ArtifactMeta, BoundaryPolicy, CalibrationSource,
     ChatMessage, CrystallizedTool, DeferredDirection, DenyRule, DiscoveredAsset, DomainFixture,
     EndpointObservation, EnvelopeVerdict, ExecutionRecord, Finding, FindingCurationPatch,
-    FiveDimOperationKey, ImportedTrafficSummary, PendingChatHold, RequiredAxis, RiskCoverageEntry,
-    TargetSpec, VerificationReceipt,
+    FiveDimOperationKey, ImportedTrafficSummary, OobCanaryRecord, OobHitSummary,
+    OriginProtocolExtractors, PendingChatHold, RequiredAxis, RiskCoverageEntry, TargetSpec,
+    VerificationReceipt,
 };
+use crate::wire_plan::{
+    DifferentialExperimentRecord, PendingMicroCritic, WirePlanExecution, WirePlanSpec,
+};
+use crate::workflow_state::{WorkflowStateGraph, WorkflowTransitionCoverageEntry};
+
+/// Single-event atomic worker attempt settlement payload (`WP4` `6.1`).
+/// Bundles lease-fenced `Intent` transition, `AttemptOutcome`, token/tool accounting,
+/// `RiskCoverageEntry` updates, 5-D `RequiredAxis` evaluations, `DeadEnd`s, `Gap`s,
+/// `DeferredDirection`s, `BlockedEdge`s, `AnomalyLead`s, `CognitionNote`s, and `EvidenceLink`s
+/// so a fenced-out zombie worker produces zero partial coverage or lead mutations.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AttemptSettlementCommit {
+    pub attempt_id: String,
+    pub intent_id: String,
+    pub lease_owner: String,
+    pub intent_after: Intent,
+    pub attempt_outcome: AttemptOutcome,
+    #[serde(default)]
+    pub usage: AttemptTokenUsage,
+    #[serde(default)]
+    pub tool_call_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capsule_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub risk_coverage: Vec<RiskCoverageEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub axes_evaluated: Vec<(
+        FiveDimOperationKey,
+        BTreeSet<RequiredAxis>,
+        BTreeSet<String>,
+    )>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dead_ends: Vec<DeadEnd>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<Gap>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deferred_directions: Vec<DeferredDirection>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_edges: Vec<BlockedEdge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anomaly_leads: Vec<AnomalyLead>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recon_notes: Vec<CognitionNote>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_links: Vec<EvidenceLink>,
+}
 
 /// One tamper-evident line in `events.jsonl`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -207,6 +258,9 @@ pub enum Event {
     CognitionNoteRecorded {
         note: CognitionNote,
     },
+    CognitionNotesBatchRecorded {
+        notes: Vec<CognitionNote>,
+    },
 
     // --- Dual-Frequency & Gen-4 Bidirectional Blackboard ---
     GoalUpserted {
@@ -302,6 +356,10 @@ pub enum Event {
         body_contains: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        protocol_extractors: Option<OriginProtocolExtractors>,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        evidence_hashes: BTreeSet<String>,
     },
     RiskCoverageRecorded {
         entry: RiskCoverageEntry,
@@ -368,6 +426,78 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
         evidence_hashes: BTreeSet<String>,
     },
+    // --- Cognitive Architecture Optimization (`WP1`, `WP4`, `WP5`, `WP9` B2b) ---
+    AttemptStarted {
+        attempt: Attempt,
+    },
+    AttemptFinished {
+        attempt_id: String,
+        outcome: AttemptOutcome,
+        #[serde(default)]
+        usage: AttemptTokenUsage,
+        #[serde(default)]
+        tool_call_count: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capsule_hash: Option<String>,
+    },
+    EvidenceLinked {
+        links: Vec<EvidenceLink>,
+    },
+    AttemptSettlementCommitted {
+        commit: Box<AttemptSettlementCommit>,
+    },
+    OobCanaryRegistered {
+        canary: OobCanaryRecord,
+    },
+    OobCallbackHit {
+        token: String,
+        hit: OobHitSummary,
+    },
+    // --- Workflow & Execution Architecture (`v4.5` Wave 1A & Wave 1B) ---
+    WirePlanExecuted {
+        execution: Box<WirePlanExecution>,
+    },
+    WirePlanCrystallized {
+        plan: Box<WirePlanSpec>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        source_execution_ids: Vec<String>,
+    },
+    DifferentialExperimentRecorded {
+        record: Box<DifferentialExperimentRecord>,
+    },
+    PendingMicroCriticUpserted {
+        record: Box<PendingMicroCritic>,
+    },
+    FindingPreflightRecorded {
+        finding_id: String,
+        receipt: Box<VerificationReceipt>,
+    },
+    ParameterDataflowObserved {
+        execution_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        resp_body_keys: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        secret_refs: Vec<SecretMaterialRef>,
+    },
+    WorkflowStateGraphUpserted {
+        graph: Box<WorkflowStateGraph>,
+    },
+    WorkflowTransitionCoverageRecorded {
+        entry: Box<WorkflowTransitionCoverageEntry>,
+    },
+    CapabilityContractBound {
+        primitive_id: String,
+        contract: Box<CapabilityContract>,
+    },
+    PrerequisiteSetBound {
+        subject_kind: String,
+        subject_id: String,
+        prerequisites: PrerequisiteSet,
+    },
+    CrossOriginTrustEdgeUpserted {
+        edge_id: String,
+        edge: Box<CrossOriginTrustEdge>,
+    },
     /// Replay-only forward-compatibility catch-all (`#83`): strictly rejected with `Error::Denied`
     /// on live `CaseState::apply`, tolerated cleanly during cold replay (`apply_replay`).
     #[serde(other)]
@@ -400,6 +530,7 @@ impl Event {
             Self::AssumptionUpserted { .. } => "assumption_upserted",
             Self::HypothesisUpserted { .. } => "hypothesis_upserted",
             Self::CognitionNoteRecorded { .. } => "cognition_note_recorded",
+            Self::CognitionNotesBatchRecorded { .. } => "cognition_notes_batch_recorded",
             Self::GoalUpserted { .. } => "goal_upserted",
             Self::IntentUpserted { .. } => "intent_upserted",
             Self::IntentClaimed { .. } => "intent_claimed",
@@ -431,6 +562,25 @@ impl Event {
             Self::PendingChatHoldConfirmed { .. } => "pending_chat_hold_confirmed",
             Self::PendingChatHoldReleased { .. } => "pending_chat_hold_released",
             Self::OriginEnvelopeCalibrated { .. } => "origin_envelope_calibrated",
+            Self::AttemptStarted { .. } => "attempt_started",
+            Self::AttemptFinished { .. } => "attempt_finished",
+            Self::EvidenceLinked { .. } => "evidence_linked",
+            Self::AttemptSettlementCommitted { .. } => "attempt_settlement_committed",
+            Self::OobCanaryRegistered { .. } => "oob_canary_registered",
+            Self::OobCallbackHit { .. } => "oob_callback_hit",
+            Self::WirePlanExecuted { .. } => "wire_plan_executed",
+            Self::WirePlanCrystallized { .. } => "wire_plan_crystallized",
+            Self::DifferentialExperimentRecorded { .. } => "differential_experiment_recorded",
+            Self::PendingMicroCriticUpserted { .. } => "pending_micro_critic_upserted",
+            Self::FindingPreflightRecorded { .. } => "finding_preflight_recorded",
+            Self::ParameterDataflowObserved { .. } => "parameter_dataflow_observed",
+            Self::WorkflowStateGraphUpserted { .. } => "workflow_state_graph_upserted",
+            Self::WorkflowTransitionCoverageRecorded { .. } => {
+                "workflow_transition_coverage_recorded"
+            }
+            Self::CapabilityContractBound { .. } => "capability_contract_bound",
+            Self::PrerequisiteSetBound { .. } => "prerequisite_set_bound",
+            Self::CrossOriginTrustEdgeUpserted { .. } => "cross_origin_trust_edge_upserted",
             Self::Unknown => "unknown",
         }
     }

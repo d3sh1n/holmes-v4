@@ -6,9 +6,10 @@ license.workspace = true
 description = "Holmes v4 execution runtime: isolated local workspace & optional Docker sandbox, transparent scope-enforcing egress proxy, live async risk approval hub, auto-artifact broker, and multi-domain verification runner."
 
 [dependencies]
-holmes-kernel = { path = "../holmes-kernel" }
+holmes-kernel = { path = "../holmes-kernel", features = ["internal-oob-daemon-cap"] }
 base64 = "0.22"
 blake3 = "1"
+fs2 = "0.4"
 futures-util = "0.3"
 libc = "0.2"
 regex = "1"

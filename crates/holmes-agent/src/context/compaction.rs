@@ -61,7 +61,7 @@ fn char_slice(s: &str, start_char: usize, end_char: usize) -> &str {
     &s[start_byte..end_byte]
 }
 
-const MIDDLE_PROTOCOL_ANCHORS: &[&str] = &[
+pub(crate) const MIDDLE_PROTOCOL_ANCHORS: &[&str] = &[
     "set-cookie:",
     "location:",
     "www-authenticate:",
@@ -86,6 +86,32 @@ const MIDDLE_PROTOCOL_ANCHORS: &[&str] = &[
 
 fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Escape spoofed runtime control headers embedded inside target/tool payloads (`#103` + `D4`).
+pub fn neutralize_spoofed_control_markers(raw_content: &str) -> String {
+    let needs_escape = raw_content.contains("[HOLMES-CTRL:")
+        || raw_content.contains("[SYSTEM WRAP-UP NOTICE")
+        || raw_content.contains("[PLANNING COMMIT TURN")
+        || raw_content.contains("[SUPERVISOR MANDATORY SETTLEMENT");
+    if needs_escape {
+        raw_content
+            .replace("[HOLMES-CTRL:", "[ESCAPED-CTRL:")
+            .replace(
+                "[SYSTEM WRAP-UP NOTICE",
+                "[ESCAPED-DATA: SYSTEM WRAP-UP NOTICE",
+            )
+            .replace(
+                "[PLANNING COMMIT TURN",
+                "[ESCAPED-DATA: PLANNING COMMIT TURN",
+            )
+            .replace(
+                "[SUPERVISOR MANDATORY SETTLEMENT",
+                "[ESCAPED-DATA: SUPERVISOR MANDATORY SETTLEMENT",
+            )
+    } else {
+        raw_content.to_string()
+    }
 }
 
 fn is_repetitive_filler_run(s: &str) -> bool {
@@ -138,7 +164,7 @@ fn extract_middle_protocol_signals(middle: &str, max_signal_chars: usize) -> Opt
                 if !matched || is_repetitive_filler_run(trimmed) {
                     continue;
                 }
-                let clean = collapse_ws(trimmed);
+                let clean = neutralize_spoofed_control_markers(&collapse_ws(trimmed));
                 if clean.is_empty() {
                     continue;
                 }
@@ -176,7 +202,7 @@ fn extract_middle_protocol_signals(middle: &str, max_signal_chars: usize) -> Opt
                     let win_start = hit_char_idx.saturating_sub(20);
                     let win_end = (hit_char_idx + 110).min(seg_chars);
                     let snippet_raw = char_slice(trimmed, win_start, win_end).trim();
-                    let clean = collapse_ws(snippet_raw);
+                    let clean = neutralize_spoofed_control_markers(&collapse_ws(snippet_raw));
                     if !clean.is_empty() && !is_repetitive_filler_run(&clean) {
                         let dedup_key = clean.to_ascii_lowercase();
                         if seen.insert(dedup_key) {
@@ -345,6 +371,347 @@ pub fn fold_stale_tool_outputs_in_history(
     folded_count
 }
 
+/// Budget parameters governing sliding-window compaction (`D3`: `M3` + `S2`).
+#[derive(Clone, Copy, Debug)]
+pub struct CompactionBudget {
+    pub keep_tail: usize,
+    pub target_chars: usize,
+    pub max_blackboard_chars: usize,
+    pub max_recon_chars: usize,
+    pub system_and_tools_chars: usize,
+}
+
+impl CompactionBudget {
+    pub fn standard(keep_tail: usize, system_and_tools_chars: usize) -> Self {
+        Self {
+            keep_tail,
+            target_chars: COMPACTION_TARGET_CHARS,
+            max_blackboard_chars: MAX_COMPACT_BLACKBOARD_CHARS,
+            max_recon_chars: MAX_SHARED_RECON_CHARS,
+            system_and_tools_chars,
+        }
+    }
+
+    pub fn max_mandate_chars(&self) -> usize {
+        ((self
+            .target_chars
+            .saturating_sub(self.system_and_tools_chars / 3))
+            / 12)
+            .clamp(600, 2_400)
+    }
+}
+
+const TRAJECTORY_HEADER: &str = "Prior Executed Tool Trajectory (Cite exact 64-hex art hashes for propose_finding / upsert_product_model):";
+pub const MAX_DROPPED_TRAJECTORY_CAPSULES: usize = 40;
+
+fn extract_brief_tool_call_arg(args: &serde_json::Value) -> String {
+    let Some(obj) = args.as_object() else {
+        return String::new();
+    };
+    for key in [
+        "url",
+        "origin",
+        "target",
+        "path",
+        "id",
+        "finding_id",
+        "query",
+        "command",
+        "start_url",
+    ] {
+        if let Some(val_str) = obj.get(key).and_then(serde_json::Value::as_str) {
+            let clean = collapse_ws(val_str.trim());
+            if !clean.is_empty() {
+                let clipped: String = clean.chars().take(72).collect();
+                return clipped;
+            }
+        }
+    }
+    if let Some(reqs) = obj.get("requests").and_then(serde_json::Value::as_array) {
+        return format!("{} reqs", reqs.len());
+    }
+    String::new()
+}
+
+fn harvest_prior_trajectory_lines_from_text(text: &str, out: &mut Vec<String>) {
+    let Some(pos) = text.find(TRAJECTORY_HEADER) else {
+        return;
+    };
+    let after = &text[pos + TRAJECTORY_HEADER.len()..];
+    for line in after.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("- ") {
+            if rest.contains("-> [art:") {
+                out.push(format!("- {rest}"));
+            }
+        } else if trimmed.ends_with(':') || trimmed.starts_with('[') {
+            break;
+        }
+    }
+}
+
+/// Deterministically extract `<= max_lines` one-line `[art:<64-hex> | status | B]` tool receipts
+/// from messages about to be dropped by compaction or emergency shrink (`D3` / `M4`), merging any
+/// capsules already recorded in an earlier compacted summary message.
+pub fn extract_dropped_tool_trajectory_capsules(
+    dropped_slice: &[LlmMessage],
+    max_lines: usize,
+) -> Vec<String> {
+    if max_lines == 0 || dropped_slice.is_empty() {
+        return Vec::new();
+    }
+    let mut raw_lines: Vec<String> = Vec::new();
+    let mut call_arg_by_id: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+
+    for msg in dropped_slice {
+        match msg {
+            LlmMessage::User { content } => {
+                harvest_prior_trajectory_lines_from_text(content, &mut raw_lines);
+            }
+            LlmMessage::Assistant { tool_calls, .. } => {
+                for tc in tool_calls {
+                    call_arg_by_id
+                        .insert(tc.id.clone(), extract_brief_tool_call_arg(&tc.arguments));
+                }
+            }
+            LlmMessage::ToolResult {
+                tool_call_id,
+                name,
+                content,
+                is_error,
+            } => {
+                let capsule = if content.trim_start().starts_with("[art:") {
+                    collapse_ws(content.trim())
+                } else {
+                    summarize_tool_output_one_line(content, *is_error)
+                };
+                let arg = call_arg_by_id
+                    .get(tool_call_id)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                raw_lines.push(format!("- {name}({arg}) -> {capsule}"));
+            }
+        }
+    }
+
+    let mut deduped: Vec<String> = Vec::with_capacity(raw_lines.len());
+    let mut seen: HashSet<String> = HashSet::new();
+    for line in raw_lines {
+        if seen.insert(line.clone()) {
+            deduped.push(line);
+        }
+    }
+    if deduped.len() <= max_lines {
+        return deduped;
+    }
+
+    // Prioritize lines carrying real `[art:<hex>` hashes while preserving chronological order.
+    let mut keep_indices: Vec<usize> = Vec::with_capacity(max_lines);
+    for (idx, line) in deduped.iter().enumerate().rev() {
+        if !line.contains("[art:none ") {
+            keep_indices.push(idx);
+            if keep_indices.len() >= max_lines {
+                break;
+            }
+        }
+    }
+    if keep_indices.len() < max_lines {
+        for idx in (0..deduped.len()).rev() {
+            if !keep_indices.contains(&idx) {
+                keep_indices.push(idx);
+                if keep_indices.len() >= max_lines {
+                    break;
+                }
+            }
+        }
+    }
+    keep_indices.sort_unstable();
+    keep_indices
+        .into_iter()
+        .map(|idx| deduped[idx].clone())
+        .collect()
+}
+
+/// Compute a message-aligned tail start index that never orphans `ToolResult` messages and always
+/// includes at least the complete last `(Assistant + paired ToolResults)` turn unit (`D3` / `S3`).
+pub fn aligned_tail_start_preserving_last_turn_unit(
+    history: &[LlmMessage],
+    desired_keep_messages: usize,
+    only_last_turn_unit: bool,
+) -> usize {
+    if history.is_empty() {
+        return 0;
+    }
+    let last_asst_idx = history
+        .iter()
+        .rposition(|m| matches!(m, LlmMessage::Assistant { .. }));
+    if only_last_turn_unit {
+        return last_asst_idx.unwrap_or_else(|| history.len().saturating_sub(1));
+    }
+    let mut start = history.len().saturating_sub(desired_keep_messages);
+    if let Some(last_a) = last_asst_idx {
+        start = start.min(last_a);
+    }
+    while start < history.len() && matches!(history[start], LlmMessage::ToolResult { .. }) {
+        start += 1;
+    }
+    start
+}
+
+/// Emergency in-place history shrinker for overflow recovery (`retry_attempt = 1` or `2`):
+/// preserves `messages[0]` (folding oversized content), replaces dropped middle turns with
+/// `<= 40` `[art:<64-hex> | status | B]` receipt capsules (`M4`), and on `retry_attempt >= 2`
+/// retains the complete last `(Assistant + paired ToolResults)` atomic turn unit (`S3`).
+pub fn emergency_shrink_history_in_place(history: &mut Vec<LlmMessage>, retry_attempt: usize) {
+    if history.is_empty() {
+        return;
+    }
+    let first_cap = if retry_attempt >= 2 { 2_800 } else { 5_600 };
+    if let LlmMessage::User { content } = &mut history[0]
+        && content.chars().count() > first_cap
+    {
+        // Preserve any embedded `TRAJECTORY_HEADER` lines at the bottom of `messages[0]` before clipping!
+        let mut prior_caps = Vec::new();
+        harvest_prior_trajectory_lines_from_text(content, &mut prior_caps);
+        let mut clipped = clip_head_tail(content, first_cap);
+        if !prior_caps.is_empty() && !clipped.contains(TRAJECTORY_HEADER) {
+            clipped.push('\n');
+            clipped.push_str(TRAJECTORY_HEADER);
+            for line in prior_caps.into_iter().take(MAX_DROPPED_TRAJECTORY_CAPSULES) {
+                clipped.push('\n');
+                clipped.push_str(&line);
+            }
+        }
+        *content = clipped;
+    }
+
+    if history.len() > 2 {
+        let raw_tail_start = if retry_attempt >= 2 {
+            aligned_tail_start_preserving_last_turn_unit(history, 0, true).max(1)
+        } else {
+            aligned_tail_start_preserving_last_turn_unit(history, 6, false).max(1)
+        };
+        if raw_tail_start > 1 && raw_tail_start < history.len() {
+            let capsules = extract_dropped_tool_trajectory_capsules(
+                &history[..raw_tail_start],
+                MAX_DROPPED_TRAJECTORY_CAPSULES,
+            );
+            let mut tail = history.split_off(raw_tail_start);
+            history.truncate(1);
+            let mut trim_notice =
+                String::from("[CONTEXT EMERGENCY TRIMMED — DROPPED TURN RECEIPTS PRESERVED]");
+            if !capsules.is_empty() {
+                trim_notice.push('\n');
+                trim_notice.push_str(TRAJECTORY_HEADER);
+                for line in capsules {
+                    trim_notice.push('\n');
+                    trim_notice.push_str(&line);
+                }
+            }
+            history.push(LlmMessage::User {
+                content: trim_notice,
+            });
+            history.append(&mut tail);
+        }
+    }
+
+    let per_tool_cap = if retry_attempt >= 2 { 1_200 } else { 2_400 };
+    for msg in history.iter_mut().skip(1) {
+        if let LlmMessage::ToolResult { content, .. } = msg
+            && content.chars().count() > per_tool_cap
+        {
+            *content = fold_tool_output(content, per_tool_cap);
+        }
+    }
+}
+
+/// Sliding-window context compaction with dynamic `Initial Mandate` budget (`M3`, `S2`) and
+/// `<= 40` preserved `[art:<64-hex> | status | B]` tool trajectory capsules (`M4`).
+pub fn compact_history_sliding_with_options(
+    history: &mut Vec<LlmMessage>,
+    anchor_json: &str,
+    blackboard_json: &str,
+    shared_recon: &str,
+    initial_mandate: Option<&str>,
+    budget: CompactionBudget,
+) {
+    let _ = fold_stale_tool_outputs_in_history(history, STALE_TOOL_OUTPUT_TURN_AGE);
+    let mut start = aligned_tail_start_preserving_last_turn_unit(history, budget.keep_tail, false);
+
+    let bb_clipped = fold_tool_output(blackboard_json, budget.max_blackboard_chars);
+    let recon_clipped = clip_head_tail(shared_recon, budget.max_recon_chars);
+    let mandate_clipped = initial_mandate
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|m| clip_head_tail(m, budget.max_mandate_chars()));
+
+    let build_summary = |capsules: &[String]| -> String {
+        let mut summary = format!(
+            "[CONTEXT COMPACTED — RECENT TAIL PRESERVED + AUTHORITATIVE STATE]\n\
+             Anchor:\n{anchor_json}"
+        );
+        if let Some(ref mandate) = mandate_clipped {
+            summary.push_str("\nInitial Mandate:\n");
+            summary.push_str(mandate);
+        }
+        if !capsules.is_empty() {
+            summary.push('\n');
+            summary.push_str(TRAJECTORY_HEADER);
+            for line in capsules {
+                summary.push('\n');
+                summary.push_str(line);
+            }
+        }
+        summary.push_str("\nBlackboard:\n");
+        summary.push_str(&bb_clipped);
+        if !recon_clipped.trim().is_empty() {
+            summary.push_str("\nShared Workspace Recon:\n");
+            summary.push_str(&recon_clipped);
+        }
+        summary
+    };
+
+    // Advance `start` further if retained tail + summary would still exceed `budget.target_chars`,
+    // while never breaking the last atomic `(Assistant + paired ToolResults)` turn unit when possible.
+    let last_unit_start = aligned_tail_start_preserving_last_turn_unit(history, 0, true);
+    loop {
+        let cand_capsules = extract_dropped_tool_trajectory_capsules(
+            &history[..start],
+            MAX_DROPPED_TRAJECTORY_CAPSULES,
+        );
+        let cand_summary = build_summary(&cand_capsules);
+        let tail_slice = if start < history.len() {
+            &history[start..]
+        } else {
+            &[]
+        };
+        if tail_slice.len() <= 2
+            || start >= last_unit_start
+            || cand_summary.len() + estimate_history_chars(tail_slice) <= budget.target_chars
+        {
+            let tail = if start < history.len() {
+                history.split_off(start)
+            } else {
+                Vec::new()
+            };
+            history.clear();
+            history.push(LlmMessage::User {
+                content: cand_summary,
+            });
+            history.extend(tail);
+            return;
+        }
+        start += 1;
+        while start < history.len() && matches!(history[start], LlmMessage::ToolResult { .. }) {
+            start += 1;
+        }
+    }
+}
+
 /// Sliding-window context compaction that preserves the recent message tail cleanly
 /// (never stranding an orphan `ToolResult` without its preceding `Assistant` tool call)
 /// while enforcing a post-compaction byte budget so consecutive turns never thrash.
@@ -355,42 +722,14 @@ pub fn compact_history_sliding(
     shared_recon: &str,
     keep_tail: usize,
 ) {
-    let _ = fold_stale_tool_outputs_in_history(history, STALE_TOOL_OUTPUT_TURN_AGE);
-    let mut start = history.len().saturating_sub(keep_tail);
-    while start < history.len() && matches!(history[start], LlmMessage::ToolResult { .. }) {
-        start += 1;
-    }
-    let mut tail = if start < history.len() {
-        history.split_off(start)
-    } else {
-        Vec::new()
-    };
-    history.clear();
-
-    let bb_clipped = fold_tool_output(blackboard_json, MAX_COMPACT_BLACKBOARD_CHARS);
-    let recon_clipped = clip_head_tail(shared_recon, MAX_SHARED_RECON_CHARS);
-    let mut summary = format!(
-        "[CONTEXT COMPACTED — RECENT TAIL PRESERVED + AUTHORITATIVE STATE]\n\
-         Anchor:\n{anchor_json}\n\
-         Blackboard:\n{bb_clipped}"
+    compact_history_sliding_with_options(
+        history,
+        anchor_json,
+        blackboard_json,
+        shared_recon,
+        None,
+        CompactionBudget::standard(keep_tail, 0),
     );
-    if !recon_clipped.trim().is_empty() {
-        summary.push_str("\nShared Workspace Recon:\n");
-        summary.push_str(&recon_clipped);
-    }
-
-    // Shrink tail dynamically if retained messages + summary still exceed the post-compaction
-    // target budget, preventing turn-by-turn compaction thrashing.
-    while tail.len() > 2 && summary.len() + estimate_history_chars(&tail) > COMPACTION_TARGET_CHARS
-    {
-        tail.remove(0);
-        while !tail.is_empty() && matches!(tail[0], LlmMessage::ToolResult { .. }) {
-            tail.remove(0);
-        }
-    }
-
-    history.push(LlmMessage::User { content: summary });
-    history.extend(tail);
 }
 
 pub fn clip_head_tail(text: &str, max_chars: usize) -> String {
@@ -505,7 +844,7 @@ pub fn compile_scoped_recon_excerpt(raw: &str, focus_seeds: &[String], max_chars
         "session",
         "authorization",
     ];
-    const SIGNAL_TAGS: &[&str] = &["[lead-for-planner]", "[vuln]", "[leak]", "[observed]"];
+    const SIGNAL_TAGS: &[&str] = &["[lead-for-planner]", "[vuln]", "[leak]"];
 
     let mut is_p1 = vec![false; n];
     let mut direct_p2 = vec![false; n];
@@ -689,11 +1028,51 @@ pub fn compile_scoped_recon_excerpt(raw: &str, focus_seeds: &[String], max_chars
     }
 
     let rendered = out_lines.join("\n");
-    if rendered.chars().count() <= max_chars {
-        rendered
+    let annotated = annotate_unverified_defended_lines(&rendered);
+    if annotated.chars().count() <= max_chars {
+        annotated
     } else {
-        clip_head_tail(&rendered, max_chars)
+        clip_head_tail(&annotated, max_chars)
     }
+}
+
+fn line_has_hex_evidence_hash(line: &str) -> bool {
+    if line.to_ascii_lowercase().contains("artifact:") {
+        return true;
+    }
+    let mut run = 0usize;
+    for b in line.bytes() {
+        if b.is_ascii_hexdigit() {
+            run += 1;
+            if run >= 12 {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
+}
+
+/// Tag `[DEFENDED]` lines lacking a concrete evidence artifact hash with read-only
+/// ` [unverified sample]` in projected workspace excerpts (`v4.2.2` `P1.3`).
+pub fn annotate_unverified_defended_lines(raw: &str) -> String {
+    if !raw.to_ascii_uppercase().contains("[DEFENDED]") {
+        return raw.to_string();
+    }
+    raw.lines()
+        .map(|line| {
+            if line.to_ascii_uppercase().contains("[DEFENDED]")
+                && !line.contains("[unverified sample]")
+                && !line_has_hex_evidence_hash(line)
+            {
+                format!("{line} [unverified sample]")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Build a compact snapshot of shared files in `workspace/` plus `RECON_STATE.md` /
@@ -736,7 +1115,12 @@ pub fn load_shared_workspace_snapshot(broker: &RuntimeBroker) -> String {
         if let Ok(raw) = broker.fs_read(&candidate, None, None)
             && !raw.trim().is_empty()
         {
-            let clipped = clip_head_tail(raw.trim(), remaining_budget);
+            let prepared = if candidate.ends_with(".md") {
+                annotate_unverified_defended_lines(raw.trim())
+            } else {
+                raw.trim().to_string()
+            };
+            let clipped = clip_head_tail(&prepared, remaining_budget);
             remaining_budget = remaining_budget.saturating_sub(clipped.chars().count());
             sections.push(format!("--- {candidate} ---\n{clipped}"));
         }
@@ -821,7 +1205,7 @@ pub fn load_worker_workspace_snapshot_scoped(
 
     let mut remaining_budget = recon_budget_chars;
     let mut recon_files: Vec<String> = Vec::new();
-    for primary in ["RECON_STATE.md", "recon_state.json", "auth_profiles.json"] {
+    for primary in ["RECON_STATE.md", "recon_state.json"] {
         if files.iter().any(|f| f == primary) {
             recon_files.push(primary.to_string());
         }
@@ -841,6 +1225,15 @@ pub fn load_worker_workspace_snapshot_scoped(
         if let Ok(raw) = broker.fs_read(&candidate, None, None)
             && !raw.trim().is_empty()
         {
+            // `v4.4` `A7` (`Safeguard #11`): Watermarked `RECON_STATE.md` is a materialized view of
+            // `CaseState.notes` whose 4 targeted slots (`<= 5,800` chars) are ALREADY projected into
+            // `ScopedContextLens` — skip duplicate file injection and eliminate `omitted` re-read bait!
+            // Unwatermarked raw files (e.g. direct `RuntimeBroker::fs_write` fixtures) fall back cleanly.
+            if candidate.eq_ignore_ascii_case("RECON_STATE.md")
+                && raw.starts_with(holmes_kernel::RECON_VIEW_WATERMARK_PREFIX)
+            {
+                continue;
+            }
             let clipped = if candidate.ends_with(".md") {
                 compile_scoped_recon_excerpt(raw.trim(), focus_seeds, remaining_budget)
             } else {
@@ -853,11 +1246,13 @@ pub fn load_worker_workspace_snapshot_scoped(
 
     let has_local_recon = files.iter().any(|f| f == "RECON_STATE.md");
     let has_local_auth = files.iter().any(|f| f == "auth_profiles.json");
-    if let Some(program_id) = state_r
-        .program_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    if !state_r.policy.isolate_case_scope
+        && let Some(program_id) = state_r
+            .program_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        && !holmes_kernel::is_dedicated_isolated_program_prefix(program_id)
         && let Some(root_dir) = broker.store().directory().parent()
     {
         let prog_store = AssetProgramStore::new(root_dir.join("platform/programs"));
@@ -1048,7 +1443,13 @@ pub fn sync_and_load_program_context(
     include_shared_auth: bool,
 ) -> Option<String> {
     let state = broker.store().read_arc().ok()?;
+    if state.policy.isolate_case_scope {
+        return None;
+    }
     let program_id = state.program_id.as_deref()?;
+    if holmes_kernel::is_dedicated_isolated_program_prefix(program_id) {
+        return None;
+    }
     let root_dir = broker.store().directory().parent()?;
     let prog_store = AssetProgramStore::new(root_dir.join("platform/programs"));
     let prog = prog_store.sync_from_case(program_id, &state).ok()?;
@@ -1186,12 +1587,18 @@ pub fn compile_estate_neighborhood_prior(
     focus_seeds: &[String],
     max_chars: usize,
 ) -> Option<String> {
+    if state_r.policy.isolate_case_scope {
+        return None;
+    }
     let estate = broker.estate_graph()?;
     let program_id = state_r
         .program_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
+    if holmes_kernel::is_dedicated_isolated_program_prefix(program_id) {
+        return None;
+    }
     if max_chars == 0 {
         return None;
     }

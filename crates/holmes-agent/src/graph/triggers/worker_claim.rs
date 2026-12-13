@@ -107,9 +107,80 @@ pub fn extract_intent_lease_origins(state: &CaseState, intent: &Intent) -> BTree
     origins
 }
 
-/// Valve 4: Maximum concurrent `Claimed` `IntentKind::DeepStrike` intents (`ceil(max_workers / 2)`).
+/// Valve 4: Baseline concurrent `Claimed` `IntentKind::DeepStrike` cap (`ceil(max_workers / 2)`).
 pub fn max_concurrent_deep_strikes(state: &CaseState) -> usize {
     (state.policy.max_concurrent_workers.clamp(1, 16) as usize).div_ceil(2)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TacticalConcurrencyLane {
+    Recon,
+    ExploitAndChain,
+    Verify,
+}
+
+pub fn classify_intent_concurrency_lane(kind: IntentKind) -> TacticalConcurrencyLane {
+    match kind {
+        IntentKind::Explore | IntentKind::ModuleMap => TacticalConcurrencyLane::Recon,
+        IntentKind::DeepStrike
+        | IntentKind::DeepDive
+        | IntentKind::Chain
+        | IntentKind::ProbeSynthesis => TacticalConcurrencyLane::ExploitAndChain,
+        IntentKind::Verify => TacticalConcurrencyLane::Verify,
+    }
+}
+
+/// VoI-density-aware dynamic concurrency allocation across `{Recon, ExploitAndChain, Verify}` (`v4.5` Wave 3 `Review §4.8`).
+///
+/// - Whenever claimable `Recon` (`Explore | ModuleMap`) intents ARE waiting in the queue, enforces
+///   the `div_ceil(2)` / `>= 1` Recon anti-starvation floor (`max_concurrent_deep_strikes`).
+/// - Whenever NO claimable `Recon` intents remain in the queue, lifts the `div_ceil(2)` cap so
+///   `ExploitAndChain` (`DeepStrike | DeepDive | Chain | ProbeSynthesis`) can utilize up to
+///   100% of `max_workers` slots!
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoiConcurrencyCaps {
+    pub max_workers: usize,
+    pub has_recon_waiting: bool,
+    pub has_verify_waiting: bool,
+    pub deep_strike_cap: usize,
+    pub exploit_and_chain_cap: usize,
+}
+
+pub fn compute_voi_concurrency_caps(
+    state: &CaseState,
+    lease_eligible: &[&Intent],
+) -> VoiConcurrencyCaps {
+    let max_workers = state.policy.max_concurrent_workers.clamp(1, 16) as usize;
+    let mut has_recon_waiting = false;
+    let mut has_verify_waiting = false;
+    for cand in lease_eligible {
+        match classify_intent_concurrency_lane(cand.kind) {
+            TacticalConcurrencyLane::Recon => {
+                has_recon_waiting = true;
+            }
+            TacticalConcurrencyLane::ExploitAndChain => {}
+            TacticalConcurrencyLane::Verify => {
+                has_verify_waiting = true;
+            }
+        }
+    }
+    if !has_recon_waiting {
+        return VoiConcurrencyCaps {
+            max_workers,
+            has_recon_waiting: false,
+            has_verify_waiting,
+            deep_strike_cap: max_workers,
+            exploit_and_chain_cap: max_workers,
+        };
+    }
+    let base_cap = max_concurrent_deep_strikes(state);
+    VoiConcurrencyCaps {
+        max_workers,
+        has_recon_waiting: true,
+        has_verify_waiting,
+        deep_strike_cap: base_cap,
+        exploit_and_chain_cap: base_cap,
+    }
 }
 
 fn passes_session_mutation_lease(
@@ -163,21 +234,27 @@ pub fn evaluate_e2_worker_intent_claim(
         .into_iter()
         .filter(|c| passes_session_mutation_lease(state, c, &active_inflight))
         .collect();
-    let has_non_deep_strike_waiting = lease_eligible
-        .iter()
-        .any(|c| c.kind != IntentKind::DeepStrike);
+    let voi_caps = compute_voi_concurrency_caps(state, &lease_eligible);
     let inflight_strikes = active_inflight
         .iter()
         .filter(|i| i.kind == IntentKind::DeepStrike)
         .count();
-    let strike_cap = if has_non_deep_strike_waiting {
-        max_concurrent_deep_strikes(state)
-    } else {
-        state.policy.max_concurrent_workers.clamp(1, 16) as usize
-    };
+    let inflight_exploit_and_chain = active_inflight
+        .iter()
+        .filter(|i| {
+            classify_intent_concurrency_lane(i.kind) == TacticalConcurrencyLane::ExploitAndChain
+        })
+        .count();
     let candidates: Vec<&Intent> = lease_eligible
         .into_iter()
-        .filter(|c| c.kind != IntentKind::DeepStrike || inflight_strikes < strike_cap)
+        .filter(|c| match classify_intent_concurrency_lane(c.kind) {
+            TacticalConcurrencyLane::Recon | TacticalConcurrencyLane::Verify => true,
+            TacticalConcurrencyLane::ExploitAndChain => {
+                inflight_exploit_and_chain < voi_caps.exploit_and_chain_cap
+                    && (c.kind != IntentKind::DeepStrike
+                        || inflight_strikes < voi_caps.deep_strike_cap)
+            }
+        })
         .collect();
     if candidates.is_empty() {
         return None;

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use holmes_kernel::{ActorRole, RiskActionClass};
 use serde::Deserialize;
@@ -249,6 +249,88 @@ pub(super) async fn post_evolution_snapshot(
     Ok(Json(json!({
         "ok": true,
         "generation": format!("gen-{:04}", manifest.active_generation),
+        "manifest": manifest,
+    })))
+}
+
+pub(super) async fn get_experience_telemetry(
+    State(state): State<AppState>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let store = holmes_kernel::ExperienceTelemetryStore::new(state.evolution_dir());
+    let summary = store
+        .summarize_experience_telemetry()
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::to_value(summary).unwrap_or(Value::Null)))
+}
+
+#[derive(Default, Deserialize)]
+pub(super) struct DrReportQuery {
+    #[serde(default)]
+    now_ms: Option<u64>,
+    #[serde(default)]
+    min_maturity_window_ms: Option<u64>,
+}
+
+pub(super) async fn get_evolution_dr_report(
+    State(state): State<AppState>,
+    Query(query): Query<DrReportQuery>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let evo = state.evolution_store();
+    let now_ms = query.now_ms.unwrap_or_else(holmes_kernel::unix_millis);
+    let min_maturity_window_ms = query
+        .min_maturity_window_ms
+        .unwrap_or(holmes_kernel::DEFAULT_DR_MATURITY_WINDOW_MS);
+    let report = evo
+        .evaluate_doubly_robust_report(now_ms, min_maturity_window_ms)
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::to_value(report).unwrap_or(Value::Null)))
+}
+
+pub(super) async fn post_evolution_challenger(
+    State(state): State<AppState>,
+    Json(req): Json<holmes_kernel::ChallengerGenerationSpec>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let evo = state.evolution_store();
+    let manifest = evo
+        .stage_challenger_generation(ActorRole::Operator, req)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({
+        "ok": true,
+        "manifest": manifest,
+    })))
+}
+
+#[derive(Default, Deserialize)]
+pub(super) struct PromoteChallengerReq {
+    #[serde(default)]
+    asset_id: Option<String>,
+    #[serde(default)]
+    now_ms: Option<u64>,
+    #[serde(default)]
+    min_maturity_window_ms: Option<u64>,
+}
+
+pub(super) async fn post_evolution_challenger_promote(
+    State(state): State<AppState>,
+    body: Option<Json<PromoteChallengerReq>>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let evo = state.evolution_store();
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let now_ms = req.now_ms.unwrap_or_else(holmes_kernel::unix_millis);
+    let min_maturity_window_ms = req
+        .min_maturity_window_ms
+        .unwrap_or(holmes_kernel::DEFAULT_DR_MATURITY_WINDOW_MS);
+    let manifest = evo
+        .promote_challenger_generation(
+            ActorRole::Operator,
+            req.asset_id.as_deref(),
+            now_ms,
+            min_maturity_window_ms,
+        )
+        .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
+    Ok(Json(json!({
+        "ok": true,
+        "champion_generation": manifest.champion_generation,
         "manifest": manifest,
     })))
 }

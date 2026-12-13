@@ -8,6 +8,7 @@ mod synthesize_seq;
 
 pub(crate) use curate::build_compact_findings_batch_json;
 pub(crate) use dedup::auto_merge_duplicate_findings_in_ledger;
+pub(crate) use synthesize_seq::try_extract_step0_original_artifact_replay;
 
 use self::curate::build_findings_detail_json;
 use crate::tools::{ToolContext, ToolExecutor};

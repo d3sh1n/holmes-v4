@@ -17,8 +17,9 @@ use url::Url;
 use uuid::Uuid;
 
 use super::capture::{
-    authorize_proxy_action, proxy_observation, read_chunked_request_body,
-    record_proxy_execution_async, refuse_proxy_request, write_proxy_blocked_response,
+    authorize_proxy_action, is_proxy_sensitive_auth_header, proxy_observation,
+    read_chunked_request_body, record_proxy_execution_async, refuse_proxy_request,
+    stamp_proxy_execution_attempt_with_hint, truncate_utf8_bytes, write_proxy_blocked_response,
     write_simple_response,
 };
 use super::mitm_tls::{
@@ -685,6 +686,8 @@ pub(super) async fn handle_client(
     let method_upper = method_str.to_ascii_uppercase();
     let pattern_key = format!("{method_upper} {canonical_url}");
     let body_text_preview = String::from_utf8_lossy(&req_body);
+    let req_body_preview_16k: Option<String> =
+        (!req_body.is_empty()).then(|| truncate_utf8_bytes(&req_body, 16 * 1024));
 
     // Operator bans & pending holds bind on proxied traffic exactly like on native `http_request`.
     if let Some(rule) = case.policy.denied_by(&host, parsed.path()) {
@@ -699,9 +702,12 @@ pub(super) async fn handle_client(
             now_ms(),
             &format!("blocked by operator ban `{}`", rule.label),
             proxy_observation(
+                Some(&case),
                 &refused_id,
                 &method_upper,
                 &parsed,
+                &req_headers,
+                req_body_preview_16k.as_deref(),
                 None,
                 EndpointSignal::Denied,
                 None,
@@ -728,9 +734,12 @@ pub(super) async fn handle_client(
             now_ms(),
             &err.to_string(),
             proxy_observation(
+                Some(&case),
                 &refused_id,
                 &method_upper,
                 &parsed,
+                &req_headers,
+                req_body_preview_16k.as_deref(),
                 None,
                 EndpointSignal::Denied,
                 None,
@@ -776,9 +785,12 @@ pub(super) async fn handle_client(
                 now_ms(),
                 &err.to_string(),
                 proxy_observation(
+                    Some(&case),
                     &refused_id,
                     &method_upper,
                     &parsed,
+                    &req_headers,
+                    req_body_preview_16k.as_deref(),
                     None,
                     EndpointSignal::Denied,
                     None,
@@ -823,9 +835,12 @@ pub(super) async fn handle_client(
             started_at_ms,
             "blocked by boundary policy",
             proxy_observation(
+                Some(&case),
                 &exec_id,
                 &method_upper,
                 &parsed,
+                &req_headers,
+                req_body_preview_16k.as_deref(),
                 None,
                 EndpointSignal::Denied,
                 None,
@@ -849,6 +864,7 @@ pub(super) async fn handle_client(
             } else {
                 DenialKind::CaseNotRunnable
             };
+            let fallback_case = state.store.read_arc().ok();
             refuse_proxy_request(
                 &state,
                 &mut client_stream,
@@ -859,9 +875,12 @@ pub(super) async fn handle_client(
                 started_at_ms,
                 &msg,
                 proxy_observation(
+                    fallback_case.as_deref(),
                     &exec_id,
                     &method_upper,
                     &parsed,
+                    &req_headers,
+                    req_body_preview_16k.as_deref(),
                     None,
                     EndpointSignal::Denied,
                     None,
@@ -887,9 +906,12 @@ pub(super) async fn handle_client(
             started_at_ms,
             &format!("blocked by operator ban `{}`", rule.label),
             proxy_observation(
+                Some(&case),
                 &exec_id,
                 &method_upper,
                 &parsed,
+                &req_headers,
+                req_body_preview_16k.as_deref(),
                 None,
                 EndpointSignal::Denied,
                 None,
@@ -915,9 +937,12 @@ pub(super) async fn handle_client(
             started_at_ms,
             &err.to_string(),
             proxy_observation(
+                Some(&case),
                 &exec_id,
                 &method_upper,
                 &parsed,
+                &req_headers,
+                req_body_preview_16k.as_deref(),
                 None,
                 EndpointSignal::Denied,
                 None,
@@ -942,9 +967,12 @@ pub(super) async fn handle_client(
             started_at_ms,
             "target removed from scope while awaiting approval",
             proxy_observation(
+                Some(&case),
                 &exec_id,
                 &method_upper,
                 &parsed,
+                &req_headers,
+                req_body_preview_16k.as_deref(),
                 None,
                 EndpointSignal::Denied,
                 None,
@@ -1001,9 +1029,12 @@ pub(super) async fn handle_client(
                 started_at_ms,
                 &msg,
                 proxy_observation(
+                    Some(&case),
                     &exec_id,
                     &method_upper,
                     &parsed,
+                    &req_headers,
+                    req_body_preview_16k.as_deref(),
                     None,
                     EndpointSignal::Denied,
                     None,
@@ -1118,9 +1149,12 @@ pub(super) async fn handle_client(
             started_at_ms,
             &err.to_string(),
             proxy_observation(
+                Some(&case),
                 &exec_id,
                 &method_upper,
                 &parsed,
+                &req_headers,
+                req_body_preview_16k.as_deref(),
                 None,
                 EndpointSignal::Denied,
                 None,
@@ -1210,9 +1244,12 @@ pub(super) async fn handle_client(
                                 intent_id: None,
                                 error: Some(format!("upstream response body error: {err}")),
                                 endpoint: proxy_observation(
+                                    Some(&case),
                                     &exec_id,
                                     &method_upper,
                                     &parsed,
+                                    &req_headers,
+                                    req_body_preview_16k.as_deref(),
                                     None,
                                     EndpointSignal::TransportError,
                                     None,
@@ -1223,6 +1260,7 @@ pub(super) async fn handle_client(
                                 ),
                                 intel_usage: None,
                                 denial_kind: None,
+                                attempt_id: None,
                             },
                         )
                         .await;
@@ -1242,30 +1280,58 @@ pub(super) async fn handle_client(
 
             let mut req_headers_map: BTreeMap<String, String> = BTreeMap::new();
             for (k, v) in &req_headers {
-                if k.eq_ignore_ascii_case("proxy-authorization") {
+                let lc = k.trim().to_ascii_lowercase();
+                if lc.is_empty() || lc == "proxy-connection" {
                     continue;
                 }
-                req_headers_map
-                    .entry(k.to_ascii_lowercase())
-                    .and_modify(|existing| {
-                        existing.push('\n');
-                        existing.push_str(v);
-                    })
-                    .or_insert_with(|| v.clone());
+                if is_proxy_sensitive_auth_header(&lc) {
+                    req_headers_map.insert(lc, "<redacted>".into());
+                } else {
+                    req_headers_map
+                        .entry(lc)
+                        .and_modify(|existing| {
+                            existing.push('\n');
+                            existing.push_str(v);
+                        })
+                        .or_insert_with(|| v.clone());
+                }
             }
+            let req_body_json = if req_body.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::String(truncate_utf8_bytes(&req_body, 65_536))
+            };
+            let is_binary_resp = crate::broker::detect_binary_response(&resp_headers, &resp_bytes);
+            let resp_body_full = if is_binary_resp {
+                format!(
+                    "[BINARY RESPONSE: {} bytes, content-type={}; raw bytes preserved in artifact — use shell_exec/curl to download to workspace for binary analysis]",
+                    total_body_len,
+                    resp_headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                        .map(|(_, v)| v.as_str())
+                        .unwrap_or("unknown")
+                )
+            } else {
+                let clean_bytes = resp_bytes
+                    .strip_prefix(&[0xEF, 0xBB, 0xBF])
+                    .unwrap_or(&resp_bytes);
+                String::from_utf8_lossy(&clean_bytes[..clean_bytes.len().min(262_144)]).into_owned()
+            };
             let capture = serde_json::json!({
                 "request": {
                     "method": method_upper,
                     "url": canonical_url,
                     "headers": req_headers_map,
-                    "body_preview": String::from_utf8_lossy(&req_body[..req_body.len().min(65536)]),
+                    "body": req_body_json,
                 },
                 "response": {
                     "status": status.as_u16(),
                     "headers": resp_headers,
                     "set_cookies": set_cookies,
+                    "is_binary": is_binary_resp,
                     "body_len": total_body_len,
-                    "body_preview": String::from_utf8_lossy(&resp_bytes[..resp_bytes.len().min(262144)]),
+                    "body": resp_body_full,
                 }
             });
             let cap_bytes = serde_json::to_vec_pretty(&capture).unwrap_or_default();
@@ -1276,12 +1342,14 @@ pub(super) async fn handle_client(
             let method_for_cap = method_upper.clone();
             let url_for_cap = canonical_url.clone();
             let parsed_for_cap = parsed.clone();
+            let req_headers_for_cap = req_headers.clone();
+            let req_body_preview_for_cap = req_body_preview_16k.clone();
             let resp_headers_for_cap = resp_headers.clone();
             let set_cookies_for_cap = set_cookies.clone();
-            let preview_slice =
-                String::from_utf8_lossy(&resp_bytes[..resp_bytes.len().min(16384)]).into_owned();
+            let preview_slice: String = resp_body_full.chars().take(16_000).collect();
             let resp_bytes_for_cap = resp_bytes.clone();
             let status_u16 = status.as_u16();
+            let task_attempt_hint = crate::broker::current_active_attempt_id();
             let _ = tokio::task::spawn_blocking(move || {
                 if !store_for_cap.directory().join("events.jsonl").is_file() {
                     return;
@@ -1319,22 +1387,21 @@ pub(super) async fn handle_client(
                         artifact_hash: meta.hash,
                     });
                 }
-                let hard_soft_404 = !crate::broker::detect_binary_response(
-                    &resp_headers_for_cap,
-                    &resp_bytes_for_cap,
-                ) && store_for_cap.read_arc().ok().is_some_and(|st| {
-                    let orig = holmes_kernel::normalize_web_origin_url(parsed_for_cap.as_str())
-                        .unwrap_or_else(|| parsed_for_cap.origin().ascii_serialization());
-                    crate::telemetry::is_calibrated_hard_spa_soft_404(
-                        &st,
-                        &orig,
-                        status_u16,
-                        parsed_for_cap.path(),
-                        &resp_headers_for_cap,
-                        &resp_bytes_for_cap,
-                    )
-                });
-                let _ = store_for_cap.record_execution(ExecutionRecord {
+                let latest_state = store_for_cap.read_arc().ok();
+                let hard_soft_404 = !is_binary_resp
+                    && latest_state.as_ref().is_some_and(|st| {
+                        let orig = holmes_kernel::normalize_web_origin_url(parsed_for_cap.as_str())
+                            .unwrap_or_else(|| parsed_for_cap.origin().ascii_serialization());
+                        crate::telemetry::is_calibrated_hard_spa_soft_404(
+                            st,
+                            &orig,
+                            status_u16,
+                            parsed_for_cap.path(),
+                            &resp_headers_for_cap,
+                            &resp_bytes_for_cap,
+                        )
+                    });
+                let mut rec = ExecutionRecord {
                     id: exec_id_for_cap.clone(),
                     actor: ActorRole::Runtime,
                     actor_id: "egress-proxy".into(),
@@ -1349,9 +1416,12 @@ pub(super) async fn handle_client(
                     intent_id: None,
                     error: None,
                     endpoint: proxy_observation(
+                        latest_state.as_deref(),
                         &exec_id_for_cap,
                         &method_for_cap,
                         &parsed_for_cap,
+                        &req_headers_for_cap,
+                        req_body_preview_for_cap.as_deref(),
                         Some(status_u16),
                         EndpointSignal::classify(
                             Some(status_u16),
@@ -1363,10 +1433,7 @@ pub(super) async fn handle_client(
                             .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
                             .map(|(_, v)| v.chars().take(128).collect()),
                         total_body_len as u64,
-                        if crate::broker::detect_binary_response(
-                            &resp_headers_for_cap,
-                            &resp_bytes_for_cap,
-                        ) {
+                        if is_binary_resp {
                             &[]
                         } else {
                             &resp_bytes_for_cap
@@ -1376,7 +1443,14 @@ pub(super) async fn handle_client(
                     ),
                     intel_usage: None,
                     denial_kind: None,
-                });
+                    attempt_id: None,
+                };
+                stamp_proxy_execution_attempt_with_hint(
+                    &store_for_cap,
+                    task_attempt_hint,
+                    &mut rec,
+                );
+                let _ = store_for_cap.record_execution(rec);
             })
             .await;
 
@@ -1428,9 +1502,12 @@ pub(super) async fn handle_client(
                     intent_id: None,
                     error: Some(err.to_string()),
                     endpoint: proxy_observation(
+                        Some(&case),
                         &exec_id,
                         &method_upper,
                         &parsed,
+                        &req_headers,
+                        req_body_preview_16k.as_deref(),
                         None,
                         EndpointSignal::TransportError,
                         None,
@@ -1441,6 +1518,7 @@ pub(super) async fn handle_client(
                     ),
                     intel_usage: None,
                     denial_kind: None,
+                    attempt_id: None,
                 },
             )
             .await;

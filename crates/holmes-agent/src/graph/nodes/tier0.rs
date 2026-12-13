@@ -112,7 +112,18 @@ pub(crate) fn run_tier0_seed_with_options(
     broker: &RuntimeBroker,
     split_web_recon: bool,
 ) -> Result<()> {
-    let state = broker.store().read_arc()?;
+    let mut state = broker.store().read_arc()?;
+    if state
+        .targets
+        .values()
+        .any(|t| matches!(t, TargetSpec::RepoPath { .. }))
+        && broker
+            .seed_greybox_repo_candidates(ActorRole::Runtime, "e0-greybox-seeder")
+            .is_ok_and(|rep| rep.observations_recorded > 0 || rep.notes_recorded > 0)
+        && let Ok(updated) = broker.store().read_arc()
+    {
+        state = updated;
+    }
     if !state.intents.is_empty() {
         return Ok(());
     }
@@ -157,7 +168,7 @@ pub(crate) fn run_tier0_seed_with_options(
                     "[Known Facts] Declared host `{host}` exposes ports [{port_list}]. | \
                      [Single Mandate] Enumerate and correlate exposed services across ports [{port_list}] (e.g. SMB/LDAP/Kerberos/HTTP) before deep exploitation. | \
                      [Scope] Host `{host}` ports [{port_list}]. | \
-                     [Deliverable] Record verified capabilities via `record_primitive`, reproducible issues via `propose_finding`, and service notes in `RECON_STATE.md`."
+                     [Deliverable] Record verified capabilities via `record_primitive`, reproducible issues via `propose_finding`, and pass structured service `takeaways` / `recon_contracts` in `complete_intent`."
                 ),
             )
         } else {
@@ -171,7 +182,7 @@ pub(crate) fn run_tier0_seed_with_options(
                     "[Known Facts] Declared service endpoint `{endpoint_label}` (`{primary_key}`). | \
                      [Single Mandate] Identify service protocol, banners, authentication boundary, and attack surface on `{endpoint_label}`. | \
                      [Scope] `{primary_key}`. | \
-                     [Deliverable] Persist verified primitives, findings, or dead ends and summarize observations in `RECON_STATE.md`."
+                     [Deliverable] Persist verified primitives, findings, or dead ends and pass concise observations via `complete_intent(takeaways=[...], recon_contracts=[...])`."
                 ),
             )
         };
@@ -187,6 +198,7 @@ pub(crate) fn run_tier0_seed_with_options(
                 target: Some(primary_key),
                 priority: 60,
                 status: IntentStatus::Open,
+                system1_origin: Some(holmes_kernel::System1IntentOrigin::Tier0SeedRecon),
                 ..Intent::default()
             },
         );
@@ -259,7 +271,7 @@ pub(crate) fn run_tier0_seed_with_options(
                             "[Known Facts] Authorized web origin `{origin}`{note_hint}. | \
                              [Single Mandate] Run `web_surface_probe` on `{origin}` to establish Soft-404 baseline, fingerprint WAF/stack, inspect `.js.map` / JS bundles, and harvest concrete API routes, auth/session flows, and CSRF/signing contracts within the rapid recon budget. | \
                              [Scope] Origin `{origin}` rapid reconnaissance and auth/route contract mapping. | \
-                             [Deliverable] Persist verified credentials/capabilities via `save_auth_profile` / `record_primitive`, append concise route & contract bullets to `RECON_STATE.md`, and finish via `complete_intent(verdict={{\"kind\":\"recon_mapped\",\"summary\":\"...\"}})` so Strategist fans out phase-ordered exploitation intents."
+                             [Deliverable] Persist verified credentials/capabilities via `save_auth_profile` / `record_primitive`, and finish in one call via `complete_intent(disposition=\"recon_mapped\", summary=\"...\", recon_contracts=[...], takeaways=[...], anomaly_leads=[...])` so Strategist fans out phase-ordered exploitation intents."
                         ),
                     )
                 } else {
@@ -269,7 +281,7 @@ pub(crate) fn run_tier0_seed_with_options(
                             "[Known Facts] Authorized web origin `{origin}`{note_hint}. | \
                              [Single Mandate] Run `web_surface_probe` on `{origin}` first to establish Soft-404 baseline, fingerprint WAF/stack, check `.js.map` SourceMap exposure, and extract frontend JS API routes and client secrets/crypto; then test pre-auth and `auth_profiles.json` surfaces across config leaks, auth/session flaws, CORS/open-redirect, access control, and injection/XSS/SSRF. | \
                              [Scope] Origin `{origin}` (for origin-wide config/middleware/build issues, consolidate with `granularity=\"origin_config\"` and `root_cause_key=\"origin://{origin}#<slug>\"`). | \
-                             [Deliverable] Call `propose_finding` for each reproducible High/Medium/Low/Info security defect confirmed (persisting confirmed pre-auth findings before parking on missing credentials) and update `RECON_STATE.md`."
+                             [Deliverable] Call `propose_finding` for each reproducible High/Medium/Low/Info security defect confirmed (persisting confirmed pre-auth findings before parking on missing credentials) and pass structured `takeaways` / `recon_contracts` in `complete_intent`."
                         ),
                     )
                 }
@@ -280,7 +292,7 @@ pub(crate) fn run_tier0_seed_with_options(
                     "[Known Facts] Authorized CIDR range `{cidr}`. | \
                      [Single Mandate] Enumerate live hosts and exposed network/web services within `{cidr}`. | \
                      [Scope] CIDR `{cidr}`. | \
-                     [Deliverable] Register discovered assets via `discover_asset` and summarize active services in `RECON_STATE.md`."
+                     [Deliverable] Register discovered assets via `discover_asset` and pass active service `takeaways` in `complete_intent`."
                 ),
             ),
             TargetSpec::RepoPath { id, path, .. } => {
@@ -294,7 +306,7 @@ pub(crate) fn run_tier0_seed_with_options(
                         "[Known Facts] Source repository `repo:{id}` at `{path}` (top files: {preview}). | \
                          [Single Mandate] Map trust boundaries, authentication/state invariants, and untrusted input sinks. | \
                          [Scope] `repo:{id}` (`{path}`). | \
-                         [Deliverable] Record verified models, primitives, or reproducible `propose_finding` entries and summarize architecture in `RECON_STATE.md`."
+                         [Deliverable] Record verified models, primitives, or reproducible `propose_finding` entries and pass structured `recon_contracts` / `takeaways` in `complete_intent`."
                     ),
                 )
             }
@@ -308,7 +320,7 @@ pub(crate) fn run_tier0_seed_with_options(
                         "[Known Facts] Target `binary:{id}` ({fmt_label}) at `{path}`. | \
                          [Single Mandate] Inspect mitigations (`checksec`), imports, strings, and parser/crypto/memory entry points. | \
                          [Scope] `binary:{id}` (`{path}`). | \
-                         [Deliverable] Record verified memory/crypto/logic primitives or findings and append analysis notes to `RECON_STATE.md`."
+                         [Deliverable] Record verified memory/crypto/logic primitives or findings and pass analysis `takeaways` in `complete_intent`."
                     ),
                 )
             }
@@ -318,7 +330,7 @@ pub(crate) fn run_tier0_seed_with_options(
                     "[Known Facts] Target container lab `{id}` (`{image}`). | \
                      [Single Mandate] Assess exposed container surfaces, configurations, and application logic against the Case objective. | \
                      [Scope] `lab:{id}` (`{image}`). | \
-                     [Deliverable] Persist verified primitives and `propose_finding` entries and update `RECON_STATE.md`."
+                     [Deliverable] Persist verified primitives and `propose_finding` entries and pass `takeaways` / `recon_contracts` in `complete_intent`."
                 ),
             ),
             TargetSpec::HostPort { .. } => continue,
@@ -353,6 +365,7 @@ pub(crate) fn run_tier0_seed_with_options(
                 tactical_phase,
                 priority: seed_priority,
                 status: IntentStatus::Open,
+                system1_origin: Some(holmes_kernel::System1IntentOrigin::Tier0SeedRecon),
                 ..Intent::default()
             },
         );
@@ -453,19 +466,248 @@ fn ensure_origin_baseline_intents_inner(
                         "[Known Facts] Newly scoped web origin `{norm_orig}` lacks baseline characterization. | \
                          [Single Mandate] Run `web_surface_probe(origin=\"{norm_orig}\", check_cors=true)` first to establish Soft-404 baseline, CORS credentialed-reflection policy, and bundle/SourceMap inventory before deep endpoint testing. | \
                          [Scope] Origin `{norm_orig}` (consolidate origin-wide configuration or development-mode exposure under `granularity=\"origin_config\"` and `root_cause_key=\"origin://{norm_orig}#<slug>\"`). | \
-                         [Deliverable] Calibrate baseline signals, propose any reproducible origin-level finding once, and append environment notes to `RECON_STATE.md`."
+                         [Deliverable] Calibrate baseline signals, propose any reproducible origin-level finding once, and pass `recon_contracts` / `env_status` / `takeaways` in `complete_intent`."
                     ),
                     kind: IntentKind::Explore,
                     affinity: IntentAffinity::Stateless,
                     target: Some(key.clone()),
                     priority: 88,
                     status: IntentStatus::Open,
+                    system1_origin: Some(holmes_kernel::System1IntentOrigin::Tier0SeedRecon),
                     ..Intent::default()
                 },
             )
             .is_ok()
         {
             seeded += 1;
+        }
+    }
+    seeded
+}
+
+/// Deterministic Epoch-Gated Authenticated Surface Recon & Environmental-Unblock Seeder (`v4.3` §2.1):
+/// - Scenario A (`credential_epoch >= 1`): seeds at most ONE Band-2 `EpochSurfaceRecon` (`ModuleMap`)
+///   per `(epoch, origin)` whenever an active in-focus `WebOrigin` has NOT already achieved substantive
+///   business coverage in the preceding epoch (`!is_origin_already_substantively_mapped`).
+/// - Scenario B (`credential_epoch == 0`): if initial `Tier0SeedRecon` settled with `0` on-wire exchanges
+///   on `origin` (e.g. early Fake-IP DNS-SSRF / missing proxy block) and an Operator action / policy
+///   update occurred afterwards (`last_operator_action_revision > seed.updated_at_revision`), seeds at
+///   most ONE recovery `int-epoch-recon-e0-{slug}` pass.
+pub fn ensure_epoch_surface_recon_intents(broker: &RuntimeBroker) -> usize {
+    ensure_epoch_surface_recon_intents_inner(broker, false)
+}
+
+pub(crate) fn ensure_directed_epoch_surface_recon_intents(broker: &RuntimeBroker) -> usize {
+    ensure_epoch_surface_recon_intents_inner(broker, true)
+}
+
+fn ensure_epoch_surface_recon_intents_inner(
+    broker: &RuntimeBroker,
+    require_existing_origin_intent: bool,
+) -> usize {
+    let Ok(state) = broker.store().read_arc() else {
+        return 0;
+    };
+    if state.operational_state != CaseOperationalState::Active {
+        return 0;
+    }
+    let epoch = state.credential_epoch;
+    let vault_entries =
+        holmes_runtime::vault::ensure_case_vault_synced(broker.store()).unwrap_or_default();
+
+    let mut seeded = 0usize;
+    let mut seen_origins: BTreeSet<String> = BTreeSet::new();
+    for (key, target) in &state.targets {
+        if !matches!(target, TargetSpec::WebOrigin { .. }) {
+            continue;
+        }
+        let Some(norm_orig) = holmes_kernel::canonical_origin_dedup_key(target) else {
+            continue;
+        };
+        if state.is_target_str_out_of_focus(&norm_orig) && state.is_target_str_out_of_focus(key) {
+            continue;
+        }
+        if !seen_origins.insert(norm_orig.clone()) {
+            continue;
+        }
+
+        if require_existing_origin_intent {
+            let has_any = state.intents.values().any(|i| {
+                state
+                    .resolve_target_in_scope_web_origin(i.target.as_deref())
+                    .is_some_and(|o| o.eq_ignore_ascii_case(&norm_orig))
+            });
+            if !has_any {
+                continue;
+            }
+        }
+
+        // Never seed while any Band-2 recon intent targeting this origin is already Open or Claimed.
+        let has_inflight_band2_on_origin = state.intents.values().any(|i| {
+            matches!(i.status, IntentStatus::Open | IntentStatus::Claimed)
+                && i.created_by_role == Some(ActorRole::Runtime)
+                && matches!(
+                    i.system1_origin,
+                    Some(
+                        holmes_kernel::System1IntentOrigin::Tier0SeedRecon
+                            | holmes_kernel::System1IntentOrigin::EpochSurfaceRecon
+                    )
+                )
+                && state
+                    .resolve_target_in_scope_web_origin(i.target.as_deref())
+                    .is_some_and(|o| o.eq_ignore_ascii_case(&norm_orig))
+        });
+        if has_inflight_band2_on_origin {
+            continue;
+        }
+
+        let slug: String = norm_orig
+            .strip_prefix("https://")
+            .or_else(|| norm_orig.strip_prefix("http://"))
+            .unwrap_or(&norm_orig)
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect::<String>()
+            .trim_matches('-')
+            .chars()
+            .take(44)
+            .collect();
+        let intent_id = format!("int-epoch-recon-e{epoch}-{slug}");
+        if state.intents.contains_key(&intent_id) {
+            continue;
+        }
+
+        if epoch >= 1 {
+            // Scenario A: Skip when the previous credential epoch already mapped >= 3 substantive
+            // business handlers and >= 5 cumulative business operations (`v4.3` §2.1).
+            if state.is_origin_already_substantively_mapped(&norm_orig) {
+                continue;
+            }
+            let mut matching_roles: Vec<String> = Vec::new();
+            for entry in &vault_entries {
+                if let Some(role_name) = entry.get("role").and_then(serde_json::Value::as_str)
+                    && !role_name.trim().is_empty()
+                    && holmes_runtime::vault::profile_allows_target_origin(
+                        entry, &norm_orig, &state,
+                    )
+                    .is_ok()
+                    && !matching_roles
+                        .iter()
+                        .any(|r| r.eq_ignore_ascii_case(role_name))
+                {
+                    matching_roles.push(role_name.trim().to_string());
+                }
+            }
+            let preferred_role = matching_roles
+                .last()
+                .cloned()
+                .unwrap_or_else(|| "default".to_string());
+            let roles_display = if matching_roles.is_empty() {
+                "active vault / session primitive".to_string()
+            } else {
+                matching_roles.join(", ")
+            };
+
+            let title = format!(
+                "Epoch-{epoch} authenticated surface & JS architecture modeling for {norm_orig}"
+            );
+            let desc = format!(
+                "[Known Facts] Credential epoch advanced to `{epoch}` on `{norm_orig}` (available vault roles: `{roles_display}`; primary role: `{preferred_role}`). Prior epochs had `< 3` substantive business handlers reached. | \
+                 [Single Mandate] Map the authenticated application architecture BEFORE speculative exploitation: (1) run `web_surface_probe(origin=\"{norm_orig}\", auth_profile=\"{preferred_role}\", max_scripts=8, max_dynamic_chunks=14, check_cors=true)`; (2) if the page uses lazy/dynamic DOM components or static extraction yields `< 5` concrete business routes, open the authenticated landing page via `browser_launch(start_url=\"{norm_orig}/\", auth_profile=\"{preferred_role}\", wait_ms=5000)` -> `browser_sitemap` -> `browser_close` so live XHRs and loaded component JS automatically ingest into the endpoint ledger; (3) read the core DataLayer/API-wrapper & top business JS modules to model real URL assembly, CSRF/signing headers, and domain entities via `upsert_product_model` (citing non-AuthWall 2xx/JS/DOM `artifact_hashes`). | \
+                 [Scope] Authenticated surface & frontend JS contract modeling on `{norm_orig}`. | \
+                 [Deliverable] Grounded `upsert_product_model` and `complete_intent(disposition=\"recon_mapped\", summary=\"...\", recon_contracts=[...], takeaways=[...])`."
+            );
+            if broker
+                .store()
+                .upsert_intent(
+                    ActorRole::Runtime,
+                    "epoch-recon-seeder",
+                    Intent {
+                        id: intent_id,
+                        title,
+                        description: desc,
+                        kind: IntentKind::ModuleMap,
+                        affinity: IntentAffinity::Stateless,
+                        target: Some(key.clone()),
+                        tactical_phase: holmes_kernel::TacticalPhase::Phase1ReconAndKeyUnlock,
+                        surface_profile: holmes_kernel::SurfaceProfile::BrowserDom,
+                        priority: 92,
+                        status: IntentStatus::Open,
+                        system1_origin: Some(holmes_kernel::System1IntentOrigin::EpochSurfaceRecon),
+                        ..Intent::default()
+                    },
+                )
+                .is_ok()
+            {
+                seeded += 1;
+            }
+        } else {
+            // Scenario B (`epoch == 0`): Environmental / egress unblock recovery when initial
+            // `Tier0SeedRecon` settled with ZERO on-wire exchanges on `norm_orig` and an Operator
+            // policy/proxy update happened afterwards.
+            let settled_seed_max_rev = state
+                .intents
+                .values()
+                .filter(|i| {
+                    i.created_by_role == Some(ActorRole::Runtime)
+                        && i.system1_origin
+                            == Some(holmes_kernel::System1IntentOrigin::Tier0SeedRecon)
+                        && matches!(i.status, IntentStatus::Completed | IntentStatus::Exhausted)
+                        && state
+                            .resolve_target_in_scope_web_origin(i.target.as_deref())
+                            .is_some_and(|o| o.eq_ignore_ascii_case(&norm_orig))
+                })
+                .map(|i| i.updated_at_revision)
+                .max();
+            let any_wire_on_origin = state
+                .obs_by_artifact
+                .values()
+                .any(|o| o.on_wire && o.origin.eq_ignore_ascii_case(&norm_orig));
+            if let Some(seed_rev) = settled_seed_max_rev
+                && !any_wire_on_origin
+                && state.last_operator_action_revision > seed_rev
+            {
+                let title =
+                    format!("Post-unblock surface & JS contract reconnaissance for {norm_orig}");
+                let desc = format!(
+                    "[Known Facts] Initial seed recon on `{norm_orig}` completed with `0` target HTTP exchanges prior to Operator policy/egress update at rev `{}`. | \
+                     [Single Mandate] Re-run `web_surface_probe(origin=\"{norm_orig}\", max_scripts=8, max_dynamic_chunks=12, check_cors=true)` to establish Soft-404 baseline, harvest frontend JS modules & API contracts, and record grounded `upsert_product_model` + structured recon contracts. | \
+                     [Scope] Origin `{norm_orig}` initial surface mapping. | \
+                     [Deliverable] Grounded `upsert_product_model` (if reachable) and `complete_intent(disposition=\"recon_mapped\", summary=\"...\", recon_contracts=[...], env_status=\"...\", takeaways=[...])`.",
+                    state.last_operator_action_revision
+                );
+                if broker
+                    .store()
+                    .upsert_intent(
+                        ActorRole::Runtime,
+                        "epoch-recon-seeder",
+                        Intent {
+                            id: intent_id,
+                            title,
+                            description: desc,
+                            kind: IntentKind::ModuleMap,
+                            affinity: IntentAffinity::Stateless,
+                            target: Some(key.clone()),
+                            tactical_phase: holmes_kernel::TacticalPhase::Phase1ReconAndKeyUnlock,
+                            priority: 90,
+                            status: IntentStatus::Open,
+                            system1_origin: Some(
+                                holmes_kernel::System1IntentOrigin::EpochSurfaceRecon,
+                            ),
+                            ..Intent::default()
+                        },
+                    )
+                    .is_ok()
+                {
+                    seeded += 1;
+                }
+            }
         }
     }
     seeded

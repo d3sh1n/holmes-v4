@@ -18,13 +18,17 @@ pub mod broker;
 pub mod browser;
 pub mod browser_bundle;
 pub mod dns;
+pub mod oob_daemon;
 pub mod proxy;
 pub mod redaction;
 pub mod sandbox;
+pub mod session_bus;
 pub mod telemetry;
 pub mod traffic;
 pub mod vault;
+pub mod vault_structure;
 pub mod web_fetch;
+pub mod web_greybox;
 pub mod web_intel;
 pub mod wire_telemetry;
 pub use wire_telemetry as footprint;
@@ -36,23 +40,33 @@ use serde::{Deserialize, Serialize};
 
 pub use approval::ApprovalHub;
 pub use broker::{
-    BlindJudgeDecision, BlindJudgePacket, BlindJudgeVerdict, FileSearchHit, HttpBatchItemOutcome,
-    HttpBatchResponse, HttpProbeRequest, HttpProbeResponse, JwtCryptoFacts, MAX_HTTP_BATCH_ITEMS,
+    AttributedWireIngestContext, AttributedWireIngestResult, BlindJudgeDecision, BlindJudgePacket,
+    BlindJudgeVerdict, DEFAULT_EPHEMERAL_POC_TTL, DEFAULT_FS_READ_WINDOW_CHARS,
+    EphemeralPocRegistry, FileSearchHit, FsReadOptions, HttpBatchItemOutcome, HttpBatchResponse,
+    HttpCohortOptions, HttpCohortResponse, HttpCohortTelemetry, HttpProbeRequest,
+    HttpProbeResponse, JwtCryptoFacts, MAX_CONCURRENCY_COHORT_STREAMS, MAX_EPHEMERAL_POC_BYTES,
+    MAX_HTTP_BATCH_ITEMS, MAX_SHADOW_RECON_HARVEST_BYTES, MAX_WINDOWED_READ_BYTES,
+    MAX_WORKER_MUTATING_COHORT_STREAMS, RECON_ARCHIVE_MAX_SHARDS, RECON_ARCHIVE_SHARD_MAX_BYTES,
     RuntimeBroker, SCRIPT_RECEIPT_MEDIA_TYPE, SCRIPT_RECEIPTS_ENV, SemanticTruthJudge,
-    SharedGlobalProxy, ShellExecRequest, ShellExecResponse, classify_http_action,
-    classify_non_operator_command, detect_unkeyed_or_empty_secret_jwt, endpoint_role,
-    extract_jwt_identity_claims, inspect_credential_header_crypto_facts,
-    is_account_destruction_endpoint, is_forbidden_non_public_ip, max_risk_action_class,
-    normalize_workspace_rel_path, reclassify_shell_action_class, try_split_readonly_offline_argv,
+    SharedGlobalProxy, ShellExecRequest, ShellExecResponse, WirePlanRunOutcome,
+    classify_http_action, classify_non_operator_command, current_active_attempt_id,
+    detect_unkeyed_or_empty_secret_jwt, endpoint_role, extract_jwt_identity_claims,
+    inspect_credential_header_crypto_facts, is_account_destruction_endpoint,
+    is_forbidden_non_public_ip, max_risk_action_class, non_auth_request_headers_map,
+    normalize_workspace_rel_path, reclassify_shell_action_class,
+    resolve_effective_attempt_id_in_state, strict_physical_envelope_calibration,
+    try_split_readonly_offline_argv, validate_browser_navigation_url_zero_trust,
+    with_active_attempt_id,
 };
 pub use browser::{
-    BrowserActionRequest, BrowserDoctorCheck, BrowserDoctorReport, BrowserInstallOptions,
-    BrowserLauncher, BrowserManager, BrowserPlatform, BrowserRuntimeStatus,
-    BrowserScreenshotPayload, BrowserSlot, BrowserSlotSummary, CapturedJsDialog,
-    CapturedNetworkExchange, CdpClient, CdpEvent, DEFAULT_CFT_MIRROR, NetworkCaptureRing,
-    PINNED_CFT_VERSION, ReplayOverrides, ResolvedReplaySpec, Sha256Receipt,
-    ZERO_KEYRING_MANDATORY_FLAGS, browser_doctor, browser_install, browser_status,
-    extract_zip_safely, is_inside_case_workspace, locate_managed_or_system_browser_binary,
+    BROWSER_BODY_WAIT_TIMEOUT_MS, BoundedSeqCursor, BrowserActionRequest, BrowserDoctorCheck,
+    BrowserDoctorReport, BrowserInstallOptions, BrowserLauncher, BrowserManager, BrowserPlatform,
+    BrowserRuntimeStatus, BrowserScreenshotPayload, BrowserSlot, BrowserSlotSummary,
+    CapturedJsDialog, CapturedNetworkExchange, CdpClient, CdpEvent, DEFAULT_CFT_MIRROR,
+    MAX_SLOT_NETWORK_EXCHANGES, NetworkCaptureRing, PINNED_CFT_VERSION, ReplayOverrides,
+    ResolvedReplaySpec, Sha256Receipt, ZERO_KEYRING_MANDATORY_FLAGS, browser_doctor,
+    browser_install, browser_status, extract_zip_safely, is_inside_case_workspace,
+    is_pure_static_browser_asset_exchange, locate_managed_or_system_browser_binary,
     sanitize_slot_name,
 };
 pub use browser_bundle::{
@@ -68,6 +82,13 @@ pub use footprint::{
     DetectedErrorOracle, ExercisedWireAxis, SessionWireFootprint, VerifiedCoverageCandidate,
     detect_error_oracle_signature,
 };
+pub use oob_daemon::{
+    AsyncOobWakeupHook, MintOobCanaryRequest, OOB_DEFAULT_TTL_SECS, OOB_MAX_HITS_PER_TOKEN,
+    OOB_MAX_READ_BYTES, OOB_MAX_TTL_SECS, OobCausalHitProof, OobListenerMetadata, OobRouteEntry,
+    OobWakeupNotification, PersistentOobConfig, PersistentOobDaemon, check_not_self_oob_target,
+    forbidden_self_oob_endpoints, forbidden_self_oob_host_ports, is_forbidden_self_oob_port,
+    parse_oob_callback_causal_proof,
+};
 pub use proxy::{
     DEFAULT_PROXY_MAX_RPS, EgressProxy, compute_proxy_pacing_interval, configured_proxy_max_rps,
     is_loopback_proxy_host,
@@ -75,6 +96,10 @@ pub use proxy::{
 pub use sandbox::{
     CommandOutput, CommandSpec, DockerSandbox, HOLMES_HTTP_PY, LocalWorkspaceSandbox,
     resolve_jailed_path, rewrite_tmp_paths_for_workspace,
+};
+pub use session_bus::{
+    HybridLoginVerdict, OriginSessionBus, OriginSessionSlotState, ServerSessionScopeWarning,
+    classify_hybrid_login_exchange, is_csrf_or_nonce_name, is_principal_wide_revocation_path,
 };
 pub use telemetry::{
     HttpTelemetryOutcome, detect_spa_soft_404, detect_waf_or_ratelimit, harvest_http_telemetry,
@@ -95,8 +120,18 @@ pub use vault::{
     persist_case_vault_and_projection, profile_allows_target_origin, read_vault_file_raw,
     vault_contains_session_secret, write_vault_file_atomic,
 };
+pub use vault_structure::{
+    KNOWN_SAFE_COOKIE_NAMES, KNOWN_SAFE_JOSE_ALGS, KNOWN_SAFE_JWE_ENCS, KNOWN_SAFE_JWT_CLAIM_KEYS,
+    MAX_CREDENTIAL_INSPECT_INPUT_BYTES, MAX_CREDENTIAL_INSPECT_TOKENS,
+    MAX_CREDENTIAL_JSON_PAYLOAD_BYTES, MAX_CREDENTIAL_STRUCTURE_CHARS,
+    describe_credential_structure, describe_vault_entry_structure,
+    format_vault_envelope_provenance, try_pair_companion_api_origin_for_vault,
+};
 pub use web_fetch::{
     CrossHostRedirect, WebFetchRequest, WebFetchResponse, html_to_markdown, normalize_intel_url,
+};
+pub use web_greybox::{
+    GreyboxAuthHint, GreyboxCandidateRoute, GreyboxRepoScanBudget, GreyboxRepoScanReport,
 };
 pub use web_intel::{IntelBudgetLease, IntelGuard, IntelRoute, StructuredIntelQuery, cve_id_in};
 

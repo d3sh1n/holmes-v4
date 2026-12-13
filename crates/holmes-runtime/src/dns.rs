@@ -271,7 +271,7 @@ impl RuntimeBroker {
             .map(|(f, v)| (f.as_str(), v.as_str()))
             .collect();
         if let Err(reason) = self.intel_guard_dns_check(&state, &guard_pairs) {
-            let _ = self.store().record_execution(ExecutionRecord {
+            let _ = self.record_execution_attributed(ExecutionRecord {
                 id: exec_id,
                 actor,
                 actor_id: actor_id.to_string(),
@@ -288,6 +288,7 @@ impl RuntimeBroker {
                 endpoint: None,
                 intel_usage: None,
                 denial_kind: Some(DenialKind::RiskGateDenied),
+                attempt_id: None,
             });
             return Err(RuntimeError::Denied(reason));
         }
@@ -304,7 +305,7 @@ impl RuntimeBroker {
         for name in &norm_names {
             if let Some(rule) = state.policy.denies_host(name) {
                 let err = crate::broker::operator_ban_error(rule);
-                let _ = self.store().record_execution(ExecutionRecord {
+                let _ = self.record_execution_attributed(ExecutionRecord {
                     id: exec_id,
                     actor,
                     actor_id: actor_id.to_string(),
@@ -324,12 +325,13 @@ impl RuntimeBroker {
                     endpoint: None,
                     intel_usage: None,
                     denial_kind: Some(DenialKind::HardDenyRule),
+                    attempt_id: None,
                 });
                 return Err(err);
             }
             if let Some(hold) = state.policy.holds_host(name) {
                 let err = crate::broker::pending_chat_hold_error(hold);
-                let _ = self.store().record_execution(ExecutionRecord {
+                let _ = self.record_execution_attributed(ExecutionRecord {
                     id: exec_id,
                     actor,
                     actor_id: actor_id.to_string(),
@@ -349,6 +351,7 @@ impl RuntimeBroker {
                     endpoint: None,
                     intel_usage: None,
                     denial_kind: Some(DenialKind::PendingChatHold),
+                    attempt_id: None,
                 });
                 return Err(err);
             }
@@ -395,7 +398,7 @@ impl RuntimeBroker {
             )
             .await
         {
-            let _ = self.store().record_execution(ExecutionRecord {
+            let _ = self.record_execution_attributed(ExecutionRecord {
                 id: exec_id,
                 actor,
                 actor_id: actor_id.to_string(),
@@ -412,6 +415,7 @@ impl RuntimeBroker {
                 endpoint: None,
                 intel_usage: None,
                 denial_kind: Some(DenialKind::RiskGateDenied),
+                attempt_id: None,
             });
             return Err(err);
         }
@@ -675,7 +679,7 @@ impl RuntimeBroker {
             &serde_json::to_vec_pretty(&artifact_payload)?,
         )?;
 
-        let updated = self.store().record_execution(ExecutionRecord {
+        let updated = self.record_execution_attributed(ExecutionRecord {
             id: exec_id.clone(),
             actor,
             actor_id: actor_id.to_string(),
@@ -692,6 +696,7 @@ impl RuntimeBroker {
             endpoint: None,
             intel_usage: None,
             denial_kind: None,
+            attempt_id: None,
         })?;
 
         let _ = self.events().send(RuntimeEvent::ExecutionFinished {

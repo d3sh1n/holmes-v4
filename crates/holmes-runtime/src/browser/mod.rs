@@ -26,10 +26,11 @@ pub use launcher::{
     sanitize_slot_name,
 };
 pub use network::{
-    CapturedNetworkExchange, MAX_SLOT_NETWORK_EXCHANGES, NetworkCaptureRing, ReplayOverrides,
-    ResolvedReplaySpec,
+    BROWSER_BODY_WAIT_TIMEOUT_MS, BoundedSeqCursor, CapturedNetworkExchange,
+    MAX_SLOT_NETWORK_EXCHANGES, NetworkCaptureRing, ReplayOverrides, ResolvedReplaySpec,
+    is_pure_static_browser_asset_exchange,
 };
 pub use slot::{
     BrowserActionRequest, BrowserScreenshotPayload, BrowserSlot, BrowserSlotSummary,
-    CapturedJsDialog,
+    CapturedJsDialog, sync_browser_captures_to_case_vault,
 };

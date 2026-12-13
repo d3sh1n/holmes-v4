@@ -17,6 +17,7 @@ pub use openai_compat::{
     requires_interleaved_reasoning_content, resolve_openai_wire_route,
     supports_openai_prompt_cache_key,
 };
+pub(crate) use streaming_retry::is_context_length_error;
 #[cfg(test)]
 pub(crate) use streaming_retry::{
     AttemptOutputSnapshot, MAX_MID_STREAM_RETRY_EMITTED_CHARS, format_stream_error_json,

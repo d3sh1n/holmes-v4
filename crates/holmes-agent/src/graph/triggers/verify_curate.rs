@@ -76,106 +76,66 @@ pub type UrgentCuratorTargets = (
     BTreeMap<String, BTreeSet<String>>,
 );
 
+pub const MAX_SPEC_REPAIR_BATCH_TARGETS: usize = 2;
+pub const MAX_SPEC_REPAIR_CONSECUTIVE_ERRORS: u8 = 2;
+pub const SPEC_REPAIR_ERROR_BACKOFF_MS: u64 = 30_000;
+pub const MAX_AUTO_CURATOR_CONSECUTIVE_ERRORS: u8 = 2;
+pub const AUTO_CURATOR_ERROR_BACKOFF_MS: u64 = 30_000;
+
 pub fn collect_urgent_micro_curator_targets(
     state: &CaseState,
     auto_repair_counts: &BTreeMap<String, u8>,
     last_repaired_ver_counts: &BTreeMap<String, usize>,
-    last_urgent_origin_sets: &BTreeMap<String, BTreeSet<String>>,
+    _last_urgent_origin_sets: &BTreeMap<String, BTreeSet<String>>,
+) -> UrgentCuratorTargets {
+    collect_urgent_spec_repair_targets(
+        state,
+        auto_repair_counts,
+        last_repaired_ver_counts,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        0,
+    )
+}
+
+pub fn collect_urgent_spec_repair_targets(
+    state: &CaseState,
+    auto_repair_counts: &BTreeMap<String, u8>,
+    last_repaired_ver_counts: &BTreeMap<String, usize>,
+    spec_repair_error_counts: &BTreeMap<String, u8>,
+    spec_repair_backoff_until_ms: &BTreeMap<String, u64>,
+    now_epoch_ms: u64,
 ) -> UrgentCuratorTargets {
     if state.operational_state != CaseOperationalState::Active {
         return (BTreeSet::new(), Vec::new(), BTreeMap::new());
     }
     let mut target_ids = BTreeSet::new();
     let mut repair_triggers = Vec::new();
-    let mut origin_candidates: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut origin_verified_companions: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut origin_class_active: BTreeMap<(String, String), Vec<&Finding>> = BTreeMap::new();
 
     for f in state.findings.values() {
+        if target_ids.len() >= MAX_SPEC_REPAIR_BATCH_TARGETS {
+            break;
+        }
         if finding_has_urgent_needs_repair_with_hint(f) {
             let repairs_so_far = auto_repair_counts.get(&f.id).copied().unwrap_or(0);
+            let errs_so_far = spec_repair_error_counts.get(&f.id).copied().unwrap_or(0);
+            let backoff_ready = spec_repair_backoff_until_ms
+                .get(&f.id)
+                .is_none_or(|&due_ms| now_epoch_ms >= due_ms);
             let cur_ver_cnt = total_finding_verification_receipts(f);
             let prev_ver_cnt = last_repaired_ver_counts.get(&f.id).copied().unwrap_or(0);
-            if repairs_so_far < MAX_AUTO_REPAIRS_PER_FINDING && cur_ver_cnt > prev_ver_cnt {
+            if repairs_so_far < MAX_AUTO_REPAIRS_PER_FINDING
+                && errs_so_far < MAX_SPEC_REPAIR_CONSECUTIVE_ERRORS
+                && backoff_ready
+                && cur_ver_cnt > prev_ver_cnt
+            {
                 target_ids.insert(f.id.clone());
                 repair_triggers.push((f.id.clone(), cur_ver_cnt));
             }
         }
-        if matches!(f.status, FindingStatus::Rejected | FindingStatus::Signed)
-            || f.appends_to.is_some()
-        {
-            continue;
-        }
-        if let Some(orig) = holmes_kernel::extract_single_finding_origin(f) {
-            if f.status == FindingStatus::Candidate {
-                origin_candidates
-                    .entry(orig.clone())
-                    .or_default()
-                    .insert(f.id.clone());
-            } else if f.status == FindingStatus::Verified {
-                origin_verified_companions
-                    .entry(orig.clone())
-                    .or_default()
-                    .insert(f.id.clone());
-            }
-            origin_class_active
-                .entry((orig, format!("{:?}", f.class)))
-                .or_default()
-                .push(f);
-        }
     }
 
-    let mut triggered_origins = BTreeMap::new();
-    for (orig, ids) in origin_candidates {
-        if ids.len() >= 3 && last_urgent_origin_sets.get(&orig) != Some(&ids) {
-            target_ids.extend(ids.iter().cloned());
-            // Include already-Verified non-Signed primaries on the same origin in the batch details
-            // so Curator sees their `granularity` / `root_cause_key` / `verification` immediately (#108).
-            if let Some(ver_ids) = origin_verified_companions.get(&orig) {
-                target_ids.extend(ver_ids.iter().cloned());
-            }
-            triggered_origins.insert(orig, ids);
-        }
-    }
-
-    // Layer 4 (#108): Cross-granularity or shared-primitive same-Origin + same-FindingClass collision
-    // (e.g. Verified `OriginConfig` primary + newly Verified `EndpointLogic` sibling that escaped 0-token dedup).
-    for ((orig, class_tag), group) in origin_class_active {
-        if group.len() < 2 {
-            continue;
-        }
-        let has_broad_or_rck = group.iter().any(|f| {
-            f.granularity != holmes_kernel::FindingGranularity::EndpointLogic
-                || f.root_cause_key.is_some()
-        });
-        let has_shared_prim = {
-            let mut seen_prims = BTreeSet::new();
-            let mut shared = false;
-            for f in &group {
-                for p in &f.primitive_ids {
-                    if !seen_prims.insert(p.as_str()) {
-                        shared = true;
-                        break;
-                    }
-                }
-                if shared {
-                    break;
-                }
-            }
-            shared
-        };
-        if !has_broad_or_rck && !has_shared_prim {
-            continue;
-        }
-        let ids: BTreeSet<String> = group.into_iter().map(|f| f.id.clone()).collect();
-        let dedup_key = format!("{orig}#class:{class_tag}");
-        if last_urgent_origin_sets.get(&dedup_key) != Some(&ids) {
-            target_ids.extend(ids.iter().cloned());
-            triggered_origins.insert(dedup_key, ids);
-        }
-    }
-
-    (target_ids, repair_triggers, triggered_origins)
+    (target_ids, repair_triggers, BTreeMap::new())
 }
 
 pub fn max_case_finding_or_instance_rev(state: &CaseState) -> u64 {
@@ -215,10 +175,20 @@ pub fn should_trigger_auto_curator(
         return None;
     }
 
-    let mut origin_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut origin_total_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut origin_editable_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut has_falsified_candidate = false;
     for f in state.findings.values() {
-        if matches!(f.status, FindingStatus::Rejected | FindingStatus::Signed) {
+        if f.status == FindingStatus::Rejected {
+            continue;
+        }
+        if let Some(orig) = holmes_kernel::extract_single_finding_origin(f) {
+            *origin_total_counts.entry(orig.clone()).or_insert(0) += 1;
+            if f.status != FindingStatus::Signed {
+                *origin_editable_counts.entry(orig).or_insert(0) += 1;
+            }
+        }
+        if f.status == FindingStatus::Signed {
             continue;
         }
         if f.has_exhausted_inconclusive_retries() {
@@ -242,11 +212,10 @@ pub fn should_trigger_auto_curator(
         }) {
             has_falsified_candidate = true;
         }
-        if let Some(orig) = holmes_kernel::extract_single_finding_origin(f) {
-            *origin_counts.entry(orig).or_insert(0) += 1;
-        }
     }
-    let has_multi_on_same_origin = origin_counts.values().any(|&cnt| cnt >= 2);
+    let has_multi_on_same_origin = origin_total_counts.iter().any(|(orig, &cnt)| {
+        cnt >= 2 && origin_editable_counts.get(orig).copied().unwrap_or(0) >= 1
+    });
     (has_multi_on_same_origin || has_falsified_candidate).then_some(max_proposal_rev)
 }
 
@@ -330,7 +299,8 @@ pub fn evaluate_e3_pending_verification(
     out
 }
 
-/// `E4 (UrgentMicroCurator)`: fires immediately on `NeedsRepair` hints or >= 3 unmerged origin candidates.
+/// `E4 (UrgentSpecRepair)`: fires exclusively on `NeedsRepair` (or exhausted-inconclusive)
+/// findings to patch ONLY `{ "finding_id", "verification" }` (`v4.2.2` `P3.1`).
 pub fn evaluate_e4_urgent_micro_curator(
     state: &CaseState,
     auto_curator_enabled: bool,
@@ -343,11 +313,14 @@ pub fn evaluate_e4_urgent_micro_curator(
     {
         return None;
     }
-    let (target_ids, repair_triggers, triggered_origins) = collect_urgent_micro_curator_targets(
+    let now_epoch_ms = holmes_kernel::unix_millis();
+    let (target_ids, repair_triggers, triggered_origins) = collect_urgent_spec_repair_targets(
         state,
         &cursors.auto_repair_counts,
         &cursors.last_repaired_ver_counts,
-        &cursors.last_urgent_origin_sets,
+        &cursors.spec_repair_error_counts,
+        &cursors.spec_repair_backoff_until_ms,
+        now_epoch_ms,
     );
     (!target_ids.is_empty()).then_some(UrgentCuratorPlan {
         target_ids,
@@ -356,7 +329,11 @@ pub fn evaluate_e4_urgent_micro_curator(
     })
 }
 
-/// `E6 (DrainAutoCurator)`: triggers managed consolidation pass when all actors are idle.
+/// `E6 (DrainAutoCurator)`: triggers full consolidation pass when all actors are idle (`v4.2.2` `P3.1`).
+///
+/// Caps routine intermediate queue-drain passes at `MAX_AUTO_CURATOR_RUNS_PER_MISSION - 1` (`5`),
+/// reserving slot `6` specifically for final pre-`E8` closure once all verifiers, milestones, and
+/// retry timers are quiescent.
 pub fn evaluate_e6_drain_auto_curator(
     state: &CaseState,
     auto_curator_enabled: bool,
@@ -366,8 +343,99 @@ pub fn evaluate_e6_drain_auto_curator(
     if !auto_curator_enabled
         || !inflight.all_idle()
         || cursors.curator_runs_done >= MAX_AUTO_CURATOR_RUNS_PER_MISSION
+        || cursors.curator_backoff_until_ms.is_some()
     {
         return None;
     }
-    should_trigger_auto_curator(state, cursors.last_curated_finding_rev)
+    let routine_cap = MAX_AUTO_CURATOR_RUNS_PER_MISSION.saturating_sub(1);
+    if cursors.curator_runs_done < routine_cap {
+        return should_trigger_auto_curator(state, cursors.last_curated_finding_rev);
+    }
+
+    // Reserved final pre-E8 consolidation slot (`curator_runs_done == 5`):
+    // Fires only when no verifiers, retry timers, recon fanout, or architect milestones remain pending.
+    let now_epoch_ms = holmes_kernel::unix_millis();
+    if cursors.pending_recon_fanout_due_ms.is_some()
+        || !cursors.verifier_retry_not_before_ms.is_empty()
+        || !cursors.spec_repair_backoff_until_ms.is_empty()
+        || !evaluate_e3_pending_verification(state, true, inflight, cursors).is_empty()
+        || super::detect_active_architect_milestone(state, cursors, now_epoch_ms).is_some()
+    {
+        return None;
+    }
+    if let Some(rev) = should_trigger_auto_curator(state, cursors.last_curated_finding_rev) {
+        return Some(rev);
+    }
+    if state.operational_state != CaseOperationalState::Active {
+        return None;
+    }
+    let any_ready_or_claimed_intent = state
+        .intents
+        .values()
+        .any(|i| i.status == IntentStatus::Claimed || state.is_intent_claimable_open(i));
+    if any_ready_or_claimed_intent {
+        return None;
+    }
+    let max_proposal_rev = max_case_finding_or_instance_rev(state);
+    if max_proposal_rev == 0 || max_proposal_rev <= cursors.last_curated_finding_rev {
+        return None;
+    }
+    let editable_active_findings = state
+        .findings
+        .values()
+        .filter(|f| !matches!(f.status, FindingStatus::Rejected | FindingStatus::Signed))
+        .count();
+    (editable_active_findings >= 2).then_some(max_proposal_rev)
+}
+
+/// Active-phase `E6` (`v4.2.3` `P1.7`): fires `CuratorPassMode::ActiveVerifiedMergeOnly` during
+/// long active missions when an Origin has `>= 3` independent `Verified` primary findings,
+/// at least `15` minutes (`900_000ms`) have elapsed since `last_curator_finished_ms` (or
+/// `mission_started_ms`), and `curator_runs_done < 3`.
+pub const ACTIVE_VERIFIED_MERGE_COOLDOWN_MS: u64 = 15 * 60 * 1000;
+
+pub fn evaluate_e6_active_verified_merge_curator(
+    state: &CaseState,
+    auto_curator_enabled: bool,
+    inflight: &TopologyInflight,
+    cursors: &GraphCursors,
+    now_epoch_ms: u64,
+) -> Option<(u64, BTreeSet<String>)> {
+    if !auto_curator_enabled
+        || inflight.curator_busy
+        || state.operational_state != CaseOperationalState::Active
+        || cursors.curator_runs_done >= 3
+        || cursors
+            .curator_backoff_until_ms
+            .is_some_and(|due| now_epoch_ms < due)
+    {
+        return None;
+    }
+    let anchor_ms = if cursors.last_curator_finished_ms > 0 {
+        cursors.last_curator_finished_ms
+    } else {
+        cursors.mission_started_ms
+    };
+    if anchor_ms == 0 || now_epoch_ms.saturating_sub(anchor_ms) < ACTIVE_VERIFIED_MERGE_COOLDOWN_MS
+    {
+        return None;
+    }
+    let mut origin_verified_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut verified_ids = BTreeSet::new();
+    let mut max_verified_rev = 0u64;
+    for f in state.findings.values() {
+        if f.status != FindingStatus::Verified {
+            continue;
+        }
+        verified_ids.insert(f.id.clone());
+        max_verified_rev = max_verified_rev.max(f.proposed_at_revision);
+        if let Some(orig) = holmes_kernel::extract_single_finding_origin(f) {
+            *origin_verified_counts.entry(orig).or_insert(0) += 1;
+        }
+    }
+    let has_origin_cluster = origin_verified_counts.values().any(|&cnt| cnt >= 3);
+    if !has_origin_cluster || max_verified_rev <= cursors.last_curated_finding_rev {
+        return None;
+    }
+    Some((max_verified_rev, verified_ids))
 }

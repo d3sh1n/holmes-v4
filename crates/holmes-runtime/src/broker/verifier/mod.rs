@@ -3,6 +3,7 @@
 pub mod blind_judge_packet;
 pub mod crypto_facts;
 pub mod http_sequence;
+pub(crate) mod persisted_stage1;
 pub mod tier1_replay;
 
 pub use crypto_facts::{
@@ -117,15 +118,27 @@ impl RuntimeBroker {
             artifact_src,
             &serde_json::to_vec_pretty(&report_json)?,
         )?;
+        let receipt_claim_hash = if instance_id.is_none() {
+            self.store.read_arc().ok().and_then(|st| {
+                st.findings
+                    .get(finding_id)
+                    .map(|f| f.canonical_claim_hash())
+            })
+        } else {
+            None
+        };
         let receipt = VerificationReceipt {
             id: format!("ver-{}", &Uuid::new_v4().simple().to_string()[..12]),
             finding_id: finding_id.to_string(),
             verifier_id: verifier_id.to_string(),
             verifier_model,
             verification_hash,
+            claim_hash: receipt_claim_hash,
             outcome: VerificationOutcome::Inconclusive,
+            expired: false,
             summary,
             repair_hint: None,
+            max_severity: None,
             artifact_hashes: [report_meta.hash].into(),
             verified_at_ms: now_ms(),
         };

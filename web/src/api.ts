@@ -209,6 +209,7 @@ export const api = {
     ignore_risk_approvals?: boolean;
     mission_mode?: MissionMode;
     enable_sandbox_proxy?: boolean;
+    isolate_case_scope?: boolean;
     initial_goals?: Array<{
       id?: string;
       parent_id?: string;
@@ -217,7 +218,7 @@ export const api = {
       priority?: number;
     }>;
   }) =>
-    request<{ case_id: string; program_id: string }>("/api/cases", {
+    request<{ case_id: string; program_id: string; isolate_case_scope?: boolean }>("/api/cases", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
@@ -360,9 +361,23 @@ export const api = {
       enable_proxy?: boolean;
     }
   ) =>
-    request<{ started: boolean }>(`/api/cases/${encodeURIComponent(caseId)}/mission/start`, {
-      method: "POST",
-      body: JSON.stringify(opts),
+    request<{ started: boolean; hot_scaled?: boolean; worker_count?: number }>(
+      `/api/cases/${encodeURIComponent(caseId)}/mission/start`,
+      {
+        method: "POST",
+        body: JSON.stringify(opts),
+      }
+    ),
+
+  scaleMission: (caseId: string, max_concurrent_workers: number) =>
+    request<{
+      scaled: boolean;
+      live_resized: boolean;
+      worker_count: number;
+      active_worker_slots?: number;
+    }>(`/api/cases/${encodeURIComponent(caseId)}/mission/scale`, {
+      method: "PATCH",
+      body: JSON.stringify({ max_concurrent_workers }),
     }),
 
   stopMission: (caseId: string) =>
@@ -419,6 +434,29 @@ export const api = {
         replace_approved_patterns,
         base_policy,
       }),
+    }),
+
+  isolateCaseScope: (
+    caseId: string,
+    payload?: {
+      isolate_case_scope?: boolean;
+      retract_to_focus_targets?: boolean;
+      retain_target_keys?: string[];
+      reason?: string;
+    }
+  ) =>
+    request<{
+      ok: boolean;
+      case_id: string;
+      revision: number;
+      isolate_case_scope: boolean;
+      retained_target_keys: string[];
+      removed_target_keys: string[];
+      deferred_intent_ids: string[];
+      container_note: string;
+    }>(`/api/cases/${encodeURIComponent(caseId)}/scope/isolate`, {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
     }),
 
   /** Operator hard ban: the runtime refuses every request to `path_pattern` (Verifier replays included). */

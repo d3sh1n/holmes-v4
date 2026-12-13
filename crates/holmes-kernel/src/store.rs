@@ -1088,6 +1088,28 @@ impl CaseStore {
         self.append_latest(actor, actor_id, Event::CognitionNoteRecorded { note })
     }
 
+    /// Commit up to `MAX_RECON_NOTES_BATCH_LEN` (`32`) cognition notes in a single ledger event
+    /// (`revision + 1`, `v4.4` `A7` `R4`). Empty batches return the current state without appending.
+    pub fn record_notes_batch(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        notes: Vec<CognitionNote>,
+    ) -> Result<Arc<CaseState>> {
+        if notes.is_empty() {
+            return self.read_arc();
+        }
+        let capped: Vec<CognitionNote> = notes
+            .into_iter()
+            .take(crate::recon_memory::MAX_RECON_NOTES_BATCH_LEN)
+            .collect();
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::CognitionNotesBatchRecorded { notes: capped },
+        )
+    }
+
     pub fn upsert_goal(
         &self,
         actor: ActorRole,
@@ -1620,6 +1642,198 @@ impl CaseStore {
                 body_len,
                 body_contains,
                 note,
+                protocol_extractors: None,
+                evidence_hashes: BTreeSet::new(),
+            },
+        )
+    }
+
+    /// Calibrate per-origin protocol operation extractors and/or response `code_pointer` (`WP8` `14.2`).
+    /// When `actor != ActorRole::Operator`, verifies physical anchors against registered same-origin
+    /// `application/vnd.holmes.http+json` artifacts on disk via `self.read_artifact`.
+    pub fn calibrate_origin_protocol(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        origin: impl Into<String>,
+        spec: crate::model::OriginProtocolExtractors,
+        evidence_hashes: BTreeSet<String>,
+        note: Option<String>,
+    ) -> Result<Arc<CaseState>> {
+        spec.validate()?;
+        let raw_origin = origin.into();
+        let norm_origin = crate::model::normalize_web_origin_url(&raw_origin).ok_or_else(|| {
+            Error::Denied(
+                "calibrate_origin_protocol requires a valid bare http(s)://host[:port] origin"
+                    .into(),
+            )
+        })?;
+
+        if actor != ActorRole::Operator {
+            ensure(
+                !evidence_hashes.is_empty(),
+                "non-Operator calibrate_origin_protocol requires at least one physical wire artifact hash",
+            )?;
+            let state = self.read_arc()?;
+            let mut parsed_anchors: Vec<(
+                serde_json::Value,
+                Option<crate::model::EndpointObservation>,
+            )> = Vec::with_capacity(evidence_hashes.len());
+            for h in &evidence_hashes {
+                let meta = state.artifacts.get(h).ok_or_else(|| {
+                    Error::Denied(format!(
+                        "calibrate_origin_protocol cites unregistered artifact '{h}'"
+                    ))
+                })?;
+                ensure(
+                    meta.media_type == "application/vnd.holmes.http+json",
+                    format!(
+                        "physical anchor artifact '{h}' must have media_type 'application/vnd.holmes.http+json'"
+                    ),
+                )?;
+                let bytes = self.read_artifact(h)?;
+                let val: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| {
+                    Error::Denied(format!("physical anchor artifact '{h}' is not valid JSON"))
+                })?;
+                let req_url_orig = val
+                    .pointer("/request/url")
+                    .or_else(|| val.get("url"))
+                    .and_then(|v| v.as_str())
+                    .and_then(crate::model::normalize_web_origin_url);
+                if let Some(ref ruo) = req_url_orig {
+                    ensure(
+                        ruo == &norm_origin,
+                        format!(
+                            "physical anchor artifact '{h}' request origin '{ruo}' does not match '{norm_origin}'"
+                        ),
+                    )?;
+                }
+                let obs_opt = state.resolve_observation_by_artifact(h);
+                if let Some(ref obs) = obs_opt {
+                    let oo = crate::model::normalize_web_origin_url(&obs.origin)
+                        .unwrap_or_else(|| obs.origin.trim().to_string());
+                    ensure(
+                        obs.on_wire && oo == norm_origin,
+                        format!(
+                            "physical anchor artifact '{h}' wire observation does not match '{norm_origin}'"
+                        ),
+                    )?;
+                }
+                ensure(
+                    req_url_orig.is_some() || obs_opt.is_some(),
+                    format!(
+                        "physical anchor artifact '{h}' lacks same-origin wire proof for '{norm_origin}'"
+                    ),
+                )?;
+                parsed_anchors.push((val, obs_opt));
+            }
+
+            // Verify each declared `operation_extractor` matches at least one cited physical wire artifact.
+            for rule in &spec.operation_extractors {
+                let single_spec = crate::model::OriginProtocolExtractors {
+                    operation_extractors: vec![rule.clone()],
+                    code_pointer: None,
+                };
+                let matched = parsed_anchors.iter().any(|(val, obs_opt)| {
+                    let req_method = val
+                        .pointer("/request/method")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| obs_opt.as_ref().map(|o| o.method.as_str()))
+                        .unwrap_or("POST");
+                    let req_url = val
+                        .pointer("/request/url")
+                        .or_else(|| val.get("url"))
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned)
+                        .or_else(|| obs_opt.as_ref().map(|o| format!("{}{}", o.origin, o.path)))
+                        .unwrap_or_else(|| format!("{norm_origin}/"));
+                    let mut hdr_map = std::collections::BTreeMap::new();
+                    if let Some(hdr_obj) =
+                        val.pointer("/request/headers").and_then(|v| v.as_object())
+                    {
+                        for (hk, hv) in hdr_obj {
+                            if let Some(hs) = hv.as_str() {
+                                hdr_map.insert(hk.clone(), hs.to_string());
+                            }
+                        }
+                    } else if let Some(obs) = obs_opt {
+                        for hn in &obs.req_header_names {
+                            hdr_map.insert(hn.clone(), "present".to_string());
+                        }
+                    }
+                    let req_body_owned = val
+                        .pointer("/request/body")
+                        .or_else(|| val.pointer("/request/body_preview"))
+                        .and_then(|b| match b {
+                            serde_json::Value::String(s) => Some(s.clone()),
+                            serde_json::Value::Object(_) => serde_json::to_string(b).ok(),
+                            _ => None,
+                        })
+                        .or_else(|| {
+                            (val.get("request").is_none() && val.is_object())
+                                .then(|| serde_json::to_string(val).ok())
+                                .flatten()
+                        });
+                    let extracted = crate::model::EndpointObservation::extract_operation_with_spec(
+                        req_method,
+                        &req_url,
+                        Some(&hdr_map),
+                        req_body_owned.as_deref(),
+                        Some(&single_spec),
+                    );
+                    extracted != crate::model::EndpointObservation::DEFAULT_OPERATION
+                });
+                ensure(
+                    matched,
+                    format!(
+                        "operation extractor rule {rule:?} failed physical anchor verification against cited wire artifact(s)"
+                    ),
+                )?;
+            }
+
+            // Verify `code_pointer` resolves a scalar business code in at least one cited response artifact.
+            if let Some(ref ptr) = spec.code_pointer {
+                let ptr_matched = parsed_anchors.iter().any(|(val, _)| {
+                    let resp_json: Option<serde_json::Value> = val
+                        .pointer("/response/body")
+                        .or_else(|| val.pointer("/response/body_preview"))
+                        .and_then(|b| match b {
+                            serde_json::Value::String(s) => serde_json::from_str(s.trim()).ok(),
+                            serde_json::Value::Object(_) => Some(b.clone()),
+                            _ => None,
+                        })
+                        .or_else(|| (val.get("response").is_none()).then(|| val.clone()));
+                    resp_json
+                        .as_ref()
+                        .and_then(|rj| rj.pointer(ptr))
+                        .is_some_and(|cv| {
+                            cv.as_i64().is_some()
+                                || cv.as_u64().is_some()
+                                || cv
+                                    .as_str()
+                                    .is_some_and(|s| !s.trim().is_empty() && s.trim().len() <= 64)
+                        })
+                });
+                ensure(
+                    ptr_matched,
+                    format!(
+                        "code_pointer '{ptr}' failed physical anchor verification against cited wire response artifact(s)"
+                    ),
+                )?;
+            }
+        }
+
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::OriginBaselineCalibrated {
+                origin: norm_origin,
+                status: 0,
+                body_len: 0,
+                body_contains: None,
+                note,
+                protocol_extractors: Some(spec),
+                evidence_hashes,
             },
         )
     }
@@ -1769,6 +1983,443 @@ impl CaseStore {
                 verdict,
                 source,
                 evidence_hashes,
+            },
+        )
+    }
+
+    pub fn start_attempt(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        attempt: crate::attempt::Attempt,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(actor, actor_id, Event::AttemptStarted { attempt })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_attempt(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        attempt_id: impl Into<String>,
+        outcome: crate::attempt::AttemptOutcome,
+        usage: crate::attempt::AttemptTokenUsage,
+        tool_call_count: u32,
+        capsule_hash: Option<String>,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::AttemptFinished {
+                attempt_id: attempt_id.into(),
+                outcome,
+                usage,
+                tool_call_count,
+                capsule_hash,
+            },
+        )
+    }
+
+    pub fn link_evidence(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        links: Vec<crate::attempt::EvidenceLink>,
+    ) -> Result<Arc<CaseState>> {
+        if links.is_empty() {
+            return self.read_arc();
+        }
+        self.append_latest(actor, actor_id, Event::EvidenceLinked { links })
+    }
+
+    /// Compare-and-set atomic settlement of a worker `Attempt` (`WP4`).
+    /// Returns `Ok(None)` without mutating coverage, leads, or notes if `build_commit` declines
+    /// or the worker was fenced out by lease takeover.
+    pub fn commit_attempt_settlement_cas<F>(
+        &self,
+        actor: ActorRole,
+        actor_id: &str,
+        mut build_commit: F,
+    ) -> Result<Option<Arc<CaseState>>>
+    where
+        F: FnMut(&CaseState) -> Option<crate::events::AttemptSettlementCommit>,
+    {
+        for _ in 0..8 {
+            let state = self.read_arc()?;
+            let Some(commit) = build_commit(&state) else {
+                return Ok(None);
+            };
+            let Some(cur_intent) = state.intents.get(&commit.intent_id) else {
+                return Ok(None);
+            };
+            let privileged_non_claimed = cur_intent.status != IntentStatus::Claimed
+                && matches!(actor, ActorRole::Lead | ActorRole::Operator);
+            let claimed_by_owner = cur_intent.status == IntentStatus::Claimed
+                && cur_intent.claimed_by.as_deref() == Some(commit.lease_owner.as_str());
+            if !claimed_by_owner && !privileged_non_claimed {
+                return Ok(None);
+            }
+            if actor == ActorRole::Worker && actor_id != commit.lease_owner {
+                return Ok(None);
+            }
+            if let Some(ref active_aid) = cur_intent.active_attempt_id
+                && active_aid != &commit.attempt_id
+                && actor != ActorRole::Operator
+            {
+                return Ok(None);
+            }
+            if let Some(existing_att) = state.attempts.get(&commit.attempt_id)
+                && (existing_att.intent_id != commit.intent_id
+                    || existing_att.worker_id != commit.lease_owner)
+            {
+                return Ok(None);
+            }
+            match self.append_event(
+                state.revision,
+                actor,
+                actor_id,
+                Event::AttemptSettlementCommitted {
+                    commit: Box::new(commit),
+                },
+            ) {
+                Ok(updated) => return Ok(Some(updated)),
+                Err(Error::Conflict { .. }) => continue,
+                Err(Error::Denied(msg)) if msg.starts_with("fenced out:") => return Ok(None),
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Crash-safe recovery sweep (`WP4`): transitions any lingering non-terminal `Attempt`s
+    /// (`Scheduled | Claimed | Running | Settling`) from a crashed process into
+    /// `AttemptStatus::OutcomeUnknown` + `AttemptOutcome::OutcomeUnknown`.
+    pub fn recover_orphaned_attempts_as_outcome_unknown(&self) -> Result<usize> {
+        self.recover_orphaned_attempts_started_before(None)
+    }
+
+    /// Crash-safe recovery sweep bounded by an optional `started_before_ms` cutoff (`NB5`):
+    /// avoids touching a freshly spawned `Attempt` whose `started_at_ms >= cutoff_ms`.
+    pub fn recover_orphaned_attempts_started_before(
+        &self,
+        started_before_ms: Option<u64>,
+    ) -> Result<usize> {
+        let state = self.read_arc()?;
+        let orphaned_ids: Vec<String> = state
+            .attempts
+            .values()
+            .filter(|att| {
+                !att.status.is_terminal()
+                    && started_before_ms.is_none_or(|cutoff| att.started_at_ms < cutoff)
+            })
+            .map(|att| att.id.clone())
+            .collect();
+        let mut recovered = 0usize;
+        for aid in orphaned_ids {
+            for _ in 0..4 {
+                let live = self.read_arc()?;
+                let Some(cur) = live.attempts.get(&aid) else {
+                    break;
+                };
+                if cur.status.is_terminal()
+                    || started_before_ms.is_some_and(|cutoff| cur.started_at_ms >= cutoff)
+                {
+                    break;
+                }
+                match self.append_event(
+                    live.revision,
+                    ActorRole::Runtime,
+                    "crash-recovery",
+                    Event::AttemptFinished {
+                        attempt_id: cur.id.clone(),
+                        outcome: crate::attempt::AttemptOutcome::OutcomeUnknown,
+                        usage: cur.tokens_used,
+                        tool_call_count: cur.tool_call_count,
+                        capsule_hash: cur.lineage_capsule_hash.clone(),
+                    },
+                ) {
+                    Ok(_) => {
+                        recovered += 1;
+                        break;
+                    }
+                    Err(Error::Conflict { .. }) => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+
+        // Normalize orphaned `WirePlanExecutionStatus::Running` records across crash recovery (`v4.5` Review §4.1).
+        let orphaned_wp_ids: Vec<String> = self
+            .read_arc()?
+            .wire_plan_executions
+            .values()
+            .filter(|w| !w.status.is_terminal())
+            .map(|w| w.id.clone())
+            .collect();
+        let now_ms = crate::unix_millis();
+        for wpid in orphaned_wp_ids {
+            let live = self.read_arc()?;
+            if let Some(cur) = live.wire_plan_executions.get(&wpid)
+                && !cur.status.is_terminal()
+            {
+                let mut patched = cur.clone();
+                patched.status = if patched.step_receipts.is_empty() {
+                    crate::wire_plan::WirePlanExecutionStatus::OutcomeUnknown
+                } else {
+                    crate::wire_plan::WirePlanExecutionStatus::PartiallyExecuted
+                };
+                patched.finished_at_ms = Some(now_ms);
+                let _ = self.append_latest(
+                    ActorRole::Runtime,
+                    "crash-recovery",
+                    Event::WirePlanExecuted {
+                        execution: Box::new(patched),
+                    },
+                );
+            }
+        }
+
+        // Normalize orphaned `PendingMicroCritic` entries (`v4.5` Review §4.4).
+        let orphaned_mc_ids: Vec<String> = self
+            .read_arc()?
+            .pending_micro_critics
+            .values()
+            .filter(|m| m.status == crate::wire_plan::MicroCriticStatus::Pending)
+            .map(|m| m.id.clone())
+            .collect();
+        for mcid in orphaned_mc_ids {
+            let live = self.read_arc()?;
+            if let Some(cur) = live.pending_micro_critics.get(&mcid)
+                && cur.status == crate::wire_plan::MicroCriticStatus::Pending
+            {
+                let mut patched = cur.clone();
+                patched.browser_slot_released = true;
+                patched.consecutive_failure_count =
+                    patched.consecutive_failure_count.saturating_add(1);
+                patched.status = if patched.consecutive_failure_count >= 2 {
+                    crate::wire_plan::MicroCriticStatus::NeedsOperatorReview
+                } else {
+                    crate::wire_plan::MicroCriticStatus::TimedOut
+                };
+                patched.resolution_note = Some(
+                    "Recovered stale PendingMicroCritic across crash recovery without blocking settlement"
+                        .into(),
+                );
+                let _ = self.append_latest(
+                    ActorRole::Runtime,
+                    "crash-recovery",
+                    Event::PendingMicroCriticUpserted {
+                        record: Box::new(patched),
+                    },
+                );
+            }
+        }
+        Ok(recovered)
+    }
+
+    pub fn upsert_pending_micro_critic(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        record: crate::wire_plan::PendingMicroCritic,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::PendingMicroCriticUpserted {
+                record: Box::new(record),
+            },
+        )
+    }
+
+    pub fn upsert_workflow_state_graph(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        graph: crate::workflow_state::WorkflowStateGraph,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::WorkflowStateGraphUpserted {
+                graph: Box::new(graph),
+            },
+        )
+    }
+
+    pub fn record_workflow_transition_coverage(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        entry: crate::workflow_state::WorkflowTransitionCoverageEntry,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::WorkflowTransitionCoverageRecorded {
+                entry: Box::new(entry),
+            },
+        )
+    }
+
+    pub fn bind_capability_contract(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        primitive_id: impl Into<String>,
+        contract: crate::capability::CapabilityContract,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::CapabilityContractBound {
+                primitive_id: primitive_id.into(),
+                contract: Box::new(contract),
+            },
+        )
+    }
+
+    pub fn bind_prerequisite_set(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        subject_kind: impl Into<String>,
+        subject_id: impl Into<String>,
+        prerequisites: crate::capability::PrerequisiteSet,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::PrerequisiteSetBound {
+                subject_kind: subject_kind.into(),
+                subject_id: subject_id.into(),
+                prerequisites,
+            },
+        )
+    }
+
+    pub fn upsert_cross_origin_trust_edge(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        edge_id: impl Into<String>,
+        edge: crate::capability::CrossOriginTrustEdge,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::CrossOriginTrustEdgeUpserted {
+                edge_id: edge_id.into(),
+                edge: Box::new(edge),
+            },
+        )
+    }
+
+    pub fn record_parameter_dataflow_observed(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        execution_id: impl Into<String>,
+        resp_body_keys: Vec<String>,
+        secret_refs: Vec<crate::dataflow::SecretMaterialRef>,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::ParameterDataflowObserved {
+                execution_id: execution_id.into(),
+                resp_body_keys,
+                secret_refs,
+            },
+        )
+    }
+
+    pub fn record_wire_plan_execution(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        execution: crate::wire_plan::WirePlanExecution,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::WirePlanExecuted {
+                execution: Box::new(execution),
+            },
+        )
+    }
+
+    pub fn record_wire_plan_crystallized(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        plan: crate::wire_plan::WirePlanSpec,
+        source_execution_ids: Vec<String>,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::WirePlanCrystallized {
+                plan: Box::new(plan),
+                source_execution_ids,
+            },
+        )
+    }
+
+    pub fn record_differential_experiment(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        record: crate::wire_plan::DifferentialExperimentRecord,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::DifferentialExperimentRecorded {
+                record: Box::new(record),
+            },
+        )
+    }
+
+    pub fn record_finding_preflight(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        finding_id: impl Into<String>,
+        receipt: crate::model::VerificationReceipt,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::FindingPreflightRecorded {
+                finding_id: finding_id.into(),
+                receipt: Box::new(receipt),
+            },
+        )
+    }
+
+    pub fn register_oob_canary(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        canary: crate::model::OobCanaryRecord,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(actor, actor_id, Event::OobCanaryRegistered { canary })
+    }
+
+    /// Capability-gated OOB callback hit commit (`WP9` `B2b`, `14.4`).
+    pub fn record_verified_oob_hit(
+        &self,
+        _capability: &crate::model::OobDaemonCapability,
+        token: impl Into<String>,
+        hit: crate::model::OobHitSummary,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            ActorRole::Runtime,
+            crate::OOB_LISTENER_ACTOR_ID,
+            Event::OobCallbackHit {
+                token: token.into(),
+                hit,
             },
         )
     }

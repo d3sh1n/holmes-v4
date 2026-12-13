@@ -19,6 +19,15 @@ use serde::{Deserialize, Serialize};
 use crate::model::{ActorRole, RiskActionClass};
 use crate::{Error, Result, ensure, unix_millis, valid_id};
 
+pub use crate::experience_telemetry::{
+    AssetExperienceStats, AttemptLifecycleJoinedRecord, BASELINE_UNEXPOSED_ASSET_ID,
+    DEFAULT_DR_MATURITY_WINDOW_MS, DoublyRobustAssetEstimate, DoublyRobustEvaluationReport,
+    EXPERIENCE_TELEMETRY_FILENAME, ExperienceTelemetry, ExperienceTelemetryStore,
+    ExperienceTelemetrySummary, MAX_EXPERIENCE_TELEMETRY_RING, MountedAssetExposure,
+    SurfaceDifficultyStrata, estimate_doubly_robust_asset_utility, join_attempt_lifecycle_records,
+    summarize_experience_telemetry,
+};
+
 pub const MAX_PLAYBOOK_BYTES: usize = 1_400;
 pub const MAX_OPERATOR_DESC_BYTES: usize = 160;
 pub const MAX_OPERATOR_SCRIPT_BYTES: usize = 65_536;
@@ -348,13 +357,132 @@ impl EvolutionTuning {
     }
 }
 
+pub const DEFAULT_CHAMPION_GENERATION: &str = "gen-champion-v4.5";
+pub const DEFAULT_CHALLENGER_HOLDOUT_RATIO: f64 = 0.15;
+
+fn default_champion_generation() -> String {
+    DEFAULT_CHAMPION_GENERATION.to_string()
+}
+
+fn default_challenger_holdout_ratio() -> f64 {
+    DEFAULT_CHALLENGER_HOLDOUT_RATIO
+}
+
+fn default_staged_by() -> String {
+    "operator".to_string()
+}
+
+/// Shadow challenger generation staged alongside `champion_generation` (`v4.5` Wave 3 `§8.2`).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ChallengerGenerationSpec {
+    pub generation_id: String,
+    #[serde(default = "default_challenger_holdout_ratio")]
+    pub holdout_ratio: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playbooks_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tuning_overrides: Option<TuningOverrides>,
+    #[serde(default = "default_staged_by")]
+    pub staged_by: String,
+    #[serde(default)]
+    pub staged_at_ms: u64,
+    #[serde(default)]
+    pub benchmark_passed: bool,
+}
+
+impl Default for ChallengerGenerationSpec {
+    fn default() -> Self {
+        Self {
+            generation_id: String::new(),
+            holdout_ratio: DEFAULT_CHALLENGER_HOLDOUT_RATIO,
+            playbooks_digest: None,
+            tuning_overrides: None,
+            staged_by: default_staged_by(),
+            staged_at_ms: 0,
+            benchmark_passed: false,
+        }
+    }
+}
+
+impl PartialEq for ChallengerGenerationSpec {
+    fn eq(&self, other: &Self) -> bool {
+        self.generation_id == other.generation_id
+            && self.holdout_ratio.to_bits() == other.holdout_ratio.to_bits()
+            && self.playbooks_digest == other.playbooks_digest
+            && self.tuning_overrides == other.tuning_overrides
+            && self.staged_by == other.staged_by
+            && self.staged_at_ms == other.staged_at_ms
+            && self.benchmark_passed == other.benchmark_passed
+    }
+}
+
+impl Eq for ChallengerGenerationSpec {}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(default)]
 pub struct EvolutionManifest {
     pub active_generation: u64,
     pub tuning_digest: String,
     pub playbooks_digest: String,
     pub operators_digest: String,
     pub updated_at_ms: u64,
+    #[serde(default = "default_champion_generation")]
+    pub champion_generation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub challenger_generation: Option<ChallengerGenerationSpec>,
+}
+
+impl Default for EvolutionManifest {
+    fn default() -> Self {
+        Self {
+            active_generation: 0,
+            tuning_digest: String::new(),
+            playbooks_digest: String::new(),
+            operators_digest: String::new(),
+            updated_at_ms: 0,
+            champion_generation: default_champion_generation(),
+            challenger_generation: None,
+        }
+    }
+}
+
+/// Deterministic Case-level shadow holdout router (`v4.5` Wave 3 `§8.2`):
+/// hashes `blake3(case_id || challenger_id)` to assign `holdout_ratio` (`0.05..=0.50`) of Cases
+/// to `challenger_generation` with exact `(generation_id, propensity_score)`.
+pub fn route_case_evolution_generation(
+    case_id: &str,
+    manifest: &EvolutionManifest,
+) -> (String, f64) {
+    let champ = if manifest.champion_generation.trim().is_empty() {
+        DEFAULT_CHAMPION_GENERATION
+    } else {
+        manifest.champion_generation.trim()
+    };
+    let Some(ref chall) = manifest.challenger_generation else {
+        return (champ.to_string(), 1.0);
+    };
+    let chall_id = chall.generation_id.trim();
+    if chall_id.is_empty() {
+        return (champ.to_string(), 1.0);
+    }
+    let ratio = if chall.holdout_ratio.is_finite() {
+        chall.holdout_ratio.clamp(0.05, 0.50)
+    } else {
+        DEFAULT_CHALLENGER_HOLDOUT_RATIO
+    };
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(case_id.trim().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(chall_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut raw8 = [0u8; 8];
+    raw8.copy_from_slice(&digest.as_bytes()[..8]);
+    let u = (u64::from_le_bytes(raw8) as f64) / (u64::MAX as f64);
+    if u < ratio {
+        (chall_id.to_string(), ratio)
+    } else {
+        (champ.to_string(), 1.0 - ratio)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -512,10 +640,13 @@ pub fn builtin_seed_playbooks() -> Vec<TacticalPlaybookSpec> {
                 "join".into(),
                 "reset".into(),
                 "auth".into(),
+                "jwt".into(),
+                "token".into(),
+                "session".into(),
             ],
             content: "[TACTICAL PLAYBOOK — AUTH, SIGNUP & INVITE STATE-MACHINE ASSESSMENT]\n\
-             1. Inspect `extracted_api_contracts` / decoded frontend sources for state-switching payload fields and enum values (e.g. `signupMethod: \"join\"` + `orgId`, `inviteCode`, `orgId`, `role`) and send direct API requests testing unauthorized org join / privilege binding even if a frontend page route returns 500.\n\
-             2. Test identity normalization and duplicate-account boundaries (e.g. email case-sensitivity `User@` vs `user@`, whitespace, password-reset token reuse/account binding, and weak/empty JWT signing secrets)."
+             1. State-switching & identity normalization: inspect `extracted_api_contracts` / decoded JS for hidden flow fields (`signupMethod: \"join\"` + `orgId`, `inviteCode`, `orgId`, `role`) and send direct API requests even if frontend pages fail; test identity normalization boundaries (email case `User@` vs `user@`, whitespace, reset-token reuse/binding).\n\
+             2. Offline-first token/session integrity & purpose confusion: inspect live credential envelopes & issuing artifacts (`active_vault_roles` / `issued_by -> artifact`), locally verify whether issued tokens/cookies validate under degraded/empty/default secrets (`\"\"`, fallback dev keys, `alg`/`kid` confusion) BEFORE assuming secret immunity, and test cross-surface purpose confusion (scoped/reset/invite tokens reused as general session bearers)."
                 .into(),
         },
         TacticalPlaybookSpec {
@@ -531,11 +662,13 @@ pub fn builtin_seed_playbooks() -> Vec<TacticalPlaybookSpec> {
                 "sign".into(),
                 "crypto".into(),
                 "bundle".into(),
+                "hmac".into(),
+                "cookie".into(),
                 "前端加密".into(),
             ],
             content: "[TACTICAL PLAYBOOK — CLIENT-SIDE CRYPTO & AUTH BUNDLE REVERSE]\n\
-             1. Inspect JS bundles or `chrome-hook` XHR/crypto hooks (`browser_eval(dump_hooks=true)`) for hardcoded AES/HMAC/RSA keys, IVs, signature formulas, or hidden debug/admin endpoints.\n\
-             2. Crystallize a reusable signer/encryptor helper via `crystallize_tool` or `tools/holmes_http.py` so downstream intents can send valid signed requests directly without repeating bundle archaeology."
+             1. Bundle & live-envelope inspection: inspect JS bundles, `chrome-hook` XHR/crypto hooks (`browser_eval(dump_hooks=true)`), and captured credential envelopes (JWT/JWE/HMAC/serialized or encrypted cookies, custom signing headers) for hardcoded keys, IVs, signature formulas, or offline-verifiable empty/default/fallback secrets.\n\
+             2. Crystallize reusable helpers: package discovered signer/encryptor or token-minting logic via `crystallize_tool` or `tools/holmes_http.py` so downstream intents can send valid signed/forged requests directly without repeating bundle archaeology."
                 .into(),
         },
         TacticalPlaybookSpec {
@@ -652,11 +785,11 @@ pub fn sort_playbooks(playbooks: &mut [TacticalPlaybookSpec]) {
     playbooks.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.id.cmp(&b.id)));
 }
 
-pub fn select_playbooks_for_haystack(
+pub fn select_playbooks_for_haystack_with_meta(
     playbooks: &[TacticalPlaybookSpec],
     haystack_ascii_lower: &str,
     max_mounted_playbooks: usize,
-) -> Vec<String> {
+) -> Vec<(String, String, String)> {
     let cap = max_mounted_playbooks.clamp(MIN_MOUNTED_PLAYBOOKS, MAX_MOUNTED_PLAYBOOKS);
     let mut ordered: Vec<&TacticalPlaybookSpec> = playbooks.iter().filter(|p| p.enabled).collect();
     ordered.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.id.cmp(&b.id)));
@@ -670,8 +803,92 @@ pub fn select_playbooks_for_haystack(
                 })
         })
         .take(cap)
-        .map(|p| p.content.clone())
+        .map(|p| {
+            (
+                p.id.clone(),
+                compute_single_playbook_digest(p),
+                p.content.clone(),
+            )
+        })
         .collect()
+}
+
+pub fn select_playbooks_for_haystack(
+    playbooks: &[TacticalPlaybookSpec],
+    haystack_ascii_lower: &str,
+    max_mounted_playbooks: usize,
+) -> Vec<String> {
+    select_playbooks_for_haystack_with_meta(playbooks, haystack_ascii_lower, max_mounted_playbooks)
+        .into_iter()
+        .map(|(_, _, content)| content)
+        .collect()
+}
+
+pub fn compute_single_playbook_digest(spec: &TacticalPlaybookSpec) -> String {
+    let bytes = serde_json::to_vec(spec).unwrap_or_default();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"holmes-v4-single-playbook\0");
+    hasher.update(&bytes);
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Canonical BLAKE3 digests of unmodified historical built-in seed playbooks (`v4.0..v4.2.1`)
+/// eligible for zero-loss atomic hot-upgrade when the operator has not customized them (`v4.2.2` `P1.3`).
+pub fn legacy_builtin_playbook_digests() -> &'static [(String, String)] {
+    static LEGACY: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    LEGACY.get_or_init(|| {
+        let specs = [
+            TacticalPlaybookSpec {
+                id: "03b-auth-state-machine".into(),
+                title: "Auth, Signup & Invite State-Machine Assessment".into(),
+                priority: 0,
+                enabled: true,
+                triggers: vec![
+                    "signup".into(),
+                    "register".into(),
+                    "invite".into(),
+                    "join".into(),
+                    "reset".into(),
+                    "auth".into(),
+                ],
+                content: "[TACTICAL PLAYBOOK — AUTH, SIGNUP & INVITE STATE-MACHINE ASSESSMENT]\n\
+                 1. Inspect `extracted_api_contracts` / decoded frontend sources for state-switching payload fields and enum values (e.g. `signupMethod: \"join\"` + `orgId`, `inviteCode`, `orgId`, `role`) and send direct API requests testing unauthorized org join / privilege binding even if a frontend page route returns 500.\n\
+                 2. Test identity normalization and duplicate-account boundaries (e.g. email case-sensitivity `User@` vs `user@`, whitespace, password-reset token reuse/account binding, and weak/empty JWT signing secrets)."
+                    .into(),
+            },
+            TacticalPlaybookSpec {
+                id: "04-client-crypto-bundle".into(),
+                title: "Client-Side Crypto & Auth Bundle Reverse".into(),
+                priority: 0,
+                enabled: true,
+                triggers: vec![
+                    "login".into(),
+                    "encrypt".into(),
+                    "cipher".into(),
+                    "aes".into(),
+                    "sign".into(),
+                    "crypto".into(),
+                    "bundle".into(),
+                    "前端加密".into(),
+                ],
+                content: "[TACTICAL PLAYBOOK — CLIENT-SIDE CRYPTO & AUTH BUNDLE REVERSE]\n\
+                 1. Inspect JS bundles or `chrome-hook` XHR/crypto hooks (`browser_eval(dump_hooks=true)`) for hardcoded AES/HMAC/RSA keys, IVs, signature formulas, or hidden debug/admin endpoints.\n\
+                 2. Crystallize a reusable signer/encryptor helper via `crystallize_tool` or `tools/holmes_http.py` so downstream intents can send valid signed requests directly without repeating bundle archaeology."
+                    .into(),
+            },
+        ];
+        specs
+            .iter()
+            .map(|s| (s.id.clone(), compute_single_playbook_digest(s)))
+            .collect()
+    })
+}
+
+pub fn is_unmodified_legacy_builtin_playbook(spec: &TacticalPlaybookSpec) -> bool {
+    let digest = compute_single_playbook_digest(spec);
+    legacy_builtin_playbook_digests()
+        .iter()
+        .any(|(id, d)| id == &spec.id && d == &digest)
 }
 
 pub fn compute_playbooks_digest(playbooks: &[TacticalPlaybookSpec]) -> String {
@@ -1053,6 +1270,8 @@ impl EvolutionSnapshot {
             playbooks_digest: compute_playbooks_digest(&playbooks),
             operators_digest: compute_operators_digest(&operators),
             updated_at_ms: 0,
+            champion_generation: default_champion_generation(),
+            challenger_generation: None,
         };
         Self {
             manifest,
@@ -1175,11 +1394,20 @@ impl PlatformEvolutionStore {
             write_nofollow_0600(&self.tuning_path(), &serde_json::to_vec_pretty(&tuning)?)?;
             seeded_any = true;
         }
+        let mut upgraded_playbooks: Vec<String> = Vec::new();
         for card in builtin_seed_playbooks() {
             let p = self.playbooks_dir().join(format!("{}.json", card.id));
             if !p.exists() {
                 write_nofollow_0600(&p, &serde_json::to_vec_pretty(&card)?)?;
                 seeded_any = true;
+            } else if let Ok(bytes) = read_nofollow_bytes(&p, 64 * 1024)
+                && let Ok(existing) = serde_json::from_slice::<TacticalPlaybookSpec>(&bytes)
+                && existing != card
+                && is_unmodified_legacy_builtin_playbook(&existing)
+            {
+                write_nofollow_0600(&p, &serde_json::to_vec_pretty(&card)?)?;
+                seeded_any = true;
+                upgraded_playbooks.push(card.id.clone());
             }
         }
         if !self.operators_index_path().exists() {
@@ -1204,24 +1432,30 @@ impl PlatformEvolutionStore {
                     playbooks_digest: compute_playbooks_digest(&playbooks),
                     operators_digest: compute_operators_digest(&operators),
                     updated_at_ms: unix_millis(),
+                    champion_generation: default_champion_generation(),
+                    challenger_generation: None,
                 }
             })
         } else {
-            let active_gen = if self.manifest_path().exists() {
+            let prev = if self.manifest_path().exists() {
                 read_nofollow_bytes(&self.manifest_path(), 256 * 1024)
                     .ok()
                     .and_then(|b| serde_json::from_slice::<EvolutionManifest>(&b).ok())
-                    .map(|m| m.active_generation)
-                    .unwrap_or(0)
             } else {
-                0
+                None
             };
             let m = EvolutionManifest {
-                active_generation: active_gen,
+                active_generation: prev.as_ref().map_or(0, |p| p.active_generation),
                 tuning_digest: tuning.digest(),
                 playbooks_digest: compute_playbooks_digest(&playbooks),
                 operators_digest: compute_operators_digest(&operators),
                 updated_at_ms: unix_millis(),
+                champion_generation: prev
+                    .as_ref()
+                    .map(|p| p.champion_generation.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(default_champion_generation),
+                challenger_generation: prev.and_then(|p| p.challenger_generation),
             };
             write_nofollow_0600(&self.manifest_path(), &serde_json::to_vec_pretty(&m)?)?;
             m
@@ -1232,6 +1466,16 @@ impl PlatformEvolutionStore {
                 "operator",
                 "evolution_seeded",
                 "Initialized platform evolution store (tuning, seed playbooks 01..07, operators index)",
+            )?;
+        } else if !upgraded_playbooks.is_empty() {
+            self.append_audit_locked(
+                "runtime",
+                "playbooks_hot_upgraded",
+                &format!(
+                    "Atomically upgraded unmodified legacy built-in playbooks: {} (digest={})",
+                    upgraded_playbooks.join(", "),
+                    &manifest.playbooks_digest[..12]
+                ),
             )?;
         }
 
@@ -1376,15 +1620,20 @@ impl PlatformEvolutionStore {
         &self,
         active_generation_override: Option<u64>,
     ) -> Result<EvolutionManifest> {
-        let prev_gen = if self.manifest_path().exists() {
+        let prev = if self.manifest_path().exists() {
             read_nofollow_bytes(&self.manifest_path(), 256 * 1024)
                 .ok()
                 .and_then(|b| serde_json::from_slice::<EvolutionManifest>(&b).ok())
-                .map(|m| m.active_generation)
-                .unwrap_or(0)
         } else {
-            0
+            None
         };
+        let prev_gen = prev.as_ref().map_or(0, |m| m.active_generation);
+        let champion_generation = prev
+            .as_ref()
+            .map(|m| m.champion_generation.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(default_champion_generation);
+        let challenger_generation = prev.and_then(|m| m.challenger_generation);
         let tuning = self.read_tuning_unlocked()?;
         let playbooks = self.read_playbooks_unlocked()?;
         let operators = self.read_operators_unlocked()?;
@@ -1394,6 +1643,8 @@ impl PlatformEvolutionStore {
             playbooks_digest: compute_playbooks_digest(&playbooks),
             operators_digest: compute_operators_digest(&operators),
             updated_at_ms: unix_millis(),
+            champion_generation,
+            challenger_generation,
         };
         write_nofollow_0600(
             &self.manifest_path(),
@@ -1774,6 +2025,250 @@ impl PlatformEvolutionStore {
         self.append_audit_locked("operator", "snapshot_created", &summary)?;
         Ok(manifest)
     }
+
+    /// Evaluate read-only Doubly-Robust counterfactual report over persisted `experience_telemetry.jsonl` (`v4.5` Wave 3 `§8.1`).
+    pub fn evaluate_doubly_robust_report(
+        &self,
+        now_ms: u64,
+        min_maturity_window_ms: u64,
+    ) -> Result<DoublyRobustEvaluationReport> {
+        let snap = self.load_snapshot()?;
+        let telem_store = ExperienceTelemetryStore::new(&self.root);
+        let raw_entries = telem_store.read_all()?;
+        let joined = join_attempt_lifecycle_records(&raw_entries);
+        let eff_now = if now_ms > 0 { now_ms } else { unix_millis() };
+        let estimates =
+            estimate_doubly_robust_asset_utility(&joined, eff_now, min_maturity_window_ms);
+
+        let mut immature_excluded_count = 0usize;
+        let mut mature_cases: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for rec in &joined {
+            if rec.is_immature_at(eff_now, min_maturity_window_ms) {
+                immature_excluded_count += 1;
+            } else {
+                mature_cases.insert(rec.case_id.as_str());
+            }
+        }
+        let mature_attempts = joined.len().saturating_sub(immature_excluded_count);
+
+        Ok(DoublyRobustEvaluationReport {
+            evaluated_at_ms: eff_now,
+            min_maturity_window_ms,
+            total_joined_attempts: joined.len(),
+            mature_attempts,
+            immature_excluded_count,
+            distinct_case_clusters: mature_cases.len(),
+            champion_generation: snap.manifest.champion_generation,
+            challenger_generation: snap.manifest.challenger_generation.map(|c| c.generation_id),
+            estimates,
+        })
+    }
+
+    /// Stage a `ChallengerGenerationSpec` for deterministic Case-level shadow holdout (`v4.5` Wave 3 `§8.2`).
+    pub fn stage_challenger_generation(
+        &self,
+        actor: ActorRole,
+        mut spec: ChallengerGenerationSpec,
+    ) -> Result<EvolutionManifest> {
+        ensure(
+            actor == ActorRole::Operator,
+            "only Operator may stage a challenger generation",
+        )?;
+        let clean_gen_id = spec.generation_id.trim().to_string();
+        ensure(
+            valid_generation_id(&clean_gen_id),
+            format!("invalid challenger generation_id '{clean_gen_id}'"),
+        )?;
+
+        let _lock = self.lock_file()?;
+        let snap = self.ensure_seeded_locked()?;
+        ensure(
+            clean_gen_id != snap.manifest.champion_generation,
+            format!(
+                "challenger generation_id '{clean_gen_id}' must differ from current champion_generation '{}'",
+                snap.manifest.champion_generation
+            ),
+        )?;
+
+        spec.generation_id = clean_gen_id;
+        spec.holdout_ratio = if spec.holdout_ratio.is_finite() && spec.holdout_ratio > 0.0 {
+            spec.holdout_ratio.clamp(0.05, 0.50)
+        } else {
+            DEFAULT_CHALLENGER_HOLDOUT_RATIO
+        };
+        spec.tuning_overrides = spec.tuning_overrides.map(|ov| ov.clamped());
+        if spec.staged_by.trim().is_empty() {
+            spec.staged_by = "operator".to_string();
+        } else {
+            spec.staged_by = escape_plain_text_for_review(spec.staged_by.trim());
+        }
+        if spec.staged_at_ms == 0 {
+            spec.staged_at_ms = unix_millis();
+        }
+
+        let mut manifest = snap.manifest;
+        manifest.updated_at_ms = unix_millis();
+        manifest.challenger_generation = Some(spec.clone());
+        write_nofollow_0600(
+            &self.manifest_path(),
+            &serde_json::to_vec_pretty(&manifest)?,
+        )?;
+        self.append_audit_locked(
+            "operator",
+            "challenger_staged",
+            &format!(
+                "Staged challenger generation '{}' (holdout_ratio={:.2}, benchmark_passed={})",
+                spec.generation_id, spec.holdout_ratio, spec.benchmark_passed
+            ),
+        )?;
+        Ok(manifest)
+    }
+
+    /// Promote the staged `challenger_generation` to `champion_generation` strictly when:
+    /// 1. `actor == ActorRole::Operator`;
+    /// 2. `challenger.benchmark_passed == true` (`enterprise-v3` A/B gate);
+    /// 3. Mature Doubly-Robust `lcb_95 > 0.0` across `>= 2` Case clusters;
+    /// 4. `false_narrowed_delta <= 0.0` (zero `overturned_false_narrowed` regression) (`v4.5` Wave 3 `§8.2`).
+    pub fn promote_challenger_generation(
+        &self,
+        actor: ActorRole,
+        candidate_asset_id: Option<&str>,
+        now_ms: u64,
+        min_maturity_window_ms: u64,
+    ) -> Result<EvolutionManifest> {
+        ensure(
+            actor == ActorRole::Operator,
+            "only Operator may promote a challenger generation",
+        )?;
+
+        let _lock = self.lock_file()?;
+        let snap = self.ensure_seeded_locked()?;
+        let chall =
+            snap.manifest.challenger_generation.clone().ok_or_else(|| {
+                Error::Denied("no challenger_generation is currently staged".into())
+            })?;
+        ensure(
+            chall.benchmark_passed,
+            format!(
+                "cannot promote challenger '{}': enterprise-v3 benchmark gate has not passed (benchmark_passed=false)",
+                chall.generation_id
+            ),
+        )?;
+
+        let telem_store = ExperienceTelemetryStore::new(&self.root);
+        let raw_entries = telem_store.read_all()?;
+        let joined = join_attempt_lifecycle_records(&raw_entries);
+        let eff_now = if now_ms > 0 { now_ms } else { unix_millis() };
+        let estimates =
+            estimate_doubly_robust_asset_utility(&joined, eff_now, min_maturity_window_ms);
+
+        let est = if let Some(explicit_id) =
+            candidate_asset_id.map(str::trim).filter(|s| !s.is_empty())
+        {
+            estimates.get(explicit_id).ok_or_else(|| {
+                Error::Denied(format!(
+                    "cannot promote challenger '{}': no Doubly-Robust estimate found for asset '{explicit_id}'",
+                    chall.generation_id
+                ))
+            })?
+        } else if let Some(gen_est) = estimates.get(&chall.generation_id) {
+            gen_est
+        } else if estimates.len() == 1 {
+            estimates.values().next().unwrap()
+        } else {
+            return Err(Error::Denied(format!(
+                "cannot promote challenger '{}': no Doubly-Robust telemetry found for generation '{}'",
+                chall.generation_id, chall.generation_id
+            )));
+        };
+
+        ensure(
+            est.treated_count > 0 && est.control_count > 0 && est.cluster_count >= 2,
+            format!(
+                "cannot promote challenger '{}': insufficient Case-clustered mature telemetry (treated={}, control={}, clusters={})",
+                chall.generation_id, est.treated_count, est.control_count, est.cluster_count
+            ),
+        )?;
+        ensure(
+            est.lcb_95 > 0.0,
+            format!(
+                "cannot promote challenger '{}': Doubly-Robust 95% LCB {:.4} must be > 0.0 (dr_gain={:.4}, se={:.4})",
+                chall.generation_id, est.lcb_95, est.dr_utility_gain, est.cluster_robust_se
+            ),
+        )?;
+        ensure(
+            est.false_narrowed_delta <= 0.0,
+            format!(
+                "cannot promote challenger '{}': overturned false_narrowed rate regressed by +{:.4}",
+                chall.generation_id, est.false_narrowed_delta
+            ),
+        )?;
+
+        let mut new_tuning = snap.tuning;
+        if let Some(ref ov) = chall.tuning_overrides {
+            let clamped_ov = ov.clamped();
+            if let Some(v) = clamped_ov.max_tool_output_chars {
+                new_tuning.max_tool_output_chars = v;
+            }
+            if let Some(v) = clamped_ov.http_batch_preview_bytes {
+                new_tuning.http_batch_preview_bytes = v;
+            }
+            if let Some(v) = clamped_ov.max_mounted_playbooks {
+                new_tuning.max_mounted_playbooks = v;
+            }
+            if let Some(v) = clamped_ov.enable_two_stage_settlement {
+                new_tuning.enable_two_stage_settlement = v;
+            }
+            new_tuning = new_tuning.clamped();
+            write_nofollow_0600(
+                &self.tuning_path(),
+                &serde_json::to_vec_pretty(&new_tuning)?,
+            )?;
+        }
+
+        let prev_champ = snap.manifest.champion_generation.clone();
+        let next_gen = snap.manifest.active_generation + 1;
+        let manifest = EvolutionManifest {
+            active_generation: next_gen,
+            tuning_digest: new_tuning.digest(),
+            playbooks_digest: chall
+                .playbooks_digest
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| compute_playbooks_digest(&snap.playbooks)),
+            operators_digest: compute_operators_digest(&snap.operators),
+            updated_at_ms: eff_now,
+            champion_generation: chall.generation_id.clone(),
+            challenger_generation: None,
+        };
+        write_nofollow_0600(
+            &self.manifest_path(),
+            &serde_json::to_vec_pretty(&manifest)?,
+        )?;
+        self.append_audit_locked(
+            "operator",
+            "challenger_promoted",
+            &format!(
+                "Promoted challenger '{}' over '{}' (gen={}, dr_gain={:.4}, lcb_95={:.4}, fn_delta={:.4})",
+                chall.generation_id,
+                prev_champ,
+                next_gen,
+                est.dr_utility_gain,
+                est.lcb_95,
+                est.false_narrowed_delta
+            ),
+        )?;
+        Ok(manifest)
+    }
+}
+
+pub fn valid_generation_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 // ---------------------------------------------------------------------------

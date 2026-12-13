@@ -135,9 +135,60 @@ async fn http_telemetry_input_gate_and_complete_intent_reactive_wakeup() {
         IntentStatus::Parked
     );
 
-    // 3. Another request hits `/login` and receives `Set-Cookie: session_id=...` ->
-    //    HTTP Input Gate records `auth_session` Primitive -> Kernel Reactive Propagation
-    //    auto-bridges the Gap AND wakes `int-admin-export` back to `Open` with boosted priority!
+    // 3a. An unverified passive `auth_session` candidate primitive (`verified: false`) wakes the
+    //     single-capability `Parked` intent back to `Open` WITHOUT prematurely marking `GapStatus::Bridged` (`G-05`)!
+    let seed_art_hash = snap1
+        .artifacts
+        .keys()
+        .next()
+        .expect("401 artifact recorded")
+        .clone();
+    let snap_unver = store
+        .record_primitive(
+            ActorRole::Runtime,
+            "telemetry",
+            holmes_kernel::Primitive {
+                id: "prim-candidate-cookie".into(),
+                kind: "auth_session".into(),
+                target: origin.clone(),
+                summary: "Unverified candidate session cookie".into(),
+                artifact_hashes: [seed_art_hash].into(),
+                verified: false,
+                ..holmes_kernel::Primitive::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        snap_unver.intents["int-admin-export"].status,
+        IntentStatus::Open
+    );
+    assert!(
+        snap_unver
+            .gaps
+            .values()
+            .all(|g| g.status == GapStatus::Open),
+        "G-05: unverified passive auth_session primitive must wake Parked intent without prematurely marking Gap Bridged"
+    );
+
+    // 3b. Re-park `int-admin-export` and hit `POST /login` receiving `200 OK` + `Set-Cookie: HttpOnly` ->
+    //     HTTP Input Gate + passive login harvest persists verified `prim-auto-session-*` into Vault,
+    //     auto-bridging the Gap (`Open -> Bridged`) AND waking `int-admin-export` back to `Open`!
+    let out_repark = exec
+        .execute(
+            &ctx,
+            "complete_intent",
+            json!({
+                "outcome": "parked",
+                "blocker_capability": "auth_session",
+                "summary": "Re-parked awaiting verified login session."
+            }),
+        )
+        .await;
+    assert!(
+        !out_repark.is_error,
+        "re-park complete_intent failed: {}",
+        out_repark.content
+    );
     let out2 = exec
         .execute(
             &ctx,
@@ -157,8 +208,15 @@ async fn http_telemetry_input_gate_and_complete_intent_reactive_wakeup() {
     assert!(woken.priority >= 85);
     assert!(!woken.source_primitive_ids.is_empty());
     assert!(
+        snap2
+            .primitives
+            .values()
+            .any(|p| p.id.starts_with("prim-auto-session-") && p.verified),
+        "expected verified auto-persisted login primitive"
+    );
+    assert!(
         snap2.gaps.values().all(|g| g.status == GapStatus::Bridged),
-        "expected all auth_session Gaps to be auto-bridged"
+        "G-05: verified auth_session primitive must transition all matching Gaps Open -> Bridged"
     );
     let war_board = snap2.war_board_summary();
     assert!(war_board.contains("LIVE ATTACK GRAPH WAR-BOARD"));
@@ -416,6 +474,7 @@ async fn worker_mandatory_settlement_phase_exhausted_state_and_upstream_proxy_e2
                                 "id": "uat-debug-leak",
                                 "title": "Unauthenticated UAT /api/v1/debug exposes JWT config",
                                 "class": "sensitive_data_exposure",
+                                "claim_kind": "read",
                                 "severity_candidate": "high",
                                 "target": "http://uat-internal.corp.test/api/v1/debug",
                                 "summary": "Debug endpoint exposed debug_mode=true and jwt_alg=none_allowed.",
@@ -956,6 +1015,9 @@ async fn issue_104_cognition_loop_split_brain_verifier_cap_worker_escalate_and_s
         instances: Vec::new(),
         signoff: None,
         base_severity_candidate: None,
+        claim_kind: None,
+        attempt_id: None,
+        claim: None,
     };
     st_scarcity.findings.insert(
         "f-info-1".into(),
@@ -1429,6 +1491,7 @@ async fn issue_108_verdict_ergonomics_auto_broken_settlement_and_origin_mechanis
                             "id": "finding-jwt-empty-secret-forge",
                             "title": "Empty-secret HS256 JWT forgery enables arbitrary authentication bypass",
                             "class": "authentication_bypass",
+                            "claim_kind": "config",
                             "severity_candidate": "critical",
                             "granularity": "origin_config",
                             "root_cause_key": format!("origin://{}#jwt-empty-secret", self.origin),
@@ -1688,6 +1751,9 @@ async fn issue_108_verdict_ergonomics_auto_broken_settlement_and_origin_mechanis
                 appends_to: None,
                 instances: Vec::new(),
                 base_severity_candidate: None,
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -1805,6 +1871,7 @@ async fn issue_108_verdict_ergonomics_auto_broken_settlement_and_origin_mechanis
                 "append_to_finding_id": "finding-jwt-empty-secret-forge",
                 "title": "Unauthenticated attacker mints forged session token to read /v1/projects privateApiKey",
                 "class": "authentication_bypass",
+                "claim_kind": "read",
                 "severity_candidate": "critical",
                 "target": format!("{origin}/v1/projects"),
                 "summary": "Forged token reads victim org projects and privateApiKey",
@@ -1877,6 +1944,7 @@ async fn issue_108_verdict_ergonomics_auto_broken_settlement_and_origin_mechanis
                 "id": "finding-admin-report-sqli",
                 "title": "SQL injection in /v1/admin/report sort parameter",
                 "class": "injection",
+                "claim_kind": "read",
                 "severity_candidate": "high",
                 "target": format!("{origin}/v1/admin/report"),
                 "summary": "Unparameterized ORDER BY allows SQL injection behind admin route",
@@ -1942,6 +2010,7 @@ async fn issue_108_verdict_ergonomics_auto_broken_settlement_and_origin_mechanis
                 "id": "finding-projects-patch-bola",
                 "title": "Cross-tenant BOLA on PATCH /v1/projects/{id}",
                 "class": "broken_access_control",
+                "claim_kind": "read",
                 "severity_candidate": "high",
                 "target": format!("{origin}/v1/projects/proj-99"),
                 "summary": "Real authenticated user_a renames user_b's project",
@@ -2001,6 +2070,7 @@ async fn issue_108_verdict_ergonomics_auto_broken_settlement_and_origin_mechanis
                 "id": "finding-reset-static-otp-bypass",
                 "title": "Hardcoded universal 000000 OTP bypasses /auth/reset-otp",
                 "class": "authentication_bypass",
+                "claim_kind": "read",
                 "severity_candidate": "critical",
                 "target": format!("{origin}/auth/reset-otp"),
                 "summary": "Password reset OTP verifier accepts static debug code 000000",
@@ -2030,25 +2100,35 @@ async fn issue_108_verdict_ergonomics_auto_broken_settlement_and_origin_mechanis
         "Distinct non-JWT AuthenticationBypass (static OTP 000000) MUST NOT be false-swallowed into JWT primary!"
     );
 
-    // Verify Layer 4: E4 UrgentMicroCurator fires on the cross-granularity same-Origin AuthenticationBypass
-    // pair (including BOTH the Verified `OriginConfig` primary AND the new finding in `target_ids`),
-    // and deduplicates cleanly once recorded in `last_urgent_origin_sets`!
+    // Verify v4.2.2 P3.1 Layer 4: while an intent is still Open, BOTH runtime `E4` (no NeedsRepair hint)
+    // and `E6` stay quiet; once the queue drains (`Completed`), quiescent `E6` triggers consolidation
+    // and suppresses repeat runs once `last_curated_finding_rev` advances!
     let mut st_e4 = (*store.read_arc().unwrap()).clone();
     st_e4.operational_state = CaseOperationalState::Active;
     let mut cur_e4 = crate::graph::GraphCursors::default();
     let inflight_idle = crate::graph::TopologyInflight::default();
-    let plan =
-        crate::graph::evaluate_e4_urgent_micro_curator(&st_e4, true, &inflight_idle, &cur_e4)
-            .expect("E4 must fire on cross-granularity same-origin AuthenticationBypass pair");
-    assert!(plan.target_ids.contains("finding-jwt-empty-secret-forge"));
-    assert!(plan.target_ids.contains("finding-reset-static-otp-bypass"));
-    for (k, v) in plan.triggered_origins {
-        cur_e4.last_urgent_origin_sets.insert(k, v);
-    }
     assert!(
         crate::graph::evaluate_e4_urgent_micro_curator(&st_e4, true, &inflight_idle, &cur_e4)
             .is_none(),
-        "last_urgent_origin_sets must suppress repeated E4 invocations after Curator review"
+        "v4.2.2 P3.1: runtime E4 must stay quiet when neither finding is NeedsRepair"
+    );
+    assert!(
+        crate::graph::evaluate_e6_drain_auto_curator(&st_e4, true, &inflight_idle, &cur_e4)
+            .is_none(),
+        "E6 must remain deferred while intents are still Open/Claimed"
+    );
+    for it in st_e4.intents.values_mut() {
+        it.status = IntentStatus::Completed;
+    }
+    let e6_rev =
+        crate::graph::evaluate_e6_drain_auto_curator(&st_e4, true, &inflight_idle, &cur_e4).expect(
+            "quiescent E6 must fire on cross-granularity same-origin AuthenticationBypass pair",
+        );
+    cur_e4.last_curated_finding_rev = e6_rev;
+    assert!(
+        crate::graph::evaluate_e6_drain_auto_curator(&st_e4, true, &inflight_idle, &cur_e4)
+            .is_none(),
+        "advancing last_curated_finding_rev must suppress repeated E6 invocations"
     );
 }
 
@@ -2307,7 +2387,7 @@ async fn test_memory_and_dedup_four_layer_closed_loop_matrix() {
         );
     }
 
-    // --- Layer 1B: Lead P0 priority floor (`>= 400`) cannot be clamped down to 110 by Strategist ---
+    // --- Layer 1B (`v4.2.3` `P1.5`): Lead is clamped to Band 3 (`160`), while Operator Band 0 (`>= 260`) cannot be demoted by Strategist ---
     let lead_up = exec
         .execute(
             &lead_ctx,
@@ -2323,12 +2403,38 @@ async fn test_memory_and_dedup_four_layer_closed_loop_matrix() {
         )
         .await;
     assert!(!lead_up.is_error, "{}", lead_up.content);
+    assert_eq!(
+        store.read_arc().unwrap().intents["int-lead-master-plan"].priority,
+        160,
+        "Lead DeepDive priority must clamp uniformly into Band 3 (`120..=160`)"
+    );
+    let op_ctx = ToolContext {
+        actor: ActorRole::Operator,
+        actor_id: "operator".into(),
+        active_intent_id: None,
+        ..Default::default()
+    };
+    let op_up = exec
+        .execute(
+            &op_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-operator-master-plan",
+                "title": "Operator P0 urgent billing directive",
+                "description": "Direct Operator command",
+                "kind": "deep_dive",
+                "target": origin,
+                "priority": 300
+            }),
+        )
+        .await;
+    assert!(!op_up.is_error, "{}", op_up.content);
     let strat_touch = exec
         .execute(
             &strat_ctx,
             "upsert_intent",
             json!({
-                "id": "int-lead-master-plan",
+                "id": "int-operator-master-plan",
                 "description": "Strategist refined handoff details",
                 "priority": 105
             }),
@@ -2336,9 +2442,9 @@ async fn test_memory_and_dedup_four_layer_closed_loop_matrix() {
         .await;
     assert!(!strat_touch.is_error, "{}", strat_touch.content);
     assert_eq!(
-        store.read_arc().unwrap().intents["int-lead-master-plan"].priority,
-        450,
-        "Strategist MUST NOT clamp or demote Lead >=400 priority intents!"
+        store.read_arc().unwrap().intents["int-operator-master-plan"].priority,
+        300,
+        "Strategist MUST NOT clamp or demote Operator Band 0 (`>= 260`) intents!"
     );
 
     // --- Layer 2: Worker `tested_surface_matrix_brief` & `LineageCapsule` `http_batch` per-row expansion ---
@@ -3409,9 +3515,13 @@ async fn wave3_v41_two_mode_settlement_captcha_gate_lead_probes_profiles_and_con
     let http_core_names: Vec<&str> = http_core_a.iter().map(|d| d.name.as_str()).collect();
     assert_eq!(
         http_core_names.len(),
-        14,
-        "HttpCore lean profile should mount exactly 14 tools (web_intel=false), got: {http_core_names:?}"
+        18,
+        "HttpCore lean profile should mount exactly 18 Zone-A tools (web_intel=false), got: {http_core_names:?}"
     );
+    assert!(http_core_names.contains(&"fs_list"));
+    assert!(http_core_names.contains(&"fs_search"));
+    assert!(http_core_names.contains(&"upsert_product_model"));
+    assert!(http_core_names.contains(&"upsert_invariant"));
     assert!(!http_core_names.contains(&"record_risk_coverage"));
     assert!(!http_core_names.contains(&"shell_exec"));
     assert!(!http_core_names.contains(&"crystallize_tool"));
@@ -3464,6 +3574,7 @@ async fn wave3_v41_two_mode_settlement_captcha_gate_lead_probes_profiles_and_con
                 "id": "finding-wave3-dryrun",
                 "title": "Profile email leak",
                 "class": "sensitive_data_exposure",
+                "claim_kind": "read",
                 "severity_candidate": "medium",
                 "target": format!("{origin}/api/profile"),
                 "summary": "Leaks victim email",

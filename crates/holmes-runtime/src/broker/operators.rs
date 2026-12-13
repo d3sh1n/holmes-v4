@@ -63,7 +63,7 @@ impl RuntimeBroker {
             taint_subject_id,
             req.intent_id.as_deref(),
         ) {
-            let _ = self.store.record_execution(ExecutionRecord {
+            let _ = self.record_execution_attributed(ExecutionRecord {
                 id: exec_id,
                 actor,
                 actor_id: actor_id.to_string(),
@@ -80,6 +80,7 @@ impl RuntimeBroker {
                 endpoint: None,
                 intel_usage: None,
                 denial_kind: Some(DenialKind::RiskGateDenied),
+                attempt_id: None,
             });
             return Err(RuntimeError::Denied(reason));
         }
@@ -102,7 +103,7 @@ impl RuntimeBroker {
                 || full_cmd_lc.contains("vault/auth_profiles.json"))
         {
             let reason = "direct shell access to externalized credential vault (`vault/auth_profiles.json`) is forbidden; pass `auth_profile` to `http_request` / `http_batch` / `auth_diff_probe` instead".to_string();
-            let _ = self.store.record_execution(ExecutionRecord {
+            let _ = self.record_execution_attributed(ExecutionRecord {
                 id: exec_id,
                 actor,
                 actor_id: actor_id.to_string(),
@@ -119,6 +120,7 @@ impl RuntimeBroker {
                 endpoint: None,
                 intel_usage: None,
                 denial_kind: Some(DenialKind::RiskGateDenied),
+                attempt_id: None,
             });
             return Err(RuntimeError::Denied(reason));
         }
@@ -169,7 +171,7 @@ impl RuntimeBroker {
                 })
             };
         if let Err((err, denial_kind)) = gate_result {
-            let _ = self.store.record_execution(ExecutionRecord {
+            let _ = self.record_execution_attributed(ExecutionRecord {
                 id: exec_id,
                 actor,
                 actor_id: actor_id.to_string(),
@@ -186,6 +188,7 @@ impl RuntimeBroker {
                 endpoint: None,
                 intel_usage: None,
                 denial_kind: Some(denial_kind),
+                attempt_id: None,
             });
             return Err(err);
         }
@@ -210,7 +213,7 @@ impl RuntimeBroker {
         }) {
             Ok(fresh) => fresh,
             Err((err, denial_kind)) => {
-                let _ = self.store.record_execution(ExecutionRecord {
+                let _ = self.record_execution_attributed(ExecutionRecord {
                     id: exec_id,
                     actor,
                     actor_id: actor_id.to_string(),
@@ -227,6 +230,7 @@ impl RuntimeBroker {
                     endpoint: None,
                     intel_usage: None,
                     denial_kind: Some(denial_kind),
+                    attempt_id: None,
                 });
                 return Err(err);
             }
@@ -365,7 +369,7 @@ impl RuntimeBroker {
         } else {
             ExecutionStatus::Succeeded
         };
-        let updated = self.store.record_execution(ExecutionRecord {
+        let updated = self.record_execution_attributed(ExecutionRecord {
             id: exec_id.clone(),
             actor,
             actor_id: actor_id.to_string(),
@@ -382,6 +386,7 @@ impl RuntimeBroker {
             endpoint: None,
             intel_usage: None,
             denial_kind: None,
+            attempt_id: None,
         })?;
 
         let _ = self.events.send(RuntimeEvent::ExecutionFinished {
@@ -477,15 +482,21 @@ impl RuntimeBroker {
                     .map(str::trim)
                     .filter(|r| !r.is_empty())
                     .unwrap_or("none");
+                let norm_origin = holmes_kernel::normalize_web_origin_url(parsed.as_str())
+                    .unwrap_or_else(|| parsed.origin().ascii_serialization());
+                let proto_spec = state.origin_protocol_extractors.get(&norm_origin);
+                let eff_attempt = self.resolve_effective_attempt_id(Some(intent_id));
                 let observation = EndpointObservation {
                     method: method.trim().to_ascii_uppercase(),
                     origin: parsed.origin().ascii_serialization(),
                     path: parsed.path().to_string(),
                     path_template: endpoint_path_template(parsed.path()),
-                    operation: EndpointObservation::extract_operation(
+                    operation: EndpointObservation::extract_operation_with_spec(
                         method,
                         parsed.as_str(),
                         None,
+                        None,
+                        proto_spec,
                     ),
                     role: role.chars().take(64).collect(),
                     vector: endpoint_vector(parsed.path(), parsed.query().unwrap_or(""), None),
@@ -507,6 +518,7 @@ impl RuntimeBroker {
                     response_envelope_deny_hint: false,
                     envelope_verdict: None,
                     business_code: None,
+                    attempt_id: eff_attempt,
                 };
                 if observation.validate().is_err() {
                     continue;
@@ -605,7 +617,7 @@ impl RuntimeBroker {
             actor_id,
             source_intent_id.as_deref(),
         ) {
-            let _ = self.store.record_execution(ExecutionRecord {
+            let _ = self.record_execution_attributed(ExecutionRecord {
                 id: format!("exec-{}", &Uuid::new_v4().simple().to_string()[..12]),
                 actor,
                 actor_id: actor_id.to_string(),
@@ -622,6 +634,7 @@ impl RuntimeBroker {
                 endpoint: None,
                 intel_usage: None,
                 denial_kind: Some(DenialKind::RiskGateDenied),
+                attempt_id: None,
             });
             return Err(RuntimeError::Denied(reason));
         }
@@ -781,7 +794,7 @@ impl RuntimeBroker {
 
         if caller_stdin.is_some() {
             let reason = "`run_global_operator` forbids caller-supplied `stdin`; stdin is strictly reserved for BLAKE3-verified operator script delivery".to_string();
-            let _ = self.store.record_execution(ExecutionRecord {
+            let _ = self.record_execution_attributed(ExecutionRecord {
                 id: exec_id,
                 actor,
                 actor_id: actor_id.to_string(),
@@ -798,6 +811,7 @@ impl RuntimeBroker {
                 endpoint: None,
                 intel_usage: None,
                 denial_kind: Some(DenialKind::RiskGateDenied),
+                attempt_id: None,
             });
             return Err(RuntimeError::Denied(reason));
         }
@@ -805,7 +819,7 @@ impl RuntimeBroker {
         if let Some(reason) =
             self.web_intel_exec_gate_reason_for(&state, actor, actor_id, intent_id.as_deref())
         {
-            let _ = self.store.record_execution(ExecutionRecord {
+            let _ = self.record_execution_attributed(ExecutionRecord {
                 id: exec_id,
                 actor,
                 actor_id: actor_id.to_string(),
@@ -822,6 +836,7 @@ impl RuntimeBroker {
                 endpoint: None,
                 intel_usage: None,
                 denial_kind: Some(DenialKind::RiskGateDenied),
+                attempt_id: None,
             });
             return Err(RuntimeError::Denied(reason));
         }
@@ -836,7 +851,7 @@ impl RuntimeBroker {
                 Ok(pair) => pair,
                 Err(err) => {
                     let reason = err.to_string();
-                    let _ = self.store.record_execution(ExecutionRecord {
+                    let _ = self.record_execution_attributed(ExecutionRecord {
                         id: exec_id,
                         actor,
                         actor_id: actor_id.to_string(),
@@ -853,6 +868,7 @@ impl RuntimeBroker {
                         endpoint: None,
                         intel_usage: None,
                         denial_kind: Some(DenialKind::RiskGateDenied),
+                        attempt_id: None,
                     });
                     return Err(RuntimeError::Denied(reason));
                 }
@@ -886,7 +902,7 @@ impl RuntimeBroker {
             })
         };
         if let Err((err, denial_kind)) = gate_result {
-            let _ = self.store.record_execution(ExecutionRecord {
+            let _ = self.record_execution_attributed(ExecutionRecord {
                 id: exec_id,
                 actor,
                 actor_id: actor_id.to_string(),
@@ -903,6 +919,7 @@ impl RuntimeBroker {
                 endpoint: None,
                 intel_usage: None,
                 denial_kind: Some(denial_kind),
+                attempt_id: None,
             });
             return Err(err);
         }
@@ -922,7 +939,7 @@ impl RuntimeBroker {
         }) {
             Ok(fresh) => fresh,
             Err((err, denial_kind)) => {
-                let _ = self.store.record_execution(ExecutionRecord {
+                let _ = self.record_execution_attributed(ExecutionRecord {
                     id: exec_id,
                     actor,
                     actor_id: actor_id.to_string(),
@@ -939,6 +956,7 @@ impl RuntimeBroker {
                     endpoint: None,
                     intel_usage: None,
                     denial_kind: Some(denial_kind),
+                    attempt_id: None,
                 });
                 return Err(err);
             }
@@ -1073,7 +1091,7 @@ impl RuntimeBroker {
         } else {
             ExecutionStatus::Succeeded
         };
-        let updated = self.store.record_execution(ExecutionRecord {
+        let updated = self.record_execution_attributed(ExecutionRecord {
             id: exec_id.clone(),
             actor,
             actor_id: actor_id.to_string(),
@@ -1090,6 +1108,7 @@ impl RuntimeBroker {
             endpoint: None,
             intel_usage: None,
             denial_kind: None,
+            attempt_id: None,
         })?;
         let _ = self.events.send(RuntimeEvent::ExecutionFinished {
             case_id: updated.case_id.clone(),

@@ -162,9 +162,11 @@ fn issue_101_slice5_embedded_estate_graph_projection_watermark_and_restart_hydra
                     response_envelope_deny_hint: false,
                     envelope_verdict: None,
                     business_code: None,
+                    attempt_id: None,
                 }),
                 intel_usage: None,
                 denial_kind: None,
+                attempt_id: None,
             },
         },
     );
@@ -212,9 +214,11 @@ fn issue_101_slice5_embedded_estate_graph_projection_watermark_and_restart_hydra
                     response_envelope_deny_hint: false,
                     envelope_verdict: None,
                     business_code: None,
+                    attempt_id: None,
                 }),
                 intel_usage: None,
                 denial_kind: None,
+                attempt_id: None,
             },
         },
     );
@@ -417,6 +421,9 @@ fn issue_101_slice5_embedded_estate_graph_projection_watermark_and_restart_hydra
                 appends_to: None,
                 instances: Vec::new(),
                 base_severity_candidate: None,
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         },
     );
@@ -438,6 +445,9 @@ fn issue_101_slice5_embedded_estate_graph_projection_watermark_and_restart_hydra
                 repair_hint: None,
                 artifact_hashes: [wire_hash.clone()].into(),
                 verified_at_ms: now_ms + 60,
+                max_severity: None,
+                claim_hash: None,
+                expired: false,
             },
         },
     );
@@ -593,6 +603,7 @@ fn issue_101_slice5_legacy_program_and_mind_palace_migration_with_acl_and_secret
         tags: ["async".to_string(), "bola".to_string()].into(),
         source_case_id: "case-origin".into(),
         published_at_ms: now_ms - 10_000,
+        mechanism_template: None,
     };
 
     // 1. Restricted card: visible ONLY to `case-allowed`, carries raw secret headers to test redaction.

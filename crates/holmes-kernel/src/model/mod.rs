@@ -10,12 +10,17 @@ pub mod hypergraph;
 pub mod policy;
 pub mod target;
 
+pub use crate::attempt::{
+    Attempt, AttemptOutcome, AttemptStatus, AttemptTokenUsage, AttributionConfidence,
+    CoverageEvidenceLevel, EvidenceLink, EvidenceRelation, EvidenceSubject,
+};
 pub use endpoint::{
     CalibrationSource, EndpointCoverageNode, EndpointMethodCoverage, EndpointObservation,
     EndpointRoleOutcome, EndpointSignal, EndpointVectorCoverage, EnvelopeVerdict,
-    MAX_ENDPOINT_NODES, MAX_ENDPOINT_OBSERVATIONS_PER_EVENT, MAX_SELF_REPORTED_ENDPOINT_NODES,
-    OriginEnvelopeCalibration, endpoint_path_template, endpoint_vector, graphql_root_field,
-    is_static_asset_path, is_synthetic_role,
+    MAX_ENDPOINT_NODES, MAX_ENDPOINT_OBSERVATIONS_PER_EVENT, MAX_OPERATION_VECTORS_PER_METHOD,
+    MAX_SELF_REPORTED_ENDPOINT_NODES, OPERATION_VECTOR_OVERFLOW_KEY, OperationExtractorRule,
+    OriginEnvelopeCalibration, OriginProtocolExtractors, endpoint_path_template, endpoint_vector,
+    graphql_root_field, is_static_asset_path, is_synthetic_role, validate_bounded_json_pointer,
 };
 pub(crate) use endpoint::{
     MAX_ENDPOINT_INTENTS, MAX_ENDPOINT_ROLES_PER_VECTOR, MAX_ENDPOINT_STATUSES,
@@ -24,13 +29,14 @@ pub(crate) use endpoint::{
 pub use execution::{
     ApprovalDecision, ApprovalRequest, ApprovalStatus, ArtifactMeta, ChatMessage, ChatRole,
     CrystallizedTool, DenialKind, ExecutionRecord, ExecutionStatus, ImportedTrafficSummary,
-    MAX_IMPORTED_TRAFFIC_ENTRIES, MAX_RISK_COVERAGE_ENTRIES, OriginFaultSignature,
-    RiskCoverageEntry, RiskCoverageOutcome, WebIntelUsage, normalize_risk_area,
+    MAX_IMPORTED_TRAFFIC_ENTRIES, MAX_RISK_COVERAGE_ENTRIES, OobCanaryRecord, OobDaemonCapability,
+    OobHitSummary, OriginFaultSignature, RiskCoverageEntry, RiskCoverageOutcome, WebIntelUsage,
+    normalize_risk_area, valid_oob_token,
 };
 pub use finding::{
-    DeferralKind, DeferredDirection, Finding, FindingClass, FindingCurationPatch,
-    FindingGranularity, FindingInstance, FindingSignoff, FindingStatus, HttpSequenceStep,
-    InstanceVerificationStatus, MAX_FINDING_INSTANCES, MAX_INSTANCE_ARTIFACTS,
+    DeferralKind, DeferredDirection, Finding, FindingClaimKind, FindingClass, FindingCurationPatch,
+    FindingGranularity, FindingInstance, FindingSignoff, FindingStatus, HttpRaceMode,
+    HttpSequenceStep, InstanceVerificationStatus, MAX_FINDING_INSTANCES, MAX_INSTANCE_ARTIFACTS,
     MAX_ROOT_CAUSE_KEY_BYTES, ResolvedObjectIdSlot, SeverityCandidate, VerificationOutcome,
     VerificationReceipt, VerificationSpec, can_auto_append_to_primary,
     can_auto_append_to_primary_in_state, extract_finding_origins, extract_single_finding_origin,
@@ -39,7 +45,7 @@ pub use finding::{
     matches_same_root_cause, matches_same_root_cause_in_state, normalize_web_origin_url,
     resolve_url_object_id_slot, rewrite_url_object_id, sanitize_sequence_template_url,
     sentinel_matches_id_shape, substitute_fallback_random_sentinel_url, synthesize_sentinel_for_id,
-    validate_root_cause_key,
+    url_has_explicit_non_empty_path, validate_root_cause_key,
 };
 pub use fixtures::{DomainFixture, DomainFixtureBag, MAX_ACTIVE_FIXTURES_PER_ENTITY_ROLE};
 pub use hypergraph::{

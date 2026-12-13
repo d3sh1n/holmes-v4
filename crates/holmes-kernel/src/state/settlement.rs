@@ -5,9 +5,9 @@ use url::Url;
 use super::CaseState;
 use crate::cognition::{Intent, IntentKind, IntentStatus, SettlementVerdict, capability_matches};
 use crate::model::{
-    ActorRole, CalibrationSource, EndpointCoverageNode, EndpointObservation, EndpointSignal,
-    EnvelopeVerdict, FindingStatus, RiskCoverageEntry, RiskCoverageOutcome, endpoint_path_template,
-    is_synthetic_role, normalize_web_origin_url,
+    ActorRole, CalibrationSource, EndpointCoverageNode, EndpointObservation, EndpointRoleOutcome,
+    EndpointSignal, EnvelopeVerdict, FindingStatus, RiskCoverageEntry, RiskCoverageOutcome,
+    endpoint_path_template, is_synthetic_role, normalize_web_origin_url,
 };
 use crate::{Error, Result, ensure};
 
@@ -324,6 +324,78 @@ impl CaseState {
         false
     }
 
+    /// Dynamic business-2xx evaluation on a folded `EndpointRoleOutcome` (`WP8` `14.2`):
+    /// checks `on_wire`, `2xx` status, non-fault/non-Soft404 signal, origin fault baseline,
+    /// AND the latest `origin_envelope_calibrations` (`denied_codes` / `success_codes`),
+    /// so later `denied_codes` calibrations automatically withdraw historical soft-denied `200 OK`s.
+    pub fn is_role_outcome_business_2xx(
+        &self,
+        origin: &str,
+        outcome: &EndpointRoleOutcome,
+    ) -> bool {
+        if !outcome.on_wire {
+            return false;
+        }
+        let Some(st) = outcome.status else {
+            return false;
+        };
+        if !(200..300).contains(&st) {
+            return false;
+        }
+        if matches!(
+            outcome.signal,
+            EndpointSignal::Soft404
+                | EndpointSignal::Soft500
+                | EndpointSignal::WafBlock
+                | EndpointSignal::Denied
+                | EndpointSignal::NeedsApproval
+                | EndpointSignal::TransportError
+                | EndpointSignal::Discovered
+        ) {
+            return false;
+        }
+        let norm_origin =
+            normalize_web_origin_url(origin).unwrap_or_else(|| origin.trim().to_string());
+        if self.matches_origin_fault_baseline(&norm_origin, st, outcome.last_body_len) {
+            return false;
+        }
+        if outcome.last_envelope_deny_hint
+            && self
+                .origin_fault_baselines
+                .get(&norm_origin)
+                .is_some_and(|sigs| sigs.iter().any(|s| s.status == st && s.body_len == 0))
+        {
+            return false;
+        }
+        let base_verdict =
+            outcome
+                .last_physical_verdict
+                .unwrap_or(if outcome.last_envelope_deny_hint {
+                    EnvelopeVerdict::BusinessDenied
+                } else {
+                    EnvelopeVerdict::BusinessSuccess
+                });
+        let cal = self.origin_envelope_calibrations.get(&norm_origin);
+        let effective_code = outcome.last_business_code.as_deref().or_else(|| {
+            outcome
+                .artifact_hash
+                .as_deref()
+                .and_then(|h| self.obs_by_artifact.get(h))
+                .and_then(|o| o.business_code.as_deref())
+        });
+        if let Some(code) = effective_code {
+            if cal.is_some_and(|c| c.denied_codes.contains(code)) {
+                return false;
+            }
+            if base_verdict == EnvelopeVerdict::Ambiguous
+                && cal.is_some_and(|c| c.success_codes.contains_key(code))
+            {
+                return true;
+            }
+        }
+        base_verdict == EnvelopeVerdict::BusinessSuccess
+    }
+
     pub fn is_obs_default_business_success(&self, obs: &EndpointObservation) -> bool {
         obs.on_wire
             && obs.status.is_some_and(|s| (200..300).contains(&s))
@@ -420,45 +492,47 @@ impl CaseState {
         self.endpoints.get(&ep_key).is_some_and(|node| {
             node.methods.get(&m_up).is_some_and(|cov| {
                 cov.vectors.values().any(|vc| {
-                    vc.roles.values().any(|outcome| {
-                        outcome.on_wire
-                            && outcome.status.is_some_and(|s| (200..300).contains(&s))
-                            && !matches!(
-                                outcome.signal,
-                                EndpointSignal::Soft404
-                                    | EndpointSignal::Soft500
-                                    | EndpointSignal::WafBlock
-                                    | EndpointSignal::Denied
-                                    | EndpointSignal::NeedsApproval
-                                    | EndpointSignal::TransportError
-                                    | EndpointSignal::Discovered
-                            )
-                            && !outcome.status.is_some_and(|st| {
-                                self.matches_origin_fault_baseline(
-                                    &norm_origin,
-                                    st,
-                                    outcome.last_body_len,
-                                )
-                            })
-                    })
+                    vc.roles
+                        .values()
+                        .any(|outcome| self.is_role_outcome_business_2xx(&norm_origin, outcome))
                 })
             })
         })
     }
 
     pub fn live_2xx_auth_roles(&self) -> BTreeSet<String> {
+        self.live_2xx_auth_roles_scoped(None)
+    }
+
+    pub fn live_2xx_auth_roles_for_origin(&self, origin: &str) -> BTreeSet<String> {
+        let norm = normalize_web_origin_url(origin).unwrap_or_else(|| origin.trim().to_string());
+        self.live_2xx_auth_roles_scoped(Some(&norm))
+    }
+
+    fn live_2xx_auth_roles_scoped(&self, filter_origin: Option<&str>) -> BTreeSet<String> {
+        let matches_orig = |cand: &str| -> bool {
+            let Some(want) = filter_origin else {
+                return true;
+            };
+            let norm_c = normalize_web_origin_url(cand).unwrap_or_else(|| cand.trim().to_string());
+            norm_c.eq_ignore_ascii_case(want)
+        };
         let mut roles = BTreeSet::new();
         for bucket in self.method_wire_index.values() {
             for obs in bucket {
-                if crate::projection::is_authenticated_role_name(&obs.role)
+                if matches_orig(&obs.origin)
+                    && crate::projection::is_authenticated_role_name(&obs.role)
                     && self.is_obs_default_business_success(obs)
                 {
                     roles.insert(obs.role.trim().to_ascii_lowercase());
                 }
             }
         }
-        if roles.is_empty() && self.method_wire_index.is_empty() {
+        if roles.is_empty() {
             for node in self.endpoints.values() {
+                if !matches_orig(&node.origin) && !node.origins.iter().any(|o| matches_orig(o)) {
+                    continue;
+                }
                 for (method, cov) in &node.methods {
                     if method == EndpointCoverageNode::DISCOVERED_METHOD {
                         continue;
@@ -466,10 +540,7 @@ impl CaseState {
                     for vc in cov.vectors.values() {
                         for (role, outcome) in &vc.roles {
                             if crate::projection::is_authenticated_role_name(role)
-                                && outcome.on_wire
-                                && outcome.signal != EndpointSignal::Soft404
-                                && outcome.signal != EndpointSignal::Soft500
-                                && outcome.status.is_some_and(|s| (200..300).contains(&s))
+                                && self.is_role_outcome_business_2xx(&node.origin, outcome)
                             {
                                 roles.insert(role.trim().to_ascii_lowercase());
                             }
@@ -479,6 +550,52 @@ impl CaseState {
             }
         }
         roles
+    }
+
+    /// True when `origin` itself has at least 2 distinct authenticated principals/sessions
+    /// (deduplicated by `auth_fp:*` material fingerprint so a single SSO account captured
+    /// across `app.corp.test` + `api.corp.test` never masquerades as 2 distinct roles).
+    pub fn origin_has_multi_role_capability(&self, origin: &str) -> bool {
+        let norm_origin =
+            normalize_web_origin_url(origin).unwrap_or_else(|| origin.trim().to_string());
+        let mut distinct_identities: BTreeSet<String> = BTreeSet::new();
+        for p in self.primitives.values() {
+            if p.invalidated || !p.verified || !p.kind.eq_ignore_ascii_case("auth_session") {
+                continue;
+            }
+            let t = p.target.trim();
+            let covers_origin = if t == "*" {
+                true
+            } else {
+                let norm_t = normalize_web_origin_url(t).unwrap_or_else(|| t.to_string());
+                norm_t.eq_ignore_ascii_case(&norm_origin)
+            };
+            if !covers_origin {
+                continue;
+            }
+            let identity_key = p
+                .conditions
+                .iter()
+                .find_map(|c| c.strip_prefix("auth_fp:").map(|fp| format!("fp:{fp}")))
+                .unwrap_or_else(|| format!("prim:{}", p.id));
+            distinct_identities.insert(identity_key);
+            if distinct_identities.len() >= 2 {
+                return true;
+            }
+        }
+        self.live_2xx_auth_roles_for_origin(&norm_origin).len() >= 2
+    }
+
+    /// True when `mutation_obs` (Endpoint A) and `readback_obs` (Endpoint B) form a registered
+    /// `Write-A -> Read-B` causal pair on an active Tier-1 `WorkflowStateGraph` (`v4.5` Wave 2).
+    pub fn is_registered_cross_endpoint_write_readback_pair(
+        &self,
+        mutation_obs: &EndpointObservation,
+        readback_obs: &EndpointObservation,
+    ) -> bool {
+        self.workflow_state_graphs
+            .values()
+            .any(|g| g.matches_write_a_read_b_pair(mutation_obs, readback_obs))
     }
 
     fn verify_idor_bac_parity(
@@ -499,11 +616,19 @@ impl CaseState {
                 owner_obs.role, guard_obs.role
             ),
         )?;
+        // `v4.5` Wave 2: allow cross-endpoint `Write-A -> Read-B` `CrossActorIsolation` pairing
+        // when `guard_obs` (Actor B mutation on Endpoint A) is paired against `owner_obs` (Actor A
+        // state readback on Endpoint B) in an active `WorkflowStateGraph`!
+        if self.is_registered_cross_endpoint_write_readback_pair(guard_obs, owner_obs)
+            || self.is_registered_cross_endpoint_write_readback_pair(owner_obs, guard_obs)
+        {
+            return Ok(());
+        }
         ensure(
             owner_origin == guard_origin
                 && owner_obs.method.eq_ignore_ascii_case(&guard_method)
                 && owner_obs.path_template == guard_obs.path_template,
-            "idor_bac Narrowed requires owner_control and guard probe to share exact (origin, path_template, method)",
+            "idor_bac Narrowed requires owner_control and guard probe to share exact (origin, path_template, method) (or a registered WorkflowStateGraph Write-A -> Read-B pair)",
         )?;
 
         let owner_hdrs_lc: BTreeSet<String> = owner_obs
@@ -553,6 +678,62 @@ impl CaseState {
             )));
         }
         Ok(())
+    }
+
+    /// Physical cross-role denial pair verification (`v4.2.2` `P2.1`):
+    /// Returns `true` strictly when `owner_obs` achieved `2xx` physical `BusinessSuccess` and a
+    /// distinct role `guard_obs` probed the **exact same concrete object path and vector**
+    /// (`owner_obs.path == guard_obs.path && owner_obs.vector == guard_obs.vector`) with symmetric
+    /// headers/body keys (`verify_idor_bac_parity`) and received an authoritative non-owner denial
+    /// (`401/403/405/400/409/422`, same-path `404/410`, or `2xx BusinessDenied`).
+    pub fn verify_same_object_cross_role_denial_pair(
+        &self,
+        owner_obs: &EndpointObservation,
+        guard_obs: &EndpointObservation,
+    ) -> bool {
+        if !owner_obs.on_wire
+            || !guard_obs.on_wire
+            || !self.is_obs_strict_physical_business_success(owner_obs)
+            || (guard_obs.status != Some(404)
+                && guard_obs.status != Some(410)
+                && self.is_obs_origin_fault(guard_obs))
+        {
+            return false;
+        }
+        let is_registered_cross_endpoint_pair = self
+            .is_registered_cross_endpoint_write_readback_pair(guard_obs, owner_obs)
+            || self.is_registered_cross_endpoint_write_readback_pair(owner_obs, guard_obs);
+        if !is_registered_cross_endpoint_pair
+            && (owner_obs.path != guard_obs.path || owner_obs.vector != guard_obs.vector)
+        {
+            return false;
+        }
+        let is_anon_role = |r: &str| {
+            matches!(
+                r.trim().to_ascii_lowercase().as_str(),
+                "" | "none" | "anon" | "anonymous" | "unauth" | "unauthenticated"
+            )
+        };
+        if self.live_2xx_auth_roles().len() >= 2
+            && (is_anon_role(&owner_obs.role) || is_anon_role(&guard_obs.role))
+        {
+            return false;
+        }
+        if self.verify_idor_bac_parity(owner_obs, guard_obs).is_err() {
+            return false;
+        }
+        match guard_obs.status {
+            Some(401 | 403 | 405 | 400 | 409 | 422 | 404 | 410) => true,
+            Some(s)
+                if (200..300).contains(&s)
+                    && (guard_obs.response_envelope_deny_hint
+                        || self.effective_obs_envelope_verdict(guard_obs)
+                            == EnvelopeVerdict::BusinessDenied) =>
+            {
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn validate_settlement_verdict(
@@ -715,7 +896,7 @@ impl CaseState {
                     None
                 };
 
-                if let Some(rbh) = readback_artifact_hash {
+                let readback_obs = if let Some(rbh) = readback_artifact_hash {
                     let rb_obs = self.resolve_observation_by_artifact(rbh).ok_or_else(|| {
                         Error::Denied(format!(
                             "Narrowed readback_artifact_hash '{rbh}' does not resolve to an HTTP observation"
@@ -725,7 +906,10 @@ impl CaseState {
                         rb_obs.on_wire,
                         "Narrowed readback_artifact_hash must resolve to an on-wire observation",
                     )?;
-                }
+                    Some(rb_obs)
+                } else {
+                    None
+                };
 
                 let mut resolved_tuples = Vec::new();
                 for gh in guard_evidence_hashes {
@@ -771,13 +955,20 @@ impl CaseState {
                             && self.is_obs_strict_physical_business_success(co)
                     });
 
+                    let cross_endpoint_workflow_pair = readback_obs.as_ref().is_some_and(|ro| {
+                        self.is_registered_cross_endpoint_write_readback_pair(&guard_obs, ro)
+                    }) || owner_obs.as_ref().is_some_and(|oo| {
+                        self.is_registered_cross_endpoint_write_readback_pair(&guard_obs, oo)
+                    });
+
                     match guard_obs.status {
                         Some(405) => {}
                         Some(403) => {
                             ensure(
                                 owner_same_route
+                                    || cross_endpoint_workflow_pair
                                     || (!is_idor_bac && (has_pos_baseline || canary_same_role_ok)),
-                                "Narrowed 403 rejected: requires owner_control on same route (or positive baseline / same-role canary for non-IDOR) to distinguish BusinessDeny from outer gateway/WAF block; classify as Opaque",
+                                "Narrowed 403 rejected: requires owner_control on same route (or WorkflowStateGraph Write-A -> Read-B pair / positive baseline / same-role canary for non-IDOR) to distinguish BusinessDeny from outer gateway/WAF block; classify as Opaque",
                             )?;
                         }
                         Some(404) => {
@@ -790,7 +981,7 @@ impl CaseState {
                                     && oo.vector == guard_obs.vector
                             });
                             ensure(
-                                same_concrete_object,
+                                same_concrete_object || cross_endpoint_workflow_pair,
                                 format!(
                                     "Narrowed 404 rejected: 404 requires owner_control_artifact_hash on the exact same concrete path '{}' and vector '{}' proving the object exists; otherwise classify as Opaque",
                                     guard_obs.path, guard_obs.vector
@@ -799,7 +990,9 @@ impl CaseState {
                         }
                         Some(400 | 409 | 422) => {
                             ensure(
-                                owner_same_route || has_pos_baseline,
+                                owner_same_route
+                                    || has_pos_baseline
+                                    || cross_endpoint_workflow_pair,
                                 "Narrowed 400/409/422 rejected: requires owner_control or positive 2xx baseline on same (origin, path_template, method) proving schema/dialect validity; otherwise classify as Opaque",
                             )?;
                         }
@@ -810,14 +1003,16 @@ impl CaseState {
                                         == EnvelopeVerdict::BusinessDenied) =>
                         {
                             ensure(
-                                owner_same_route || has_pos_baseline,
+                                owner_same_route
+                                    || has_pos_baseline
+                                    || cross_endpoint_workflow_pair,
                                 "Narrowed 2xx deny-envelope rejected: requires paired clean 2xx BusinessSuccess owner_control or positive baseline on same (origin, path_template, method); otherwise classify as Opaque",
                             )?;
                         }
                         Some(s) if (200..300).contains(&s) => {
                             ensure(
-                                !is_idor_bac,
-                                "idor_bac Narrowed rejected: guard probe returned 2xx without an application deny envelope; verify whether cross-role access succeeded (Broken) instead of marking Narrowed",
+                                !is_idor_bac || cross_endpoint_workflow_pair,
+                                "idor_bac Narrowed rejected: guard probe returned 2xx without an application deny envelope (or WorkflowStateGraph Write-A -> Read-B readback proof); verify whether cross-role access succeeded (Broken) instead of marking Narrowed",
                             )?;
                         }
                         other => {

@@ -83,6 +83,14 @@ export interface BoundaryPolicy {
   mission_mode?: MissionMode;
   enable_sandbox_proxy?: boolean;
   preferred_provider_id?: string | null;
+  /** `v4.4 A6`: single-point Case Scope / Vault / Cognition hard isolation. */
+  isolate_case_scope?: boolean;
+  /** `WP8`: Operator-declared cross-Origin session sharing peers. */
+  origin_session_peers?: Record<string, string[]>;
+  /** `WP9`: Permit client-coordinated HTTP race experiments. */
+  allow_http_race?: boolean;
+  /** `WP9`: Allow stage completion when async OOB verifications remain pending/expired. */
+  accept_pending_async_oob_risk?: boolean;
 }
 
 /** `#90`: policy of `web_search` / `web_fetch`. Closed by default; the two risk-acceptance
@@ -205,6 +213,7 @@ export type CaseExecutionPhase =
   | "active"
   | "blocked_on_prerequisites"
   | "stalled"
+  | "waiting_async_oob"
   | "needs_operator_review"
   | "completed"
   | "paused"
@@ -232,12 +241,18 @@ export interface CaseCompletionAudit {
   handler_evaluated_operations_count?: number;
   open_anomaly_leads_count?: number;
   explicit_blocked_edges?: string[];
+  raw_static_candidates_count?: number;
+  verified_static_candidates_count?: number;
+  unexamined_static_candidates_count?: number;
+  pending_async_oob_findings_count?: number;
+  expired_async_oob_findings_count?: number;
 }
 
 export interface CaseOverview {
   case_id: string;
   program_id?: string;
   focus_targets?: string[];
+  isolate_case_scope?: boolean;
   objective: string;
   revision: number;
   head_hash: string;
@@ -438,11 +453,20 @@ export interface Finding {
   status: "candidate" | "verified" | "signed" | "rejected";
   proposed_by: string;
   proposed_at_revision: number;
+  attempt_id?: string;
+  claim?: string;
   verifications: Array<{
     id: string;
     verifier_id: string;
     verifier_model?: string;
-    outcome: "verified" | "falsified" | "inconclusive" | "needs_repair";
+    outcome:
+      | "verified"
+      | "falsified"
+      | "inconclusive"
+      | "needs_repair"
+      | "tier1_replayed_pending_review"
+      | "pending_async_oob";
+    expired?: boolean;
     summary: string;
     repair_hint?: string;
     artifact_hashes: string[];

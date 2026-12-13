@@ -157,6 +157,7 @@ async fn s1_historical_messages_stay_byte_invariant_across_eight_turns() {
         batch_cancel_error_json: "{\"error\":\"cancelled\"}",
         active_phase: PhaseSpec {
             initial_turn_budget: 12,
+            token_budget: None,
             temperature: Some(0.2),
             token_policy: TokenEscalationPolicy::worker_active(),
             rate_limit_retry: None,
@@ -267,14 +268,14 @@ async fn s2_three_zone_prefix_invariance_tainted_exec_gate_and_mcp_freeze() {
     let full_defs = executor.definitions_for_context(&regular_ctx, &clean_state, ablation);
     assert_eq!(
         oracle_defs.len(),
-        14,
-        "Zone A HttpCore without web_intel must be 14 tools"
+        18,
+        "Zone A HttpCore without web_intel must be 18 tools (including domain modeling + fs_list/fs_search)"
     );
     assert!(full_defs.len() > oracle_defs.len());
     assert_eq!(
         &full_defs[..oracle_defs.len()],
         oracle_defs.as_slice(),
-        "Zone A (`HttpCore`) must be an exact byte-for-byte prefix `[0..14]` of `Zone A + B + C`"
+        "Zone A (`HttpCore`) must be an exact byte-for-byte prefix `[0..18]` of `Zone A + B + C`"
     );
 
     // 2. External MCP tail in Zone C is deterministically sorted by `(server, name)` and frozen per mission!
@@ -486,8 +487,35 @@ async fn s3_s4_four_budget_watchdog_headless_mid_stream_retry_and_coding_plan_co
             };
             let seq = hit_seq_srv.fetch_add(1, Ordering::SeqCst);
             tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let _ = sock.read(&mut buf).await;
+                let mut buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 2048];
+                let mut content_len = 0usize;
+                let mut hdr_end_opt = None;
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if hdr_end_opt.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        hdr_end_opt = Some(pos + 4);
+                        let head = String::from_utf8_lossy(&buf[..pos]);
+                        for line in head.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(hend) = hdr_end_opt
+                        && buf.len() >= hend + content_len
+                    {
+                        break;
+                    }
+                }
                 if seq == 0 {
                     let body = r#"{"error":{"message":"rate limit"}}"#;
                     let resp = format!(
@@ -552,39 +580,68 @@ async fn s3_s4_four_budget_watchdog_headless_mid_stream_retry_and_coding_plan_co
     srv_429.abort();
 
     // 4. Four-budget monotonic watchdog (`S3.1`):
-    //    (a) Holding the 1-permit semaphore for 220ms does NOT consume `80ms` idle or `150ms` active wall!
+    //    (a) Holding the 1-permit semaphore for 320ms in `QueueWait`, followed by a 240ms delayed SSE
+    //        response in `InPermit` (total 560ms > 450ms `idle_timeout`), MUST succeed because
+    //        `QueueWait` never consumes post-permit `idle_timeout` or `active_wall_cap`!
     //    (b) Exceeding `queue_wait_cap` emits `[HOLMES_LLM_QUEUE_WAIT_TIMEOUT]`.
-    let sem = prov_429.provider_regular_semaphore().unwrap();
+    let q_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let q_addr = q_listener.local_addr().unwrap();
+    let q_srv = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = q_listener.accept().await {
+            let mut tmp = [0u8; 4096];
+            let _ = sock.read(&mut tmp).await;
+            tokio::time::sleep(Duration::from_millis(240)).await;
+            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok_queue_isolated\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                sse.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+    let prov_q = build_provider(&ProviderConfig {
+        id: "pq".into(),
+        name: "QueueIsolatedWatchdog".into(),
+        kind: ProviderKind::OpenAiCompatible,
+        base_url: format!("http://{q_addr}/v1"),
+        api_key: "key-queue-isolated-watchdog".into(),
+        default_model: "glm-5.4".into(),
+        fast_model: None,
+        web_intel: None,
+        max_output_tokens: None,
+        max_concurrency: Some(1),
+        headers: Default::default(),
+    })
+    .unwrap();
+    let sem = prov_q.provider_regular_semaphore().unwrap();
     let held = sem.clone().acquire_owned().await.unwrap();
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(220)).await;
+        tokio::time::sleep(Duration::from_millis(320)).await;
         drop(held);
     });
     let (queued_ok, _) = with_test_watchdog_queue_and_backoff_caps_ms(
         1_500,
         1_500,
         complete_streaming_with_idle_watchdog_tracked(
-            prov_429.as_ref(),
+            prov_q.as_ref(),
             mk_req("queue-isolated"),
-            Duration::from_millis(80),
-            Duration::from_millis(150),
+            Duration::from_millis(450),
+            Duration::from_millis(1_200),
             false,
             None,
         ),
     )
     .await;
-    let err_txt = queued_ok.expect_err("expected connect error after permit release");
-    assert!(
-        !err_txt.contains("idle-timed out") && !err_txt.contains("outer wall ceiling"),
-        "QueueWait consumed InPermit idle/wall budget: {err_txt}"
-    );
+    let queued_resp = queued_ok.expect("QueueWait must NOT consume InPermit idle/wall budget");
+    assert_eq!(queued_resp.text, "ok_queue_isolated");
+    q_srv.abort();
 
     let held2 = sem.acquire_owned().await.unwrap();
     let (q_timeout_res, _) = with_test_watchdog_queue_and_backoff_caps_ms(
         90,
         1_500,
         complete_streaming_with_idle_watchdog_tracked(
-            prov_429.as_ref(),
+            prov_q.as_ref(),
             mk_req("queue-cap-trip"),
             Duration::from_millis(500),
             Duration::from_millis(500),

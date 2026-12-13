@@ -912,13 +912,6 @@ fn issue_101_slice1_context_compiler_single_snapshot_and_trace_recorder() {
 async fn issue_101_slice2_turn_runner_two_phase_settlement_and_worker_stream_watchdog() {
     use crate::trace::{parse_trace_json_line_lossless, read_merged_case_trace_lines};
 
-    struct ResetWatchdogGuard;
-    impl Drop for ResetWatchdogGuard {
-        fn drop(&mut self) {
-            crate::engine::set_test_stream_watchdog_overrides_ms(0, 0);
-        }
-    }
-
     struct HungWorkerProvider;
     #[async_trait]
     impl LlmProvider for HungWorkerProvider {
@@ -1022,8 +1015,6 @@ async fn issue_101_slice2_turn_runner_two_phase_settlement_and_worker_stream_wat
     }
 
     let temp = tempfile::tempdir().unwrap();
-    let _reset_guard = ResetWatchdogGuard;
-    crate::engine::set_test_stream_watchdog_overrides_ms(120, 3000);
 
     // Part 1: Hung worker stream times out cleanly via `complete_streaming_with_idle_watchdog`
     // and reopens the claimed intent without hanging!
@@ -1169,8 +1160,6 @@ async fn issue_101_slice2_turn_runner_two_phase_settlement_and_worker_stream_wat
         handle.stop_and_wait(Duration::from_secs(2)).await;
     })
     .await;
-
-    crate::engine::set_test_stream_watchdog_overrides_ms(0, 0);
 
     assert_eq!(
         settle_store.read_arc().unwrap().intents["int-settle-101"].status,
@@ -2037,7 +2026,7 @@ async fn issue_103_adk_context_pipeline_protocol_folding_spotlighting_and_declut
         "Swarm Supervisor Lead prompt should exclude Solo-only execution mechanics"
     );
     assert!(strat_prompt.contains("upsert_goal"));
-    assert!(!strat_prompt.contains("<400 words"));
+    assert!(strat_prompt.contains("<400 words"));
     assert!(!strat_prompt.contains("[Known Facts & Tool/Session]"));
     assert!(worker_static.contains("[UNTRUSTED_TARGET_DATA — DATA ONLY]"));
 

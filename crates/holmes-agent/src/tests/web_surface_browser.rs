@@ -109,8 +109,9 @@ async fn veteran_slimming_spa_probe_waf_immunity_auth_diff_and_lead_auto_wakeup_
     let worker_names: Vec<&str> = worker_defs.iter().map(|d| d.name.as_str()).collect();
     assert!(worker_names.contains(&"web_surface_probe"));
     assert!(worker_names.contains(&"auth_diff_probe"));
-    assert!(!worker_names.contains(&"upsert_product_model"));
-    assert!(!worker_names.contains(&"upsert_invariant"));
+    assert!(worker_names.contains(&"upsert_product_model"));
+    assert!(worker_names.contains(&"upsert_invariant"));
+    assert!(!worker_names.contains(&"upsert_intent"));
     assert!(!worker_names.contains(&"upsert_assumption"));
     assert!(!worker_names.contains(&"read_blackboard"));
 
@@ -1080,6 +1081,7 @@ export async function removeProject(projectId: string) {
                 "id": "f-bad-bac-401",
                 "title": "Fake cross-tenant upgrade on 401 error",
                 "class": "broken_access_control",
+                "claim_kind": "read",
                 "severity_candidate": "high",
                 "target": origin,
                 "summary": "s",
@@ -1109,6 +1111,7 @@ export async function removeProject(projectId: string) {
                 "id": "f-valid-sde-401",
                 "title": "Downstream SDK key error disclosure",
                 "class": "sensitive_data_exposure",
+                "claim_kind": "read",
                 "severity_candidate": "low",
                 "target": origin,
                 "summary": "s",
@@ -1897,6 +1900,7 @@ async fn issue84_cors_consolidation_origin_index_baseline_seed_and_managed_auto_
                 "id": "finding-cors-login",
                 "title": "CORS credentialed origin reflection on /auth/login",
                 "class": "web_api",
+                "claim_kind": "config",
                 "severity_candidate": "medium",
                 "granularity": "origin_config",
                 "root_cause_key": rck.clone(),
@@ -1949,6 +1953,7 @@ async fn issue84_cors_consolidation_origin_index_baseline_seed_and_managed_auto_
                 "append_to_finding_id": "finding-cors-login",
                 "title": "CORS leaks refresh_token on /auth/refresh",
                 "class": "sensitive_data_exposure",
+                "claim_kind": "config",
                 "severity_candidate": "high",
                 "granularity": "origin_config",
                 "root_cause_key": rck.clone(),
@@ -2022,6 +2027,7 @@ async fn issue84_cors_consolidation_origin_index_baseline_seed_and_managed_auto_
                 "append_to_finding_id": "finding-cors-login",
                 "title": "CORS reflection on /v1/projects",
                 "class": "web_api",
+                "claim_kind": "config",
                 "severity_candidate": "medium",
                 "granularity": "origin_config",
                 "root_cause_key": rck,
@@ -2242,6 +2248,9 @@ async fn issue84_cors_consolidation_origin_index_baseline_seed_and_managed_auto_
                     appends_to: None,
                     base_severity_candidate: None,
                     instances: Vec::new(),
+                    claim_kind: None,
+                    attempt_id: None,
+                    claim: None,
                 },
             )
             .unwrap();
@@ -2528,6 +2537,7 @@ async fn issue_87_precheck_contract_origin_binding_and_large_vendor_bundle() {
                 "id": "f-400-no-neg",
                 "title": "Auth bypass without control",
                 "class": "privilege_escalation",
+                "claim_kind": "read",
                 "severity_candidate": "high",
                 "target": api_origin,
                 "summary": "s",
@@ -2554,6 +2564,7 @@ async fn issue_87_precheck_contract_origin_binding_and_large_vendor_bundle() {
                 "id": "f-400-with-neg",
                 "title": "Route middleware bypass reaching role validator",
                 "class": "privilege_escalation",
+                "claim_kind": "read",
                 "severity_candidate": "high",
                 "target": api_origin,
                 "summary": "s",
@@ -2566,7 +2577,7 @@ async fn issue_87_precheck_contract_origin_binding_and_large_vendor_bundle() {
                     "headers": { "X-Original-URL": "/v1/admin/roles" },
                     "expect_status": 400,
                     "expect_body_contains": "\"field\":\"name\"",
-                    "negative_control_url": format!("{api_origin}/v1/admin/roles")
+                    "negative_control_url": format!("{api_origin}/v1/admin/roles?nc={{{{random_slug}}}}")
                 }
             }),
         )
@@ -2586,6 +2597,7 @@ async fn issue_87_precheck_contract_origin_binding_and_large_vendor_bundle() {
                 "id": "f-weak-needle",
                 "title": "IDOR with bare key needle",
                 "class": "broken_access_control",
+                "claim_kind": "read",
                 "severity_candidate": "high",
                 "target": api_origin,
                 "summary": "s",
@@ -2611,6 +2623,7 @@ async fn issue_87_precheck_contract_origin_binding_and_large_vendor_bundle() {
                 "id": "f-bad-sentinel",
                 "title": "IDOR with malformed sentinel",
                 "class": "broken_access_control",
+                "claim_kind": "read",
                 "severity_candidate": "high",
                 "target": api_origin,
                 "summary": "s",
@@ -2785,6 +2798,7 @@ async fn issue_89_graphql_prefix_append_and_same_origin_bare_fetch_preservation_
                 "id": "f-89-bare-email",
                 "title": "IDOR with unquoted email needle",
                 "class": "broken_access_control",
+                "claim_kind": "read",
                 "severity_candidate": "high",
                 "target": api_origin,
                 "summary": "s",

@@ -19,8 +19,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use holmes_kernel::{
     ActorRole, CaseOperationalState, CaseState, CaseStore, ChatMessage, ChatRole, DeferralKind,
-    DeferredDirection, EndpointRoleOutcome, EndpointSignal, Event, EventQuery, HypothesisStatus,
-    Intent, IntentStatus, sanitize_slug, unix_millis,
+    DeferredDirection, EndpointRoleOutcome, EndpointSignal, EnvelopeVerdict, Event, EventQuery,
+    HypothesisStatus, Intent, IntentStatus, sanitize_slug, unix_millis,
 };
 use holmes_runtime::{RuntimeBroker, RuntimeEvent};
 use serde::{Deserialize, Serialize};
@@ -48,9 +48,11 @@ const TRIPPED_MESSAGE: &str = "🛑 StallGuard tripped";
 const RELEASED_MESSAGE: &str = "🛑 StallGuard released";
 const RESUMED_NOTE: &str = "Resumed by StallGuard after operator input.";
 /// Event types the case-level verdict is derived from.
-const VIEWED: [&str; 8] = [
+const VIEWED: [&str; 10] = [
     "intent_claimed",
     "intent_upserted",
+    "attempt_started",
+    "attempt_settlement_committed",
     "chat_message_recorded",
     "policy_updated",
     "targets_updated",
@@ -68,20 +70,38 @@ const MAX_BOUNDARY_SHIFTS_PER_ATTEMPT: u8 = 4;
 pub struct AttemptStall {
     harness_errors: u32,
     no_info: u32,
-    last_origin_path_hash: Option<u64>,
+    last_origin_surface_hash: Option<u64>,
     last_status: Option<u16>,
     last_signal: Option<EndpointSignal>,
+    last_envelope_verdict: Option<EnvelopeVerdict>,
     boundary_shifts: u8,
+    workflow_state_probes: u8,
 }
 
-fn hash_origin_path(origin: &str, path_template: &str) -> u64 {
+fn hash_origin_surface(origin: &str, path_template: &str, operation: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     origin.hash(&mut hasher);
     path_template.hash(&mut hasher);
+    operation.hash(&mut hasher);
     hasher.finish()
 }
 
+fn is_envelope_boundary_shift(
+    prev_envelope: Option<EnvelopeVerdict>,
+    cur_envelope: EnvelopeVerdict,
+) -> bool {
+    matches!(
+        (prev_envelope, cur_envelope),
+        (
+            Some(EnvelopeVerdict::BusinessDenied),
+            EnvelopeVerdict::BusinessSuccess
+        ) | (
+            Some(EnvelopeVerdict::BusinessSuccess),
+            EnvelopeVerdict::BusinessDenied
+        )
+    )
+}
 fn is_perimeter_wall_signal(sig: EndpointSignal) -> bool {
     matches!(sig, EndpointSignal::WafBlock | EndpointSignal::AuthWall)
 }
@@ -211,18 +231,25 @@ fn http_added_nothing(broker: &RuntimeBroker, content: &str, stall: &mut Attempt
         EndpointSignal::Denied | EndpointSignal::Soft404
     ) && let Some(cur_status) = observation.status
     {
-        let cur_hash = hash_origin_path(&observation.origin, &observation.path_template);
-        boundary_shift = stall.boundary_shifts < MAX_BOUNDARY_SHIFTS_PER_ATTEMPT
-            && stall.last_origin_path_hash == Some(cur_hash)
-            && stall
+        let cur_op = observation.effective_operation();
+        let cur_hash =
+            hash_origin_surface(&observation.origin, &observation.path_template, &cur_op);
+        let cur_envelope = state.effective_obs_envelope_verdict(observation);
+        let status_layer_shift =
+            stall
                 .last_status
                 .zip(stall.last_signal)
                 .is_some_and(|(prev_st, prev_sig)| {
                     is_boundary_shift_transition(prev_st, prev_sig, cur_status, observation.signal)
                 });
-        stall.last_origin_path_hash = Some(cur_hash);
+        let envelope_shift = is_envelope_boundary_shift(stall.last_envelope_verdict, cur_envelope);
+        boundary_shift = stall.boundary_shifts < MAX_BOUNDARY_SHIFTS_PER_ATTEMPT
+            && stall.last_origin_surface_hash == Some(cur_hash)
+            && (status_layer_shift || envelope_shift);
+        stall.last_origin_surface_hash = Some(cur_hash);
         stall.last_status = Some(cur_status);
         stall.last_signal = Some(observation.signal);
+        stall.last_envelope_verdict = Some(cur_envelope);
     }
     let ledger_added_nothing = if matches!(
         observation.signal,
@@ -248,6 +275,21 @@ fn http_added_nothing(broker: &RuntimeBroker, content: &str, stall: &mut Attempt
     }
     if boundary_shift {
         stall.boundary_shifts = stall.boundary_shifts.saturating_add(1);
+        return false;
+    }
+    // `v4.5` Wave 2: repeated `2xx` setup/readback operations on an active Tier-1
+    // `WorkflowStateGraph` (e.g. setup order creation + wallet balance readback before/after
+    // perturbation) count as stateful experiment progress up to a bounded allowance (`12` probes)
+    // instead of prematurely tripping `NO_INFO_LIMIT = 6`!
+    if observation.status.is_some_and(|s| (200..300).contains(&s))
+        && stall.workflow_state_probes < 12
+        && state.is_workflow_stateful_operation(
+            &observation.origin,
+            &observation.path_template,
+            &observation.method,
+        )
+    {
+        stall.workflow_state_probes = stall.workflow_state_probes.saturating_add(1);
         return false;
     }
     true
@@ -318,6 +360,33 @@ fn http_batch_added_nothing(broker: Option<&RuntimeBroker>, content: &str) -> bo
     true
 }
 
+/// True when a multi-step `http_workflow` or `run_differential_experiment` invocation
+/// advanced setup/readback steps, extracted state bindings, or evaluated assertions (`v4.5` Wave 3).
+fn multi_step_workflow_advanced(content: &str, is_error: bool) -> bool {
+    let Ok(val) = serde_json::from_str::<Value>(content) else {
+        return !is_error;
+    };
+    if !is_error {
+        return true;
+    }
+    val.get("completed_steps")
+        .and_then(Value::as_u64)
+        .is_some_and(|n| n > 0)
+        || val
+            .get("step_outcomes")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty())
+        || val
+            .get("frozen_bindings")
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty())
+        || val.get("verdict").is_some_and(|v| !v.is_null())
+        || val
+            .get("assertions_evaluated")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0)
+}
+
 /// Feed one tool result to the in-intent breakers. `Some(reason)` when the attempt
 /// should stop probing now.
 pub fn note_tool_result(
@@ -334,6 +403,21 @@ pub fn note_tool_result(
             format!(
                 "{} consecutive tool calls failed before doing any work (last: {error}).",
                 stall.harness_errors
+            )
+        });
+    }
+    if matches!(tool_name, "http_workflow" | "run_differential_experiment") {
+        if multi_step_workflow_advanced(content, is_error) {
+            stall.harness_errors = 0;
+            stall.no_info = 0;
+            return None;
+        }
+        stall.no_info = stall.no_info.saturating_add(1);
+        stall.harness_errors = 0;
+        return (stall.no_info >= NO_INFO_LIMIT).then(|| {
+            format!(
+                "{} consecutive workflow probes failed without advancing setup/readback steps.",
+                stall.no_info
             )
         });
     }
@@ -388,6 +472,7 @@ pub fn is_guard_parked(intent: &Intent) -> bool {
 }
 
 struct Attempt {
+    attempt_id: Option<String>,
     intent_id: String,
     claim_rev: u64,
     claim_ts: u64,
@@ -517,13 +602,14 @@ fn evaluate(state: &CaseState, store: &CaseStore, cached_probes: &[(String, u64)
     let release_rev = system_note(RELEASED_MESSAGE)
         .map(|ev| ev.revision)
         .unwrap_or(0);
-    let mut open: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut open: HashMap<String, (u64, u64, Option<String>)> = HashMap::new();
     let mut attempts: Vec<Attempt> = Vec::new();
     for ev in &views {
         match ev.event_type.as_str() {
             "intent_claimed" => {
-                if let Some((claim_rev, claim_ts)) = open.remove(&ev.subject_id) {
+                if let Some((claim_rev, claim_ts, prev_aid)) = open.remove(&ev.subject_id) {
                     attempts.push(Attempt {
+                        attempt_id: prev_aid,
                         intent_id: ev.subject_id.clone(),
                         claim_rev,
                         claim_ts,
@@ -531,14 +617,63 @@ fn evaluate(state: &CaseState, store: &CaseStore, cached_probes: &[(String, u64)
                         settle_ts: ev.timestamp_ms,
                     });
                 }
-                open.insert(ev.subject_id.clone(), (ev.revision, ev.timestamp_ms));
+                open.insert(ev.subject_id.clone(), (ev.revision, ev.timestamp_ms, None));
+            }
+            "attempt_started" => {
+                if let Some(att_rec) = state.attempts.get(&ev.subject_id) {
+                    if let Some(slot) = open.get_mut(&att_rec.intent_id) {
+                        slot.2 = Some(ev.subject_id.clone());
+                    } else {
+                        open.insert(
+                            att_rec.intent_id.clone(),
+                            (ev.revision, ev.timestamp_ms, Some(ev.subject_id.clone())),
+                        );
+                    }
+                }
             }
             "intent_upserted" => {
                 if upserted_status(&ev.summary).is_some_and(|status| status != "Claimed")
-                    && let Some((claim_rev, claim_ts)) = open.remove(&ev.subject_id)
+                    && let Some((claim_rev, claim_ts, bound_aid)) = open.remove(&ev.subject_id)
                 {
+                    let resolved_aid = bound_aid.or_else(|| {
+                        state
+                            .attempts_by_intent
+                            .get(&ev.subject_id)
+                            .and_then(|aids| {
+                                aids.iter().rev().find_map(|aid| {
+                                    let a = state.attempts.get(aid)?;
+                                    (a.attribution_confidence
+                                        == holmes_kernel::AttributionConfidence::Exact
+                                        && a.started_at_ms >= claim_ts.saturating_sub(1_000)
+                                        && a.updated_at_revision <= ev.revision.saturating_add(2))
+                                    .then(|| aid.clone())
+                                })
+                            })
+                    });
                     attempts.push(Attempt {
+                        attempt_id: resolved_aid,
                         intent_id: ev.subject_id.clone(),
+                        claim_rev,
+                        claim_ts,
+                        settle_rev: ev.revision,
+                        settle_ts: ev.timestamp_ms,
+                    });
+                }
+            }
+            "attempt_settlement_committed" => {
+                let real_att = state.attempts.get(&ev.subject_id);
+                let settled_iid = real_att.map(|a| a.intent_id.clone()).or_else(|| {
+                    ev.summary
+                        .strip_prefix("settled intent `")
+                        .and_then(|rest| rest.split_once('`').map(|(iid, _)| iid.to_string()))
+                });
+                if let Some(iid) = settled_iid
+                    && let Some((claim_rev, claim_ts, bound_aid)) = open.remove(&iid)
+                {
+                    let exact_aid = real_att.map(|_| ev.subject_id.clone()).or(bound_aid);
+                    attempts.push(Attempt {
+                        attempt_id: exact_aid,
+                        intent_id: iid,
                         claim_rev,
                         claim_ts,
                         settle_rev: ev.revision,
@@ -550,13 +685,68 @@ fn evaluate(state: &CaseState, store: &CaseStore, cached_probes: &[(String, u64)
         }
     }
     attempts.sort_by_key(|attempt| attempt.settle_rev);
+    let sqlite_idx = holmes_kernel::ProjectionSqliteIndex::open_if_fresh_for_state(store, state);
+    let mut exact_probes_by_attempt: HashMap<String, usize> = HashMap::new();
+    let any_attempt_attributed_execs_by_intent: BTreeSet<&str> = state
+        .executions
+        .values()
+        .filter(|e| e.attempt_id.is_some())
+        .filter_map(|e| e.intent_id.as_deref())
+        .collect();
+    for attempt in &attempts {
+        let Some(ref aid) = attempt.attempt_id else {
+            continue;
+        };
+        if !state.attempts.contains_key(aid) {
+            continue;
+        }
+        let sqlite_cnt = sqlite_idx
+            .as_ref()
+            .and_then(|idx| idx.query_executions_for_attempt(aid).ok())
+            .map(|rows| rows.len());
+        let mem_cnt = state
+            .executions_by_attempt
+            .get(aid)
+            .map_or(0, |ids| ids.len());
+        let cnt = sqlite_cnt.unwrap_or(mem_cnt).max(mem_cnt);
+        if cnt > 0 || any_attempt_attributed_execs_by_intent.contains(attempt.intent_id.as_str()) {
+            exact_probes_by_attempt.insert(aid.clone(), cnt);
+        }
+    }
     let mut probes_by_intent: HashMap<&str, Vec<u64>> = HashMap::new();
-    for execution in state.executions.values() {
-        if let Some(intent_id) = execution.intent_id.as_deref() {
-            probes_by_intent
-                .entry(intent_id)
-                .or_default()
-                .push(execution.started_at_ms);
+    let mut populated_from_sqlite = false;
+    if let Some(ref idx) = sqlite_idx {
+        let distinct_iids: std::collections::BTreeSet<&str> =
+            attempts.iter().map(|a| a.intent_id.as_str()).collect();
+        let mut all_ok = true;
+        for iid in distinct_iids {
+            match idx.query_executions_for_intent(iid) {
+                Ok(rows) => {
+                    let starts = probes_by_intent.entry(iid).or_default();
+                    for row in rows {
+                        starts.push(row.started_at_ms);
+                    }
+                }
+                Err(_) => {
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
+        if all_ok {
+            populated_from_sqlite = true;
+        } else {
+            probes_by_intent.clear();
+        }
+    }
+    if !populated_from_sqlite {
+        for execution in state.executions.values() {
+            if let Some(intent_id) = execution.intent_id.as_deref() {
+                probes_by_intent
+                    .entry(intent_id)
+                    .or_default()
+                    .push(execution.started_at_ms);
+            }
         }
     }
     for (intent_id, ts) in cached_probes {
@@ -565,11 +755,12 @@ fn evaluate(state: &CaseState, store: &CaseStore, cached_probes: &[(String, u64)
             .or_default()
             .push(*ts);
     }
-    let has_supported_hyp_with_artifacts = state.hypotheses.values().any(|hyp| {
-        hyp.status == HypothesisStatus::Supported && !hyp.supporting_artifacts.is_empty()
+    let need_artifact_rev_index = state.hypotheses.values().any(|hyp| {
+        (hyp.status == HypothesisStatus::Supported && !hyp.supporting_artifacts.is_empty())
+            || (hyp.status == HypothesisStatus::Refuted && !hyp.contrary_artifacts.is_empty())
     });
     let mut artifact_rev_by_hash: HashMap<String, u64> = HashMap::new();
-    if has_supported_hyp_with_artifacts
+    if need_artifact_rev_index
         && let Ok(art_page) = store.query_events(&EventQuery {
             event_types: Some(["artifact_registered".to_string()].into_iter().collect()),
             newest_first: true,
@@ -593,17 +784,23 @@ fn evaluate(state: &CaseState, store: &CaseStore, cached_probes: &[(String, u64)
         if attempt.settle_rev <= release_rev {
             break;
         }
-        let probes = probes_by_intent
-            .get(attempt.intent_id.as_str())
-            .map(|starts| {
-                starts
-                    .iter()
-                    .filter(|started| {
-                        **started >= attempt.claim_ts && **started <= attempt.settle_ts
+        let probes = attempt
+            .attempt_id
+            .as_ref()
+            .and_then(|aid| exact_probes_by_attempt.get(aid).copied())
+            .unwrap_or_else(|| {
+                probes_by_intent
+                    .get(attempt.intent_id.as_str())
+                    .map(|starts| {
+                        starts
+                            .iter()
+                            .filter(|started| {
+                                **started >= attempt.claim_ts && **started <= attempt.settle_ts
+                            })
+                            .count()
                     })
-                    .count()
-            })
-            .unwrap_or(0);
+                    .unwrap_or(0)
+            });
         // An attempt that barely probed says nothing about a stall: skip it.
         if probes < MIN_PROBES_PER_ATTEMPT {
             continue;
@@ -678,8 +875,51 @@ fn evaluate(state: &CaseState, store: &CaseStore, cached_probes: &[(String, u64)
                     }
             })
             .count();
-        let security_progress =
-            findings_in_window + primitives_in_window + supported_hypotheses_in_window;
+        let refuted_hypotheses_in_window = state
+            .hypotheses
+            .values()
+            .filter(|hyp| {
+                hyp.status == HypothesisStatus::Refuted
+                    && !hyp.contrary_artifacts.is_empty()
+                    && hyp.validate_evidence_backing(&state.evidence_links).is_ok()
+                    && (in_window(hyp.updated_at_revision)
+                        || attempt.attempt_id.as_deref().is_some_and(|aid| {
+                            state.evidence_links.iter().any(|l| {
+                                l.attempt_id == aid
+                                    && l.relation == holmes_kernel::EvidenceRelation::Contradicting
+                                    && l.subject
+                                        == holmes_kernel::EvidenceSubject::Hypothesis {
+                                            id: hyp.id.clone(),
+                                        }
+                            })
+                        })
+                        || hyp.contrary_artifacts.iter().any(|hash| {
+                            if let Some(&rev) = artifact_rev_by_hash.get(hash) {
+                                in_window(rev)
+                            } else {
+                                state.artifacts.get(hash).is_some_and(|meta| {
+                                    meta.captured_at_ms >= attempt.claim_ts
+                                        && meta.captured_at_ms <= attempt.settle_ts
+                                })
+                            }
+                        }))
+            })
+            .count();
+        let workflow_transitions_in_window = state
+            .workflow_transition_coverage
+            .values()
+            .filter(|cov| {
+                !matches!(
+                    cov.status,
+                    holmes_kernel::TransitionCoverageStatus::Untested
+                ) && in_window(cov.updated_at_revision)
+            })
+            .count();
+        let security_progress = findings_in_window
+            + primitives_in_window
+            + supported_hypotheses_in_window
+            + refuted_hypotheses_in_window
+            + workflow_transitions_in_window;
         let yield_count = security_progress + new_meaningful_endpoints + newly_exercised_roles;
         if streak_active {
             if yield_count > 0 {
@@ -1237,11 +1477,11 @@ pub fn detect_and_notify_stalled_workstreams(
             }
         }
 
-        if last_act_ms == 0 || now_ms.saturating_sub(last_act_ms) < threshold_ms {
+        let elapsed_ms = state.effective_active_elapsed_ms(last_act_ms, now_ms);
+        if last_act_ms == 0 || elapsed_ms < threshold_ms {
             continue;
         }
 
-        let elapsed_ms = now_ms.saturating_sub(last_act_ms);
         let elapsed_desc = format_elapsed_zh(elapsed_ms);
         let displaced = global_latest_activity_ms > last_act_ms;
         let reason = if displaced {

@@ -1,5 +1,5 @@
 use crate::tools::browser_auth::apply_auth_profile_for_url;
-use holmes_kernel::{CaseState, FindingClass, TargetSpec, VerificationSpec};
+use holmes_kernel::{CaseState, FindingClaimKind, FindingClass, TargetSpec, VerificationSpec};
 use holmes_runtime::RuntimeBroker;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -77,6 +77,61 @@ fn coerce_body_field_to_string(obj: &mut serde_json::Map<String, Value>, field: 
     }
 }
 
+fn normalize_http_sequence_steps_array(
+    broker: &RuntimeBroker,
+    arr: &mut Vec<Value>,
+    target_raw: &str,
+) -> std::result::Result<(), String> {
+    for step_val in arr {
+        let Some(sobj) = step_val.as_object_mut() else {
+            continue;
+        };
+        for map_key in [
+            "headers",
+            "extract_json_pointers",
+            "expect_json_pointer_ne_var",
+        ] {
+            if let Some(raw_m) = sobj.get(map_key)
+                && let Some(norm_m) = coerce_json_string_map(raw_m)
+            {
+                sobj.insert(map_key.into(), Value::Object(norm_m));
+            }
+        }
+        coerce_body_field_to_string(sobj, "body");
+        let method_up = sobj
+            .get("method")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "GET".to_string());
+        sobj.insert("method".into(), json!(method_up));
+        if let Some(prof) = sobj
+            .get("auth_profile")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+            .map(ToOwned::to_owned)
+        {
+            let mut hdrs: BTreeMap<String, String> = sobj
+                .get("headers")
+                .cloned()
+                .and_then(|h| serde_json::from_value(h).ok())
+                .unwrap_or_default();
+            let step_u = sobj
+                .get("url")
+                .and_then(Value::as_str)
+                .map(holmes_kernel::sanitize_sequence_template_url)
+                .unwrap_or_else(|| target_raw.to_string());
+            apply_auth_profile_for_url(broker, &prof, &step_u, &mut hdrs)?;
+            sobj.insert(
+                "headers".into(),
+                serde_json::to_value(hdrs).unwrap_or_else(|_| json!({})),
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn normalize_verification_spec_json(
     broker: &RuntimeBroker,
     cur_state: &CaseState,
@@ -136,6 +191,10 @@ pub(super) fn normalize_verification_spec_json(
         .is_some_and(|s| !s.trim().is_empty());
     let inferred_kind = match obj.get("kind").and_then(Value::as_str).map(str::trim) {
         Some(k) if !k.is_empty() => k.to_string(),
+        _ if obj.contains_key("race_requests") => "http_race".to_string(),
+        _ if obj.contains_key("trigger_spec") && obj.contains_key("token") => {
+            "async_oob".to_string()
+        }
         _ if has_object_steps => "http_sequence".to_string(),
         _ if obj.contains_key("command") => "command_poc".to_string(),
         _ if obj.contains_key("start_url")
@@ -245,50 +304,62 @@ pub(super) fn normalize_verification_spec_json(
         }
         "http_sequence" => {
             if let Some(arr) = obj.get_mut("steps").and_then(Value::as_array_mut) {
-                for step_val in arr {
-                    let Some(sobj) = step_val.as_object_mut() else {
-                        continue;
-                    };
-                    for map_key in ["headers", "extract_json_pointers"] {
-                        if let Some(raw_m) = sobj.get(map_key)
-                            && let Some(norm_m) = coerce_json_string_map(raw_m)
-                        {
-                            sobj.insert(map_key.into(), Value::Object(norm_m));
-                        }
-                    }
-                    coerce_body_field_to_string(sobj, "body");
-                    let method_up = sobj
-                        .get("method")
-                        .and_then(Value::as_str)
-                        .map(|s| s.trim().to_ascii_uppercase())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "GET".to_string());
-                    sobj.insert("method".into(), json!(method_up));
-                    if let Some(prof) = sobj
-                        .get("auth_profile")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
-                        .map(ToOwned::to_owned)
-                    {
-                        let mut hdrs: BTreeMap<String, String> = sobj
-                            .get("headers")
-                            .cloned()
-                            .and_then(|h| serde_json::from_value(h).ok())
-                            .unwrap_or_default();
-                        let step_u = sobj
-                            .get("url")
-                            .and_then(Value::as_str)
-                            .map(holmes_kernel::sanitize_sequence_template_url)
-                            .unwrap_or_else(|| target_raw.to_string());
-                        apply_auth_profile_for_url(broker, &prof, &step_u, &mut hdrs)?;
-                        sobj.insert(
-                            "headers".into(),
-                            serde_json::to_value(hdrs).unwrap_or_else(|_| json!({})),
-                        );
-                    }
+                normalize_http_sequence_steps_array(broker, arr, target_raw)?;
+            }
+        }
+        "http_race" => {
+            for arr_key in ["setup_steps", "race_requests", "verify_steps"] {
+                if let Some(arr) = obj.get_mut(arr_key).and_then(Value::as_array_mut) {
+                    normalize_http_sequence_steps_array(broker, arr, target_raw)?;
                 }
             }
+            // If a single template request was passed in `race_requests` alongside a stream repeat
+            // count (`stream_count` or `repeat` >= 2), expand it into concurrent streams (`2..=20`)
+            // and normalize `repeat` into the `1..=10` cohort-attempt range expected by `HttpRace`.
+            if obj
+                .get("race_requests")
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.len() == 1)
+            {
+                let expand_n = obj
+                    .remove("stream_count")
+                    .and_then(|x| x.as_u64())
+                    .or_else(|| {
+                        obj.get("repeat")
+                            .and_then(Value::as_u64)
+                            .filter(|&r| r >= 2)
+                    })
+                    .unwrap_or(2)
+                    .clamp(2, 20) as usize;
+                if let Some(arr) = obj.get_mut("race_requests").and_then(Value::as_array_mut)
+                    && let Some(template) = arr.first().cloned()
+                {
+                    *arr = (0..expand_n).map(|_| template.clone()).collect();
+                }
+                if obj
+                    .get("repeat")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|r| r > 1)
+                {
+                    obj.insert("repeat".into(), json!(1));
+                }
+            }
+        }
+        "async_oob" => {
+            if let Some(tok) = obj.get("token").and_then(Value::as_str) {
+                obj.insert("token".into(), json!(tok.trim()));
+            }
+            let raw_trigger = obj
+                .remove("trigger_spec")
+                .ok_or("async_oob verification spec requires `trigger_spec`")?;
+            let norm_trigger =
+                normalize_verification_spec_json(broker, cur_state, raw_trigger, target_raw)?;
+            if matches!(norm_trigger, VerificationSpec::AsyncOob { .. }) {
+                return Err("async_oob `trigger_spec` cannot nest another `async_oob` spec".into());
+            }
+            let trigger_val = serde_json::to_value(norm_trigger)
+                .map_err(|e| format!("invalid async_oob trigger_spec: {e}"))?;
+            obj.insert("trigger_spec".into(), trigger_val);
         }
         "browser_check" => {
             if !obj.contains_key("start_url") {
@@ -367,22 +438,83 @@ pub(super) fn normalize_verification_spec_json(
         }
         _ => {}
     }
-    serde_json::from_value(v).map_err(|e| format!("invalid verification spec: {e}"))
+    let spec: VerificationSpec =
+        serde_json::from_value(v).map_err(|e| format!("invalid verification spec: {e}"))?;
+    if matches!(
+        spec,
+        VerificationSpec::HttpRace { .. } | VerificationSpec::AsyncOob { .. }
+    ) {
+        spec.validate()
+            .map_err(|e| format!("invalid verification spec: {e}"))?;
+    }
+    Ok(spec)
 }
 
 /// Verify that `HttpReplay` / `BrowserCheck` URLs belong to Case Scope and match the host/origin
 /// claimed in `finding.target` so unrelated page captures cannot verify another target (#59).
+/// Strip leading HTTP verb prefixes (`"GET "`, `"PATCH/DELETE "`, etc.) and trailing coverage
+/// matrix decorations (`" [*]"`, `" [act:...]"`, `" [op:...]"`) from `propose_finding.target`
+/// / `curate_findings.target` (`v4.2.2` `P2.1`).
+pub(super) fn sanitize_finding_target_input(raw: &str) -> String {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    while let Some(open_idx) = s.rfind('[') {
+        let tail = &s[open_idx..];
+        if tail.ends_with(']')
+            && open_idx > 0
+            && s[..open_idx].ends_with(char::is_whitespace)
+            && !s[..open_idx].trim_end().ends_with("://")
+        {
+            s = s[..open_idx].trim_end();
+        } else {
+            break;
+        }
+    }
+    if let Some((first_tok, rest)) = s.split_once(char::is_whitespace) {
+        let is_verb_group = !first_tok.is_empty()
+            && first_tok.split(['/', '|']).all(|part| {
+                matches!(
+                    part.trim().to_ascii_uppercase().as_str(),
+                    "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" | "*"
+                )
+            });
+        let rest_trimmed = rest.trim();
+        if is_verb_group && !rest_trimmed.is_empty() {
+            s = rest_trimmed;
+        }
+    }
+    s.to_string()
+}
+
 pub(super) fn validate_verification_target_binding(
     state: &holmes_kernel::CaseState,
     target_raw: &str,
     spec: &VerificationSpec,
 ) -> std::result::Result<(), String> {
+    let sanitized_target = sanitize_finding_target_input(target_raw);
+    let target_raw = sanitized_target.as_str();
     let urls_to_check: Vec<String> = match spec {
         VerificationSpec::HttpReplay { url, .. } => vec![url.clone()],
         VerificationSpec::HttpSequence { steps } => steps
             .iter()
             .map(|s| holmes_kernel::sanitize_sequence_template_url(&s.url))
             .collect(),
+        VerificationSpec::HttpRace {
+            setup_steps,
+            race_requests,
+            verify_steps,
+            ..
+        } => setup_steps
+            .iter()
+            .chain(race_requests.iter())
+            .chain(verify_steps.iter())
+            .map(|s| holmes_kernel::sanitize_sequence_template_url(&s.url))
+            .collect(),
+        VerificationSpec::AsyncOob { trigger_spec, .. } => {
+            return validate_verification_target_binding(state, target_raw, trigger_spec);
+        }
         VerificationSpec::BrowserCheck { start_url, .. } => vec![start_url.clone()],
         _ => Vec::new(),
     };
@@ -400,6 +532,8 @@ pub(super) fn validate_single_verification_url_binding(
     target_raw: &str,
     raw_u: &str,
 ) -> std::result::Result<(), String> {
+    let sanitized_target = sanitize_finding_target_input(target_raw);
+    let target_raw = sanitized_target.as_str();
     let parsed_spec = url::Url::parse(raw_u.trim())
         .map_err(|e| format!("verification URL '{raw_u}' is invalid: {e}"))?;
     let spec_host = parsed_spec
@@ -486,10 +620,19 @@ pub(super) fn is_weak_structural_bac_needle(raw: &str) -> bool {
     holmes_kernel::is_weak_structural_bac_needle(raw)
 }
 
-pub(super) fn validate_http_replay_truth_gate_precheck(
+pub(crate) fn validate_http_replay_truth_gate_precheck(
     class: FindingClass,
+    claim_kind: Option<FindingClaimKind>,
     spec: &VerificationSpec,
 ) -> std::result::Result<(), String> {
+    let requires_mutation_witness = claim_kind == Some(FindingClaimKind::Mutate)
+        && matches!(
+            class,
+            FindingClass::BrokenAccessControl
+                | FindingClass::PrivilegeEscalation
+                | FindingClass::BusinessLogicFlaw
+        );
+
     if let VerificationSpec::HttpSequence { steps } = spec {
         if matches!(
             class,
@@ -500,18 +643,32 @@ pub(super) fn validate_http_replay_truth_gate_precheck(
                     && is_weak_structural_bac_needle(needle)
                 {
                     return Err(format!(
-                        "Rejected by Truth Gate #2: `{class:?}` http_sequence step {idx} `expect_body_contains` ('{needle}') is a generic JSON key or structural token. Supply a victim-specific literal, `{{{{extracted_var}}}}`, or status transition (e.g. 200 -> 204 -> 404)."
+                        "Rejected by Truth Gate #2: `{class:?}` http_sequence step {idx} `expect_body_contains` ('{needle}') is a generic JSON key or structural token. Supply a victim-specific literal, `{{{{random_slug}}}}`, `{{{{extracted_var}}}}`, `expect_json_pointer_equals`, `expect_json_pointer_ne_var`, or status transition (e.g. 200 -> 204 -> 404)."
                     ));
                 }
             }
         }
+        if requires_mutation_witness && !sequence_satisfies_state_mutation_witness(steps) {
+            return Err(format!(
+                "Rejected by Truth Gate #2 (v4.2.3 P0.3 State-Mutation Witness): `claim_kind=\"mutate\"` on `{class:?}` requires an explicit state-change witness in `http_sequence` (read-only GET sequences asserting static pre-existing fields are forbidden). Provide at least one of:\n\
+                 (A) Mutation step writes a non-weak value or `{{{{random_slug}}}}` (e.g. `{{\"name\":\"BOLA-{{{{random_slug}}}}\"}}`), and a subsequent readback step asserts `expect_body_contains` with that value (append a trailing restore step when reversible);\n\
+                 (B) Mutation step extracts a dynamic field via `extract_json_pointers` and a later readback step asserts `{{{{var}}}}`;\n\
+                 (C) Mutation step writes a boolean/number/enum field (e.g. `{{\"activated\":true}}`) and a readback step asserts `expect_json_pointer_equals: {{\"/activated\": true}}` (ideally with Step 0 baseline);\n\
+                 (D) Step 0 baseline extracts `before_val` via `extract_json_pointers`, Step 1 mutates, and Step 2 readback asserts `expect_json_pointer_ne_var: {{\"/field\": \"before_val\"}}`;\n\
+                 (E) Existence status transition (`200/201/202/204 -> 404/410` after delete, or `404 -> 200` after create)."
+            ));
+        }
         return Ok(());
     }
     let VerificationSpec::HttpReplay {
+        method,
         url,
+        body,
         expect_status,
         expect_body_contains,
         negative_control_url,
+        negative_control_method,
+        negative_control_body,
         object_id_location,
         sentinel_object_id,
         ..
@@ -519,6 +676,58 @@ pub(super) fn validate_http_replay_truth_gate_precheck(
     else {
         return Ok(());
     };
+
+    // v4.2.3 P2.10: Non-GET/HEAD/OPTIONS negative control MUST use run-scoped random templates.
+    if let Some(neg_u) = negative_control_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let eff_neg_m = negative_control_method
+            .as_deref()
+            .unwrap_or(method.as_str())
+            .trim()
+            .to_ascii_uppercase();
+        if !matches!(eff_neg_m.as_str(), "GET" | "HEAD" | "OPTIONS") {
+            let has_rand = neg_u.contains("{{random_slug}}")
+                || neg_u.contains("{{random_uuid}}")
+                || negative_control_body.as_deref().is_some_and(|b| {
+                    b.contains("{{random_slug}}") || b.contains("{{random_uuid}}")
+                });
+            if !has_rand {
+                return Err(format!(
+                    "Rejected by Truth Gate #2 (v4.2.3 P2.10): non-GET/HEAD/OPTIONS negative control (`{eff_neg_m}`) mutates state on replay and MUST include `{{{{random_slug}}}}` or `{{{{random_uuid}}}}` in `negative_control_url` or `negative_control_body` so repeated verification runs never fail on duplicate-key/409 collisions."
+                ));
+            }
+        }
+    }
+
+    if requires_mutation_witness {
+        let m_up = method.trim().to_ascii_uppercase();
+        let is_write_or_query_action =
+            matches!(m_up.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") || url.contains('?');
+        let echoes_mutation_input = is_write_or_query_action
+            && expect_status.is_none_or(|st| (200..300).contains(&st))
+            && expect_body_contains
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| n.len() >= 4 && !is_weak_structural_bac_needle(n))
+                .is_some_and(|n| {
+                    if n.contains("{{random_slug}}") || n.contains("{{random_uuid}}") {
+                        url.contains("{{random_")
+                            || body.as_deref().is_some_and(|b| b.contains("{{random_"))
+                    } else if matches!(m_up.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
+                        url.contains(n) || body.as_deref().is_some_and(|b| b.contains(n))
+                    } else {
+                        url.split_once('?').is_some_and(|(_, q)| q.contains(n))
+                    }
+                });
+        if !echoes_mutation_input {
+            return Err(format!(
+                "Rejected by Truth Gate #2 (v4.2.3 P0.3 State-Mutation Witness): `claim_kind=\"mutate\"` on `{class:?}` cannot use a single-step `http_replay` unless the 2xx mutation response directly echoes the newly written non-weak value / `{{{{random_slug}}}}` from the request. Rewrite `verification` as a 2..=4 step `http_sequence` (`Attack -> Victim/Independent Readback [-> Restore]`) using `{{{{random_slug}}}}`, `expect_json_pointer_equals`, `expect_json_pointer_ne_var`, or `2xx -> 404` status transition (or set `claim_kind=\"read\"` if this is a read-only disclosure)."
+            ));
+        }
+    }
 
     if let Some(loc) = object_id_location
         .as_deref()
@@ -604,4 +813,211 @@ pub(super) fn dedup_only_probe(target_raw: &str) -> VerificationSpec {
         object_id_location: None,
         sentinel_object_id: None,
     }
+}
+
+fn is_candidate_mutation_step(step: &holmes_kernel::HttpSequenceStep) -> bool {
+    let m = step.method.trim().to_ascii_uppercase();
+    matches!(m.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") || step.url.contains('?')
+}
+
+fn step_writes_pointer_or_value(
+    step: &holmes_kernel::HttpSequenceStep,
+    ptr: &str,
+    expected_val: &Value,
+) -> bool {
+    let field_name = ptr.rsplit('/').find(|s| !s.is_empty()).unwrap_or("");
+    let val_compact = serde_json::to_string(expected_val).unwrap_or_default();
+    let val_raw_str = expected_val.as_str().unwrap_or(&val_compact);
+    if let Some(ref b) = step.body {
+        if let Ok(b_json) = serde_json::from_str::<Value>(b)
+            && !field_name.is_empty()
+            && json_tree_contains_field(&b_json, field_name)
+        {
+            return true;
+        }
+        if (!field_name.is_empty() && b.contains(field_name))
+            || (!val_raw_str.is_empty() && b.contains(val_raw_str))
+        {
+            return true;
+        }
+    }
+    if let Some((_, q)) = step.url.split_once('?')
+        && ((!field_name.is_empty() && q.contains(field_name))
+            || (!val_raw_str.is_empty() && q.contains(val_raw_str)))
+    {
+        return true;
+    }
+    false
+}
+
+fn json_tree_contains_field(v: &Value, key: &str) -> bool {
+    match v {
+        Value::Object(m) => {
+            m.contains_key(key) || m.values().any(|sub| json_tree_contains_field(sub, key))
+        }
+        Value::Array(arr) => arr.iter().any(|sub| json_tree_contains_field(sub, key)),
+        _ => false,
+    }
+}
+
+fn sequence_satisfies_state_mutation_witness(steps: &[holmes_kernel::HttpSequenceStep]) -> bool {
+    let has_http_write_step = steps.iter().any(|s| {
+        matches!(
+            s.method.trim().to_ascii_uppercase().as_str(),
+            "POST" | "PUT" | "PATCH" | "DELETE"
+        )
+    });
+
+    // Witness A: Non-weak literal or `{{random_slug}}`/`{{random_uuid}}` injected in a mutation step
+    // and echoed in `expect_body_contains` of a readback step (or write step response itself).
+    for (m_idx, m_step) in steps.iter().enumerate() {
+        if !is_candidate_mutation_step(m_step) {
+            continue;
+        }
+        let m_is_write = matches!(
+            m_step.method.trim().to_ascii_uppercase().as_str(),
+            "POST" | "PUT" | "PATCH" | "DELETE"
+        );
+        for (r_idx, r_step) in steps.iter().enumerate() {
+            if r_idx < m_idx || (!m_is_write && r_idx == m_idx) {
+                continue;
+            }
+            if let Some(needle) = r_step
+                .expect_body_contains
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| n.len() >= 4 && !is_weak_structural_bac_needle(n))
+            {
+                if needle.contains("{{random_slug}}") || needle.contains("{{random_uuid}}") {
+                    let m_has_rand = m_step.url.contains("{{random_")
+                        || m_step
+                            .body
+                            .as_deref()
+                            .is_some_and(|b| b.contains("{{random_"));
+                    if m_has_rand {
+                        return true;
+                    }
+                } else if m_is_write {
+                    if m_step.url.contains(needle)
+                        || m_step.body.as_deref().is_some_and(|b| b.contains(needle))
+                    {
+                        return true;
+                    }
+                } else if m_step
+                    .url
+                    .split_once('?')
+                    .is_some_and(|(_, q)| q.contains(needle))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Witness B: Dynamic variable extracted via `extract_json_pointers` on a mutation step
+    // and asserted in a subsequent readback step.
+    for (m_idx, m_step) in steps.iter().enumerate() {
+        if !is_candidate_mutation_step(m_step) || m_step.extract_json_pointers.is_empty() {
+            continue;
+        }
+        for var in m_step.extract_json_pointers.keys() {
+            let p1 = format!("{{{{{var}}}}}");
+            let p2 = format!("{{{{step{m_idx}.{var}}}}}");
+            if steps.iter().skip(m_idx + 1).any(|r_step| {
+                r_step
+                    .expect_body_contains
+                    .as_deref()
+                    .is_some_and(|s| s.contains(&p1) || s.contains(&p2))
+                    || r_step
+                        .expect_header_contains
+                        .as_deref()
+                        .is_some_and(|s| s.contains(&p1) || s.contains(&p2))
+                    || r_step.expect_json_pointer_equals.values().any(|v| {
+                        v.as_str()
+                            .is_some_and(|s| s.contains(&p1) || s.contains(&p2))
+                    })
+            }) {
+                return true;
+            }
+        }
+    }
+
+    // Witness C: Structured `expect_json_pointer_equals` matching field/value written in a mutation step
+    // (with either an explicit HTTP write step or an earlier baseline step asserting a different value).
+    for (m_idx, m_step) in steps.iter().enumerate() {
+        if !is_candidate_mutation_step(m_step) {
+            continue;
+        }
+        let m_is_write = matches!(
+            m_step.method.trim().to_ascii_uppercase().as_str(),
+            "POST" | "PUT" | "PATCH" | "DELETE"
+        );
+        for (r_idx, r_step) in steps.iter().enumerate() {
+            if r_idx < m_idx
+                || (!m_is_write && r_idx == m_idx)
+                || r_step.expect_json_pointer_equals.is_empty()
+            {
+                continue;
+            }
+            for (ptr, val) in &r_step.expect_json_pointer_equals {
+                if !step_writes_pointer_or_value(m_step, ptr, val) {
+                    continue;
+                }
+                let prior_diff_baseline = steps[..m_idx].iter().any(|b_step| {
+                    b_step
+                        .expect_json_pointer_equals
+                        .get(ptr)
+                        .is_some_and(|bv| bv != val)
+                });
+                if has_http_write_step || prior_diff_baseline {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Witness D: `expect_json_pointer_ne_var` proving pre-mutation baseline -> post-mutation readback change.
+    for (r_idx, r_step) in steps.iter().enumerate() {
+        if r_step.expect_json_pointer_ne_var.is_empty() {
+            continue;
+        }
+        for var_ref in r_step.expect_json_pointer_ne_var.values() {
+            let base_var = var_ref
+                .split_once('.')
+                .map(|(_, v)| v)
+                .unwrap_or(var_ref.as_str());
+            let baseline_idx = steps[..r_idx]
+                .iter()
+                .position(|b| b.extract_json_pointers.contains_key(base_var));
+            if let Some(b_idx) = baseline_idx
+                && steps[b_idx + 1..=r_idx]
+                    .iter()
+                    .any(is_candidate_mutation_step)
+            {
+                return true;
+            }
+        }
+    }
+
+    // Witness E: Existence status-code transition (`200/201/202/204 -> 404/410` or `404/410 -> 200/201`).
+    for (i, s1) in steps.iter().enumerate() {
+        for s2 in steps.iter().skip(i + 1) {
+            match (s1.expect_status, s2.expect_status) {
+                (Some(200 | 201 | 202 | 204), Some(404 | 410))
+                    if is_candidate_mutation_step(s1)
+                        || steps[..=i].iter().any(is_candidate_mutation_step) =>
+                {
+                    return true;
+                }
+                (Some(404 | 410), Some(200 | 201))
+                    if steps[i + 1..].iter().any(is_candidate_mutation_step) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    false
 }

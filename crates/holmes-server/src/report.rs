@@ -4,7 +4,7 @@
 pub use holmes_kernel::redact::{is_sensitive_header_name, mask_header_value, mask_token_atom};
 use holmes_kernel::{
     AssetProgram, CaseState, CaseStore, Finding, FindingGranularity, FindingStatus,
-    InstanceVerificationStatus, SeverityCandidate, VerificationSpec,
+    InstanceVerificationStatus, SeverityCandidate, VerificationOutcome, VerificationSpec,
     harvest_case_vault_secret_literals,
     redact::{
         redact_inline_credentials_in_text as kernel_redact_inline, redact_with_extra_secrets,
@@ -53,6 +53,25 @@ impl ReportExportOptions {
             self.include_rejected || f.status != FindingStatus::Rejected
         }
     }
+}
+
+/// Returns `Some(expired)` when `f` is a `Candidate` finding awaiting or expired on an
+/// asynchronous out-of-band callback (`VerificationOutcome::PendingAsyncOob`, `14.4`).
+pub fn pending_or_expired_async_oob_state(f: &Finding) -> Option<bool> {
+    if f.status != FindingStatus::Candidate {
+        return None;
+    }
+    let last = f.verifications.last()?;
+    (last.outcome == VerificationOutcome::PendingAsyncOob).then_some(last.expired)
+}
+
+fn is_falsified_candidate(f: &Finding) -> bool {
+    f.status == FindingStatus::Rejected
+        || (f.status == FindingStatus::Candidate
+            && pending_or_expired_async_oob_state(f).is_none()
+            && f.verifications
+                .last()
+                .is_some_and(|r| r.outcome == VerificationOutcome::Falsified))
 }
 
 fn scrub_harvested_literals(text: String, literals: &[String]) -> String {
@@ -138,7 +157,13 @@ pub fn serialize_verification_for_export(spec: &VerificationSpec, include_secret
                 );
             }
         }
-        for arr_field in ["args", "steps"] {
+        for arr_field in [
+            "args",
+            "steps",
+            "setup_steps",
+            "race_requests",
+            "verify_steps",
+        ] {
             if let Some(arr) = obj.get_mut(arr_field).and_then(Value::as_array_mut) {
                 for elem in arr.iter_mut() {
                     if let Some(raw_s) = elem.as_str().map(ToOwned::to_owned) {
@@ -182,6 +207,12 @@ pub fn serialize_verification_for_export(spec: &VerificationSpec, include_secret
                     }
                 }
             }
+        }
+        if let VerificationSpec::AsyncOob { trigger_spec, .. } = spec {
+            obj.insert(
+                "trigger_spec".into(),
+                serialize_verification_for_export(trigger_spec, false),
+            );
         }
     }
     val
@@ -358,18 +389,39 @@ pub fn markdown_report_with_options(
     if opts.verified_only {
         out.push_str("- **Finding Filter**: VERIFIED / SIGNED ONLY (`verified_only=true`)\n");
     }
+    let audit = state.completion_audit();
+    let pending_oob_all: Vec<(&Finding, bool)> = state
+        .findings
+        .values()
+        .filter_map(|f| pending_or_expired_async_oob_state(f).map(|exp| (f, exp)))
+        .collect();
+    let pending_oob_active_count = pending_oob_all.iter().filter(|(_, exp)| !*exp).count();
+    let expired_oob_count = pending_oob_all.iter().filter(|(_, exp)| *exp).count();
     let active_findings: Vec<&Finding> = state
         .findings
         .values()
-        .filter(|f| opts.includes_finding(f))
+        .filter(|f| opts.includes_finding(f) && pending_or_expired_async_oob_state(f).is_none())
         .collect();
     out.push_str(&format!(
-        "- **Stats**: {} executions · {} immutable artifacts · {} primitives · {} findings\n\n",
+        "- **Stats**: {} executions · {} immutable artifacts · {} primitives · {} findings\n",
         state.executions.len(),
         state.artifacts.len(),
         state.primitives.len(),
         active_findings.len()
     ));
+    out.push_str(&format!(
+        "- **Static / Grey-Box Candidate Audit**: `raw_static_candidates_count`: {} · `verified_static_candidates_count`: {} · `unexamined_static_candidates_count`: {}\n",
+        audit.raw_static_candidates_count,
+        audit.verified_static_candidates_count,
+        audit.unexamined_static_candidates_count
+    ));
+    if !pending_oob_all.is_empty() {
+        out.push_str(&format!(
+            "- **Async OOB Verification Status**: {} pending callback · {} expired without callback (strictly excluded from Verified/Signed and Falsified tables)\n",
+            pending_oob_active_count, expired_oob_count
+        ));
+    }
+    out.push('\n');
 
     out.push_str("## Findings\n\n");
     if active_findings.is_empty() {
@@ -379,6 +431,38 @@ pub fn markdown_report_with_options(
         findings.sort_by_key(|f| (f.severity_candidate, f.id.clone()));
 
         for f in findings {
+            render_finding_markdown(&mut out, f, store, opts);
+        }
+    }
+
+    if !opts.verified_only && !pending_oob_all.is_empty() {
+        out.push_str("\n## Pending / Expired Async OOB\n\n");
+        out.push_str("| ID | Status | Target | Severity | Class | Summary |\n");
+        out.push_str("| :--- | :--- | :--- | :--- | :--- | :--- |\n");
+        let mut sorted_oob = pending_oob_all;
+        sorted_oob.sort_by_key(|(f, _)| (f.severity_candidate, f.id.clone()));
+        for (f, is_expired) in &sorted_oob {
+            let all_hashes = collect_all_finding_artifact_hashes(f);
+            let target_red =
+                redact_for_case_report(&f.target, store, &all_hashes, opts.include_secrets)
+                    .replace('|', "\\|")
+                    .replace('\n', " ");
+            let title_red =
+                redact_for_case_report(&f.title, store, &all_hashes, opts.include_secrets)
+                    .replace('|', "\\|")
+                    .replace('\n', " ");
+            let oob_state_lbl = if *is_expired {
+                "EXPIRED_ASYNC_OOB"
+            } else {
+                "PENDING_ASYNC_OOB"
+            };
+            out.push_str(&format!(
+                "| `{}` | `{oob_state_lbl}` | `{target_red}` | `{:?}` | `{:?}` | {title_red} |\n",
+                f.id, f.severity_candidate, f.class
+            ));
+        }
+        out.push('\n');
+        for (f, _) in sorted_oob {
             render_finding_markdown(&mut out, f, store, opts);
         }
     }
@@ -541,6 +625,31 @@ pub fn program_markdown_report_with_options(
     if opts.verified_only {
         out.push_str("- **Finding Filter**: VERIFIED / SIGNED ONLY (`verified_only=true`)\n");
     }
+    let (mut prog_raw_static, mut prog_ver_static, mut prog_unex_static) = (0usize, 0usize, 0usize);
+    let (mut prog_pending_oob, mut prog_expired_oob) = (0usize, 0usize);
+    for (s, _) in child_cases {
+        let ca = s.completion_audit();
+        prog_raw_static += ca.raw_static_candidates_count;
+        prog_ver_static += ca.verified_static_candidates_count;
+        prog_unex_static += ca.unexamined_static_candidates_count;
+        for f in s.findings.values() {
+            if let Some(exp) = pending_or_expired_async_oob_state(f) {
+                if exp {
+                    prog_expired_oob += 1;
+                } else {
+                    prog_pending_oob += 1;
+                }
+            }
+        }
+    }
+    out.push_str(&format!(
+        "- **Static / Grey-Box Candidate Audit**: `raw_static_candidates_count`: {prog_raw_static} · `verified_static_candidates_count`: {prog_ver_static} · `unexamined_static_candidates_count`: {prog_unex_static}\n"
+    ));
+    if prog_pending_oob > 0 || prog_expired_oob > 0 {
+        out.push_str(&format!(
+            "- **Async OOB Verification Status**: {prog_pending_oob} pending callback · {prog_expired_oob} expired without callback (excluded from Consolidated Findings)\n"
+        ));
+    }
     out.push('\n');
 
     let total_findings: usize = child_cases
@@ -548,21 +657,22 @@ pub fn program_markdown_report_with_options(
         .map(|(s, _)| {
             s.findings
                 .values()
-                .filter(|f| opts.includes_finding(f))
+                .filter(|f| {
+                    opts.includes_finding(f) && pending_or_expired_async_oob_state(f).is_none()
+                })
                 .count()
         })
         .sum();
     out.push_str(&format!("## Consolidated Findings ({total_findings})\n\n"));
     if total_findings == 0 {
         out.push_str("_No findings recorded across mounted Cases yet._\n");
-        return out;
     }
 
     for (state, store) in child_cases {
         let mut findings: Vec<&Finding> = state
             .findings
             .values()
-            .filter(|f| opts.includes_finding(f))
+            .filter(|f| opts.includes_finding(f) && pending_or_expired_async_oob_state(f).is_none())
             .collect();
         if findings.is_empty() {
             continue;
@@ -574,6 +684,24 @@ pub fn program_markdown_report_with_options(
         findings.sort_by_key(|f| (f.severity_candidate, f.id.clone()));
         for f in findings {
             render_finding_markdown(&mut out, f, Some(store), opts);
+        }
+    }
+
+    if !opts.verified_only && (prog_pending_oob > 0 || prog_expired_oob > 0) {
+        out.push_str("\n## Pending / Expired Async OOB\n\n");
+        for (state, store) in child_cases {
+            let mut oob_items: Vec<&Finding> = state
+                .findings
+                .values()
+                .filter(|f| pending_or_expired_async_oob_state(f).is_some())
+                .collect();
+            if oob_items.is_empty() {
+                continue;
+            }
+            oob_items.sort_by_key(|f| (f.severity_candidate, f.id.clone()));
+            for f in oob_items {
+                render_finding_markdown(&mut out, f, Some(store), opts);
+            }
         }
     }
     out
@@ -824,20 +952,42 @@ pub fn program_json_report_with_options(
     opts: ReportExportOptions,
 ) -> String {
     let mut total_findings = 0usize;
+    let mut raw_static_candidates_count = 0usize;
+    let mut verified_static_candidates_count = 0usize;
+    let mut unexamined_static_candidates_count = 0usize;
     let cases: Vec<Value> = child_cases
         .iter()
         .map(|(s, st)| {
+            let ca = s.completion_audit();
+            raw_static_candidates_count += ca.raw_static_candidates_count;
+            verified_static_candidates_count += ca.verified_static_candidates_count;
+            unexamined_static_candidates_count += ca.unexamined_static_candidates_count;
             let findings: Vec<Value> = s
                 .findings
                 .values()
-                .filter(|f| opts.includes_finding(f))
+                .filter(|f| {
+                    opts.includes_finding(f) && pending_or_expired_async_oob_state(f).is_none()
+                })
                 .map(|f| finding_for_json_export_with_store(f, Some(st), opts.include_secrets))
                 .collect();
+            let pending_async_oob_findings: Vec<Value> = if opts.verified_only {
+                Vec::new()
+            } else {
+                s.findings
+                    .values()
+                    .filter(|f| pending_or_expired_async_oob_state(f).is_some())
+                    .map(|f| finding_for_json_export_with_store(f, Some(st), opts.include_secrets))
+                    .collect()
+            };
             total_findings += findings.len();
             json!({
                 "case_id": s.case_id,
                 "objective": s.objective,
+                "raw_static_candidates_count": ca.raw_static_candidates_count,
+                "verified_static_candidates_count": ca.verified_static_candidates_count,
+                "unexamined_static_candidates_count": ca.unexamined_static_candidates_count,
                 "findings": findings,
+                "pending_async_oob_findings": pending_async_oob_findings,
             })
         })
         .collect();
@@ -847,6 +997,9 @@ pub fn program_json_report_with_options(
         "rejected_included": opts.include_rejected && !opts.verified_only,
         "verified_only": opts.verified_only,
         "total_findings": total_findings,
+        "raw_static_candidates_count": raw_static_candidates_count,
+        "verified_static_candidates_count": verified_static_candidates_count,
+        "unexamined_static_candidates_count": unexamined_static_candidates_count,
         "program": program,
         "cases": cases,
     }))
@@ -870,12 +1023,39 @@ pub fn json_report_with_store_and_options(
     store: Option<&CaseStore>,
     opts: ReportExportOptions,
 ) -> String {
+    let audit = state.completion_audit();
     let findings: Vec<Value> = state
         .findings
         .values()
-        .filter(|f| opts.includes_finding(f))
+        .filter(|f| opts.includes_finding(f) && pending_or_expired_async_oob_state(f).is_none())
         .map(|f| finding_for_json_export_with_store(f, store, opts.include_secrets))
         .collect();
+    let verified_findings: Vec<Value> = state
+        .findings
+        .values()
+        .filter(|f| matches!(f.status, FindingStatus::Verified | FindingStatus::Signed))
+        .map(|f| finding_for_json_export_with_store(f, store, opts.include_secrets))
+        .collect();
+    let falsified_findings: Vec<Value> = if opts.verified_only || !opts.include_rejected {
+        Vec::new()
+    } else {
+        state
+            .findings
+            .values()
+            .filter(|f| is_falsified_candidate(f))
+            .map(|f| finding_for_json_export_with_store(f, store, opts.include_secrets))
+            .collect()
+    };
+    let pending_async_oob_findings: Vec<Value> = if opts.verified_only {
+        Vec::new()
+    } else {
+        state
+            .findings
+            .values()
+            .filter(|f| pending_or_expired_async_oob_state(f).is_some())
+            .map(|f| finding_for_json_export_with_store(f, store, opts.include_secrets))
+            .collect()
+    };
     let primitives: Vec<Value> = state
         .primitives
         .values()
@@ -910,8 +1090,16 @@ pub fn json_report_with_store_and_options(
         "secrets_redacted": !opts.include_secrets,
         "rejected_included": opts.include_rejected && !opts.verified_only,
         "verified_only": opts.verified_only,
+        "raw_static_candidates_count": audit.raw_static_candidates_count,
+        "verified_static_candidates_count": audit.verified_static_candidates_count,
+        "unexamined_static_candidates_count": audit.unexamined_static_candidates_count,
+        "pending_async_oob_findings_count": audit.pending_async_oob_findings_count,
+        "expired_async_oob_findings_count": audit.expired_async_oob_findings_count,
         "targets": state.targets,
         "findings": findings,
+        "verified_findings": verified_findings,
+        "falsified_findings": falsified_findings,
+        "pending_async_oob_findings": pending_async_oob_findings,
         "primitives": primitives,
         "gaps": state.gaps.values().collect::<Vec<_>>(),
     });

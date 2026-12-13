@@ -6,14 +6,29 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use super::endpoint::endpoint_path_template;
+use super::execution::valid_oob_token;
 use super::target::ActorRole;
 use crate::{
     MAX_ARTIFACT_REFS, MAX_SUMMARY_BYTES, MAX_TEXT_BYTES, Result, ensure, valid_hash, valid_id,
     valid_text,
 };
 
+/// Explicit claim semantics declared at proposal time (`v4.2.3` `P0.3` — zero title/verb guessing).
+#[derive(
+    Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingClaimKind {
+    #[serde(alias = "read_or_disclosure", alias = "disclosure")]
+    Read,
+    #[serde(alias = "state_mutation", alias = "mutation", alias = "write")]
+    Mutate,
+    #[serde(alias = "config_or_crypto", alias = "configuration", alias = "crypto")]
+    Config,
+}
+
 /// Single HTTP step inside a 2..=4 step stateful `VerificationSpec::HttpSequence` (`#88`).
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct HttpSequenceStep {
     pub method: String,
     pub url: String,
@@ -55,6 +70,15 @@ pub struct HttpSequenceStep {
     /// and interpolated via `{{var_name}}` or `{{step0.var_name}}` in later steps (`#88`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extract_json_pointers: BTreeMap<String, String>,
+    /// Optional RFC 6901 JSON Pointer equality assertions (`"/activated" -> true`, `"/0/roleId" -> 2`).
+    /// String values undergo run-scoped `{{var}}` / `{{random_slug}}` / `{{random_uuid}}` interpolation (`v4.2.3` `P0.3`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub expect_json_pointer_equals: BTreeMap<String, serde_json::Value>,
+    /// Optional RFC 6901 JSON Pointer differential assertions (`"/activated" -> "before_act"`):
+    /// asserts the pointer exists in this step's JSON response and its canonicalized JSON value
+    /// differs from the variable extracted in an earlier baseline step (`v4.2.3` `P0.3`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub expect_json_pointer_ne_var: BTreeMap<String, String>,
 }
 
 /// Replace `{{var}}` placeholders in an `HttpSequence` step URL with a safe token for URL
@@ -76,6 +100,36 @@ pub fn sanitize_sequence_template_url(raw: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// Client-side packet coordination strategy for `VerificationSpec::HttpRace` (`WP9` `B2a`).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpRaceMode {
+    #[default]
+    H2SinglePacket,
+    H1LastByte,
+    ConcurrentBurst,
+}
+
+fn default_race_repeat() -> u32 {
+    1
+}
+
+fn default_race_settle_ms() -> u64 {
+    250
+}
+
+fn default_min_winning_responses() -> u32 {
+    2
+}
+
+fn default_oob_min_hits() -> u32 {
+    1
+}
+
+fn default_oob_sync_wait_secs() -> u64 {
+    15
 }
 
 /// Multi-domain, reproducible verification contract required for Truth Gate #2.
@@ -209,10 +263,122 @@ pub enum VerificationSpec {
         runner_command: String,
         expected_signal_or_sanitizer: String,
     },
+    /// Client-coordinated concurrent HTTP race experiment (`WP9` `B2a`, `14.5`).
+    HttpRace {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        setup_steps: Vec<HttpSequenceStep>,
+        race_requests: Vec<HttpSequenceStep>,
+        #[serde(default = "default_race_repeat")]
+        repeat: u32,
+        #[serde(default)]
+        race_mode: HttpRaceMode,
+        #[serde(default = "default_race_settle_ms")]
+        settle_ms: u64,
+        #[serde(default = "default_min_winning_responses")]
+        min_winning_responses: u32,
+        verify_steps: Vec<HttpSequenceStep>,
+    },
+    /// Persistent asynchronous out-of-band callback verification (`WP9` `B2b`, `14.4`).
+    AsyncOob {
+        token: String,
+        trigger_spec: Box<VerificationSpec>,
+        #[serde(default = "default_oob_min_hits")]
+        min_hits: u32,
+        #[serde(default = "default_oob_sync_wait_secs")]
+        sync_wait_secs: u64,
+    },
 }
 
 fn default_poc_timeout() -> u64 {
     60
+}
+
+fn validate_http_sequence_step(step: &HttpSequenceStep, prefix: &str, idx: usize) -> Result<()> {
+    ensure(
+        matches!(
+            step.method.as_str(),
+            "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
+        ),
+        format!("{prefix} step {idx} method is unsupported"),
+    )?;
+    let sanitized_url = sanitize_sequence_template_url(&step.url);
+    let parsed = Url::parse(&sanitized_url)
+        .map_err(|_| crate::Error::Denied(format!("{prefix} step {idx} url is invalid")))?;
+    ensure(
+        matches!(parsed.scheme(), "http" | "https"),
+        format!("{prefix} step {idx} url must be http or https"),
+    )?;
+    for (var_name, ptr) in &step.extract_json_pointers {
+        ensure(
+            !var_name.is_empty()
+                && var_name.len() <= 64
+                && var_name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            format!(
+                "{prefix} step {idx} extract_json_pointers variable '{var_name}' must be 1..=64 ASCII identifier chars"
+            ),
+        )?;
+        ensure(
+            !ptr.trim().is_empty() && ptr.len() <= 256,
+            format!(
+                "{prefix} step {idx} extract_json_pointers pointer for '{var_name}' must be 1..=256 bytes"
+            ),
+        )?;
+    }
+    ensure(
+        step.expect_json_pointer_equals.len() <= 16,
+        format!("{prefix} step {idx} expect_json_pointer_equals exceeds 16 pointers"),
+    )?;
+    for ptr in step.expect_json_pointer_equals.keys() {
+        ensure(
+            !ptr.trim().is_empty() && ptr.len() <= 256 && ptr.starts_with('/'),
+            format!(
+                "{prefix} step {idx} expect_json_pointer_equals pointer '{ptr}' must start with '/' and be <= 256 bytes"
+            ),
+        )?;
+    }
+    ensure(
+        step.expect_json_pointer_ne_var.len() <= 16,
+        format!("{prefix} step {idx} expect_json_pointer_ne_var exceeds 16 pointers"),
+    )?;
+    for (ptr, var_name) in &step.expect_json_pointer_ne_var {
+        ensure(
+            !ptr.trim().is_empty() && ptr.len() <= 256 && ptr.starts_with('/'),
+            format!(
+                "{prefix} step {idx} expect_json_pointer_ne_var pointer '{ptr}' must start with '/' and be <= 256 bytes"
+            ),
+        )?;
+        ensure(
+            !var_name.is_empty()
+                && var_name.len() <= 64
+                && var_name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.'),
+            format!(
+                "{prefix} step {idx} expect_json_pointer_ne_var variable '{var_name}' must be 1..=64 ASCII identifier chars"
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+fn step_has_observable_assertion(step: &HttpSequenceStep) -> bool {
+    step.expect_status.is_some()
+        || step
+            .expect_body_contains
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+        || step
+            .expect_body_not_contains
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+        || step
+            .expect_header_contains
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+        || !step.expect_json_pointer_equals.is_empty()
+        || !step.expect_json_pointer_ne_var.is_empty()
 }
 
 impl VerificationSpec {
@@ -272,56 +438,12 @@ impl VerificationSpec {
                     "http_sequence requires between 2 and 4 steps",
                 )?;
                 for (idx, step) in steps.iter().enumerate() {
-                    ensure(
-                        matches!(
-                            step.method.as_str(),
-                            "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
-                        ),
-                        format!("http_sequence step {idx} method is unsupported"),
-                    )?;
-                    let sanitized_url = sanitize_sequence_template_url(&step.url);
-                    let parsed = Url::parse(&sanitized_url).map_err(|_| {
-                        crate::Error::Denied(format!("http_sequence step {idx} url is invalid"))
-                    })?;
-                    ensure(
-                        matches!(parsed.scheme(), "http" | "https"),
-                        format!("http_sequence step {idx} url must be http or https"),
-                    )?;
-                    for (var_name, ptr) in &step.extract_json_pointers {
-                        ensure(
-                            !var_name.is_empty()
-                                && var_name.len() <= 64
-                                && var_name
-                                    .bytes()
-                                    .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
-                            format!(
-                                "http_sequence step {idx} extract_json_pointers variable '{var_name}' must be 1..=64 ASCII identifier chars"
-                            ),
-                        )?;
-                        ensure(
-                            !ptr.trim().is_empty() && ptr.len() <= 256,
-                            format!(
-                                "http_sequence step {idx} extract_json_pointers pointer for '{var_name}' must be 1..=256 bytes"
-                            ),
-                        )?;
-                    }
+                    validate_http_sequence_step(step, "http_sequence", idx)?;
                 }
                 let last = steps.last().expect("2..=4 steps checked above");
                 ensure(
-                    last.expect_status.is_some()
-                        || last
-                            .expect_body_contains
-                            .as_deref()
-                            .is_some_and(|s| !s.is_empty())
-                        || last
-                            .expect_body_not_contains
-                            .as_deref()
-                            .is_some_and(|s| !s.is_empty())
-                        || last
-                            .expect_header_contains
-                            .as_deref()
-                            .is_some_and(|s| !s.is_empty()),
-                    "http_sequence final step must specify at least one observable assertion (expect_status, expect_body_contains, expect_body_not_contains, or expect_header_contains)",
+                    step_has_observable_assertion(last),
+                    "http_sequence final step must specify at least one observable assertion (expect_status, expect_body_contains, expect_body_not_contains, expect_header_contains, expect_json_pointer_equals, or expect_json_pointer_ne_var)",
                 )?;
             }
             Self::CommandPoC {
@@ -456,6 +578,78 @@ impl VerificationSpec {
                     "crash_trace expected_signal_or_sanitizer is invalid",
                 )?;
             }
+            Self::HttpRace {
+                setup_steps,
+                race_requests,
+                repeat,
+                race_mode: _,
+                settle_ms,
+                min_winning_responses,
+                verify_steps,
+            } => {
+                ensure(
+                    setup_steps.len() <= 4,
+                    "http_race setup_steps cannot exceed 4 steps",
+                )?;
+                for (idx, step) in setup_steps.iter().enumerate() {
+                    validate_http_sequence_step(step, "http_race setup_steps", idx)?;
+                }
+                ensure(
+                    (2..=32).contains(&race_requests.len()),
+                    "http_race requires between 2 and 32 concurrent race_requests",
+                )?;
+                for (idx, step) in race_requests.iter().enumerate() {
+                    validate_http_sequence_step(step, "http_race race_requests", idx)?;
+                }
+                ensure(
+                    (1..=10).contains(repeat),
+                    "http_race repeat must be in 1..=10",
+                )?;
+                ensure(*settle_ms <= 30_000, "http_race settle_ms must be <= 30000")?;
+                ensure(
+                    *min_winning_responses >= 2
+                        && (*min_winning_responses as usize) <= race_requests.len(),
+                    "http_race min_winning_responses must be in 2..=race_requests.len()",
+                )?;
+                ensure(
+                    (1..=4).contains(&verify_steps.len()),
+                    "http_race requires between 1 and 4 persistent-state verify_steps",
+                )?;
+                for (idx, step) in verify_steps.iter().enumerate() {
+                    validate_http_sequence_step(step, "http_race verify_steps", idx)?;
+                }
+                let last_verify = verify_steps
+                    .last()
+                    .expect("1..=4 verify_steps checked above");
+                ensure(
+                    step_has_observable_assertion(last_verify),
+                    "http_race final verify_step must specify at least one observable readback assertion",
+                )?;
+            }
+            Self::AsyncOob {
+                token,
+                trigger_spec,
+                min_hits,
+                sync_wait_secs,
+            } => {
+                ensure(
+                    valid_oob_token(token),
+                    "async_oob token must be 8..=128 ASCII [A-Za-z0-9_-] chars",
+                )?;
+                ensure(
+                    !matches!(trigger_spec.as_ref(), Self::AsyncOob { .. }),
+                    "async_oob trigger_spec cannot nest another async_oob spec",
+                )?;
+                trigger_spec.validate()?;
+                ensure(
+                    (1..=16).contains(min_hits),
+                    "async_oob min_hits must be in 1..=16",
+                )?;
+                ensure(
+                    *sync_wait_secs <= 300,
+                    "async_oob sync_wait_secs must be <= 300",
+                )?;
+            }
         }
         Ok(())
     }
@@ -465,6 +659,72 @@ impl VerificationSpec {
     pub fn canonical_hash(&self) -> String {
         let bytes = serde_json::to_vec(self).unwrap_or_default();
         blake3::hash(&bytes).to_hex().to_string()
+    }
+
+    /// Extract all sanitized HTTP(S) URLs referenced by this `VerificationSpec`.
+    pub fn referenced_urls(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        match self {
+            Self::HttpReplay {
+                url,
+                negative_control_url,
+                ..
+            } => {
+                out.push(url.clone());
+                if let Some(nc) = negative_control_url {
+                    out.push(nc.clone());
+                }
+            }
+            Self::HttpSequence { steps } => {
+                for st in steps {
+                    out.push(sanitize_sequence_template_url(&st.url));
+                }
+            }
+            Self::HttpRace {
+                setup_steps,
+                race_requests,
+                verify_steps,
+                ..
+            } => {
+                for st in setup_steps
+                    .iter()
+                    .chain(race_requests.iter())
+                    .chain(verify_steps.iter())
+                {
+                    out.push(sanitize_sequence_template_url(&st.url));
+                }
+            }
+            Self::AsyncOob { trigger_spec, .. } => {
+                out.extend(trigger_spec.referenced_urls());
+            }
+            Self::BrowserCheck { start_url, .. } => {
+                out.push(start_url.clone());
+            }
+            Self::CommandPoC { .. } | Self::StaticCodeProof { .. } | Self::CrashTrace { .. } => {}
+        }
+        out
+    }
+
+    pub(crate) fn primary_http_url_sanitized(&self) -> Option<String> {
+        match self {
+            Self::HttpReplay { url, .. } => Some(url.clone()),
+            Self::HttpSequence { steps } => steps
+                .first()
+                .map(|s| sanitize_sequence_template_url(&s.url)),
+            Self::HttpRace {
+                race_requests,
+                setup_steps,
+                ..
+            } => race_requests
+                .first()
+                .or_else(|| setup_steps.first())
+                .map(|s| sanitize_sequence_template_url(&s.url)),
+            Self::AsyncOob { trigger_spec, .. } => trigger_spec.primary_http_url_sanitized(),
+            Self::BrowserCheck { start_url, .. } => Some(start_url.clone()),
+            Self::CommandPoC { .. } | Self::StaticCodeProof { .. } | Self::CrashTrace { .. } => {
+                None
+            }
+        }
     }
 }
 
@@ -484,6 +744,9 @@ pub enum VerificationOutcome {
     /// without a positive `Verified` representative (`v4.2` Stage 4); keeps `Candidate` status for
     /// Curator/Operator review without burning redundant `BlindJudge` tokens or blocking `E8`.
     Tier1ReplayedPendingReview,
+    /// Trigger delivered and awaiting asynchronous out-of-band callback (`WP9` `B2b`, `14.4`).
+    /// Never promotes to `Verified` or `Falsified`; keeps `Candidate` status and blocks unconditional E8 `Completed`.
+    PendingAsyncOob,
 }
 
 /// Independent verification receipt produced by `ActorRole::Verifier` (or `Operator`).
@@ -498,10 +761,19 @@ pub struct VerificationReceipt {
     /// for backward replay of historical ledgers).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification_hash: Option<String>,
+    /// Optional BLAKE3 digest of the full claim tuple `(class, target, claim_kind, claim, verification_hash)` (`WP5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_hash: Option<String>,
+    /// True when an `AsyncOob` callback window expired without receiving `min_hits` (`14.4`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub expired: bool,
     pub outcome: VerificationOutcome,
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repair_hint: Option<String>,
+    /// Optional verifier-adjudicated maximum severity ceiling (`v4.2.3` `P0.4`; `None` = unbounded `Critical`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_severity: Option<SeverityCandidate>,
     pub artifact_hashes: BTreeSet<String>,
     pub verified_at_ms: u64,
 }
@@ -528,6 +800,59 @@ pub enum FindingClass {
     PrivilegeEscalation,
     SensitiveDataExposure,
     Custom,
+}
+
+impl FindingClass {
+    /// Deterministic mapping from `FindingClass` to canonical `risk_coverage` areas (`v4.2.3` `P0.1`).
+    /// Index `0` is the primary canonical area written by `auto_record_finding_risk_coverage`.
+    pub fn mapped_risk_areas(self) -> &'static [&'static str] {
+        match self {
+            Self::BrokenAccessControl | Self::PrivilegeEscalation => {
+                &["idor_bac", "broken_access_control", "mass_assignment"]
+            }
+            Self::AuthenticationBypass => {
+                &["authn_session", "authentication_bypass", "crypto_protocol"]
+            }
+            Self::CryptoProtocol => &["crypto_protocol", "authn_session"],
+            Self::Injection | Self::RemoteCodeExecution => &[
+                "sqli",
+                "cmdi",
+                "path_traversal",
+                "file_upload",
+                "xss",
+                "injection",
+            ],
+            Self::CrossSiteScripting => &["xss", "injection"],
+            Self::ServerSideRequestForgery => &["ssrf"],
+            Self::BusinessLogicFlaw => &["business_logic", "mass_assignment"],
+            Self::SensitiveDataExposure | Self::CloudInfraMisconfig | Self::WebApi => {
+                &["info_leak", "cors_misconfig", "sensitive_data_exposure"]
+            }
+            Self::CodeSupplyChain
+            | Self::MobileFirmware
+            | Self::MemoryCorruption
+            | Self::Custom => &["custom"],
+        }
+    }
+
+    pub fn matches_risk_area(self, risk_area: &str) -> bool {
+        let raw_lc = risk_area.trim().to_ascii_lowercase().replace('-', "_");
+        if raw_lc.is_empty() {
+            return false;
+        }
+        let norm = super::execution::normalize_risk_area(risk_area).unwrap_or(raw_lc.as_str());
+        if self
+            .mapped_risk_areas()
+            .iter()
+            .any(|&a| a == norm || a == raw_lc)
+        {
+            return true;
+        }
+        serde_json::to_value(self)
+            .ok()
+            .and_then(|v| v.as_str().map(|s| s == raw_lc || s == norm))
+            .unwrap_or(false)
+    }
 }
 
 #[derive(
@@ -791,6 +1116,10 @@ pub struct FindingCurationPatch {
     pub root_cause_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub appends_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_kind: Option<FindingClaimKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<String>,
 }
 
 /// Evidence-bound security finding passing through `Candidate -> Verified -> Signed`.
@@ -801,12 +1130,18 @@ pub struct Finding {
     pub class: FindingClass,
     pub severity_candidate: SeverityCandidate,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_kind: Option<FindingClaimKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwe: Option<String>,
     pub target: String,
     pub summary: String,
     pub impact: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remediation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hypothesis_id: Option<String>,
     #[serde(default)]
@@ -847,6 +1182,18 @@ impl Finding {
             valid_text(&self.impact, MAX_TEXT_BYTES),
             "finding impact is invalid",
         )?;
+        if let Some(ref aid) = self.attempt_id {
+            ensure(valid_id(aid), "finding attempt_id is invalid")?;
+        }
+        if let Some(ref hid) = self.hypothesis_id {
+            ensure(valid_id(hid), "finding hypothesis_id is invalid")?;
+        }
+        if let Some(ref cl) = self.claim {
+            ensure(
+                valid_text(cl, MAX_SUMMARY_BYTES),
+                "finding claim must be non-empty and <= 512 bytes",
+            )?;
+        }
         ensure(
             !self.artifact_hashes.is_empty() && self.artifact_hashes.len() <= MAX_ARTIFACT_REFS,
             "finding must cite between 1 and 64 captured artifact hashes",
@@ -886,24 +1233,59 @@ impl Finding {
         Ok(())
     }
 
+    /// Deterministic BLAKE3 digest of `(class, lowercased_target, claim_kind, claim, verification_hash)` (`WP5`).
+    pub fn canonical_claim_hash(&self) -> String {
+        let payload = serde_json::to_vec(&(
+            self.class,
+            self.target.trim().to_ascii_lowercase(),
+            self.claim_kind,
+            self.claim.as_deref().unwrap_or(""),
+            self.verification.canonical_hash(),
+        ))
+        .unwrap_or_default();
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"holmes-v4-finding-claim-hash\0");
+        hasher.update(&payload);
+        hasher.finalize().to_hex().to_string()
+    }
+
+    /// True iff `receipt` matches this finding's current `verification_hash` AND (when `receipt.claim_hash`
+    /// is `Some`) `canonical_claim_hash()` (`WP5` backward-compatible with legacy `claim_hash: None` receipts).
+    pub fn receipt_matches_current_contract(&self, receipt: &VerificationReceipt) -> bool {
+        let spec_ok = receipt
+            .verification_hash
+            .as_deref()
+            .is_none_or(|vh| vh == self.verification.canonical_hash());
+        let claim_ok = receipt
+            .claim_hash
+            .as_deref()
+            .is_none_or(|ch| ch == self.canonical_claim_hash());
+        spec_ok && claim_ok
+    }
+
     /// When `self.status == FindingStatus::Candidate`, returns `Some(spec_hash)` iff the latest
-    /// verification receipt is absent, does not match `self.verification.canonical_hash()`, or is
-    /// `VerificationOutcome::Inconclusive` with `< 2` `Inconclusive` attempts on the current spec (`#101`, `#4`).
+    /// verification receipt is absent, does not match `self.verification.canonical_hash()` (and
+    /// `self.canonical_claim_hash()` when `receipt.claim_hash` is set), or is
+    /// `VerificationOutcome::Inconclusive` with `< 2` `Inconclusive` attempts on the current contract (`#101`, `#4`, `WP5`).
     pub fn needs_verification_for_current_spec(&self) -> Option<String> {
         if self.status != FindingStatus::Candidate {
             return None;
         }
         let h = self.verification.canonical_hash();
+        let ch = self.canonical_claim_hash();
+        let matches_current = |r: &VerificationReceipt| {
+            r.verification_hash.as_deref() == Some(h.as_str())
+                && r.claim_hash.as_deref().is_none_or(|rc| rc == ch.as_str())
+        };
         match self.verifications.last() {
             None => Some(h),
-            Some(last) if last.verification_hash.as_deref() != Some(h.as_str()) => Some(h),
+            Some(last) if !matches_current(last) => Some(h),
             Some(last) if last.outcome == VerificationOutcome::Inconclusive => {
                 let count = self
                     .verifications
                     .iter()
                     .filter(|r| {
-                        r.verification_hash.as_deref() == Some(h.as_str())
-                            && r.outcome == VerificationOutcome::Inconclusive
+                        matches_current(r) && r.outcome == VerificationOutcome::Inconclusive
                     })
                     .count();
                 (count < 2).then_some(h)
@@ -959,16 +1341,17 @@ impl Finding {
         }
         if self.status == FindingStatus::Candidate {
             let h = self.verification.canonical_hash();
+            let ch = self.canonical_claim_hash();
+            let matches_current = |r: &VerificationReceipt| {
+                r.verification_hash.as_deref() == Some(h.as_str())
+                    && r.claim_hash.as_deref().is_none_or(|rc| rc == ch.as_str())
+            };
             if self.verifications.last().is_some_and(|last| {
-                last.verification_hash.as_deref() == Some(h.as_str())
-                    && last.outcome == VerificationOutcome::Inconclusive
+                matches_current(last) && last.outcome == VerificationOutcome::Inconclusive
             }) && self
                 .verifications
                 .iter()
-                .filter(|r| {
-                    r.verification_hash.as_deref() == Some(h.as_str())
-                        && r.outcome == VerificationOutcome::Inconclusive
-                })
+                .filter(|r| matches_current(r) && r.outcome == VerificationOutcome::Inconclusive)
                 .count()
                 >= 2
             {
@@ -996,6 +1379,264 @@ impl Finding {
                 .count()
                 >= 2
         })
+    }
+
+    /// Maximum allowed severity ceiling derived monotonically across the parent finding's latest
+    /// `Verified` receipt and all `Verified` child instances' latest `Verified` receipts (`v4.2.3` `P0.4`).
+    /// `max_severity == None` on any `Verified` receipt denotes no cap (`Critical`).
+    pub fn effective_verified_severity_ceiling(&self) -> SeverityCandidate {
+        let mut best_rank: Option<u8> = None;
+        if let Some(parent_ver) = self.verifications.iter().rev().find(|r| {
+            r.outcome == VerificationOutcome::Verified && self.receipt_matches_current_contract(r)
+        }) {
+            let rank = parent_ver
+                .max_severity
+                .unwrap_or(SeverityCandidate::Critical)
+                .severity_rank();
+            best_rank = Some(best_rank.map_or(rank, |prev| prev.max(rank)));
+        }
+        for inst in &self.instances {
+            if inst.status != InstanceVerificationStatus::Verified {
+                continue;
+            }
+            if let Some(inst_ver) = inst
+                .verifications
+                .iter()
+                .rev()
+                .find(|r| r.outcome == VerificationOutcome::Verified)
+            {
+                let rank = inst_ver
+                    .max_severity
+                    .unwrap_or(SeverityCandidate::Critical)
+                    .severity_rank();
+                best_rank = Some(best_rank.map_or(rank, |prev| prev.max(rank)));
+            }
+        }
+        best_rank
+            .map(SeverityCandidate::from_rank)
+            .unwrap_or(SeverityCandidate::Critical)
+    }
+
+    /// Extract concrete `"METHOD http://origin/path_template"` (or `"* http://origin/path_template"`)
+    /// attack-step operation surfaces covered by this finding (`v4.2.3` `P0.1`).
+    /// Never emits bare origins without an explicit path, and for `Mutate` sequences emits only
+    /// mutating attack steps (excluding readback `GET` steps and setup/restore steps).
+    pub fn covered_concrete_operation_surfaces(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        let target_explicit = parse_explicit_method_and_url_path(&self.target);
+        collect_spec_attack_surfaces(
+            &self.verification,
+            self.claim_kind,
+            target_explicit.as_ref(),
+            &mut out,
+        );
+        for inst in &self.instances {
+            let inst_target = parse_explicit_method_and_url_path(&inst.location)
+                .or_else(|| target_explicit.clone());
+            if let Some(ref spec) = inst.verification {
+                collect_spec_attack_surfaces(spec, self.claim_kind, inst_target.as_ref(), &mut out);
+            } else if let Some((opt_m, orig, pt)) = inst_target {
+                let m = opt_m.unwrap_or_else(|| "*".to_string());
+                out.insert(format!("{m} {orig}{pt}"));
+            }
+        }
+        out
+    }
+}
+
+/// Parse `raw_url` (supporting `{{var}}` templates in path/query) and return
+/// `Some((normalized_origin, endpoint_path_template))` iff `raw_url` explicitly includes `'/'` or `'?'`
+/// after `scheme://authority` (so bare `"http://127.0.0.1:3333"` returns `None`, while
+/// `"http://127.0.0.1:3333/"` returns `Some(("http://127.0.0.1:3333", "/"))`).
+pub fn url_has_explicit_non_empty_path(raw_url: &str) -> Option<(String, String)> {
+    let trimmed = raw_url.trim();
+    let after_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))?;
+    let has_explicit_path_or_query = after_scheme.contains('/') || after_scheme.contains('?');
+    if !has_explicit_path_or_query {
+        return None;
+    }
+    let uuid_sanitized = sanitize_template_url_with_uuid(trimmed);
+    let parsed = Url::parse(&uuid_sanitized).ok()?;
+    let orig = normalize_web_origin_url(&uuid_sanitized)?;
+    let pt = endpoint_path_template(parsed.path());
+    let pt = if pt.is_empty() { "/".to_string() } else { pt };
+    Some((orig, pt))
+}
+
+fn sanitize_template_url_with_uuid(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 2..];
+        if let Some(close) = after.find("}}") {
+            out.push_str("00000000-0000-4000-8000-000000000000");
+            rest = &after[close + 2..];
+        } else {
+            out.push_str("{{");
+            rest = after;
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn parse_explicit_method_and_url_path(
+    raw_target: &str,
+) -> Option<(Option<String>, String, String)> {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() || is_non_concrete_origin_target(trimmed) {
+        return None;
+    }
+    let without_op = if let Some(rest) = trimmed.strip_suffix(']')
+        && let Some((head, _)) = rest.rsplit_once(" [")
+    {
+        head.trim()
+    } else {
+        trimmed
+    };
+    let (explicit_method, url_part) = if let Some((m, rest)) = without_op.split_once(' ')
+        && matches!(
+            m.trim().to_ascii_uppercase().as_str(),
+            "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "*"
+        ) {
+        (Some(m.trim().to_ascii_uppercase()), rest.trim())
+    } else {
+        (None, without_op)
+    };
+    let (orig, pt) = url_has_explicit_non_empty_path(url_part)?;
+    Some((explicit_method, orig, pt))
+}
+
+fn collect_spec_attack_surfaces(
+    spec: &VerificationSpec,
+    claim_kind: Option<FindingClaimKind>,
+    target_explicit: Option<&(Option<String>, String, String)>,
+    out: &mut BTreeSet<String>,
+) {
+    match spec {
+        VerificationSpec::HttpReplay { method, url, .. } => {
+            if let Some((orig, pt)) = url_has_explicit_non_empty_path(url) {
+                out.insert(format!("{} {orig}{pt}", method.trim().to_ascii_uppercase()));
+            }
+        }
+        VerificationSpec::HttpSequence { steps } => {
+            let parsed_steps: Vec<(usize, String, String, String, Option<&str>)> = steps
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, st)| {
+                    let (orig, pt) = url_has_explicit_non_empty_path(&st.url)?;
+                    Some((
+                        idx,
+                        st.method.trim().to_ascii_uppercase(),
+                        orig,
+                        pt,
+                        st.auth_profile.as_deref(),
+                    ))
+                })
+                .collect();
+            if parsed_steps.is_empty() {
+                return;
+            }
+            if claim_kind == Some(FindingClaimKind::Mutate) {
+                let write_steps: Vec<_> = parsed_steps
+                    .iter()
+                    .filter(|(_, m, _, _, _)| {
+                        matches!(m.as_str(), "POST" | "PUT" | "PATCH" | "DELETE")
+                    })
+                    .collect();
+                if !write_steps.is_empty() {
+                    if let Some((_, t_orig, t_pt)) = target_explicit
+                        && *t_pt != "/"
+                        && write_steps
+                            .iter()
+                            .any(|(_, _, orig, pt, _)| orig == t_orig && pt == t_pt)
+                    {
+                        for (_, m, orig, pt, _) in &write_steps {
+                            if orig == t_orig && pt == t_pt {
+                                out.insert(format!("{m} {orig}{pt}"));
+                            }
+                        }
+                        return;
+                    }
+                    let last_step_idx = steps.len().saturating_sub(1);
+                    for &&(idx, ref m, ref orig, ref pt, role) in &write_steps {
+                        // Exclude trailing owner-restore step if an earlier write step already hit
+                        // the same `(origin, path_template)` under a different `auth_profile`.
+                        let is_trailing_restore = idx == last_step_idx
+                            && write_steps.len() > 1
+                            && write_steps
+                                .iter()
+                                .any(|&&(e_idx, _, ref e_o, ref e_pt, e_role)| {
+                                    e_idx < idx && e_o == orig && e_pt == pt && e_role != role
+                                });
+                        if !is_trailing_restore {
+                            out.insert(format!("{m} {orig}{pt}"));
+                        }
+                    }
+                } else if let Some((_, t_orig, t_pt)) = target_explicit
+                    && parsed_steps
+                        .iter()
+                        .any(|(_, _, orig, pt, _)| orig == t_orig && pt == t_pt)
+                {
+                    for (_, m, orig, pt, _) in &parsed_steps {
+                        if orig == t_orig && pt == t_pt {
+                            out.insert(format!("{m} {orig}{pt}"));
+                        }
+                    }
+                } else {
+                    // All-GET state mutation without explicit target path: take non-final step(s).
+                    let take_n = parsed_steps.len().saturating_sub(1).max(1);
+                    for (_, m, orig, pt, _) in parsed_steps.iter().take(take_n) {
+                        out.insert(format!("{m} {orig}{pt}"));
+                    }
+                }
+            } else if let Some((_, t_orig, t_pt)) = target_explicit
+                && *t_pt != "/"
+                && parsed_steps
+                    .iter()
+                    .any(|(_, _, orig, pt, _)| orig == t_orig && pt == t_pt)
+            {
+                for (_, m, orig, pt, _) in &parsed_steps {
+                    if orig == t_orig && pt == t_pt {
+                        out.insert(format!("{m} {orig}{pt}"));
+                    }
+                }
+            } else {
+                for (_, m, orig, pt, _) in &parsed_steps {
+                    out.insert(format!("{m} {orig}{pt}"));
+                }
+            }
+        }
+        VerificationSpec::BrowserCheck { start_url, .. } => {
+            if let Some((orig, pt)) = url_has_explicit_non_empty_path(start_url) {
+                out.insert(format!("GET {orig}{pt}"));
+            }
+        }
+        VerificationSpec::HttpRace { race_requests, .. } => {
+            for st in race_requests {
+                if let Some((orig, pt)) = url_has_explicit_non_empty_path(&st.url) {
+                    out.insert(format!(
+                        "{} {orig}{pt}",
+                        st.method.trim().to_ascii_uppercase()
+                    ));
+                }
+            }
+        }
+        VerificationSpec::AsyncOob { trigger_spec, .. } => {
+            collect_spec_attack_surfaces(trigger_spec, claim_kind, target_explicit, out);
+        }
+        VerificationSpec::CommandPoC { .. }
+        | VerificationSpec::StaticCodeProof { .. }
+        | VerificationSpec::CrashTrace { .. } => {
+            if let Some((opt_m, orig, pt)) = target_explicit {
+                let m = opt_m.as_deref().unwrap_or("*");
+                out.insert(format!("{m} {orig}{pt}"));
+            }
+        }
     }
 }
 
@@ -1100,19 +1741,8 @@ pub fn extract_finding_origins(f: &Finding) -> BTreeSet<String> {
 
     // Single bare `host` or `host:port` token: resolve scheme/origin from `f.verification` ONLY if
     // the verification URL's host and port match `tok` unambiguously.
-    let seq_first_sanitized = match &f.verification {
-        VerificationSpec::HttpSequence { steps } => steps
-            .first()
-            .map(|s| sanitize_sequence_template_url(&s.url)),
-        _ => None,
-    };
-    let ver_url = match &f.verification {
-        VerificationSpec::HttpReplay { url, .. } => Some(url.as_str()),
-        VerificationSpec::HttpSequence { .. } => seq_first_sanitized.as_deref(),
-        VerificationSpec::BrowserCheck { start_url, .. } => Some(start_url.as_str()),
-        _ => None,
-    };
-    let Some(u_str) = ver_url else {
+    let ver_url_owned = f.verification.primary_http_url_sanitized();
+    let Some(u_str) = ver_url_owned.as_deref() else {
         return BTreeSet::new();
     };
     let Some(ver_origin) = normalize_web_origin_url(u_str) else {

@@ -131,9 +131,10 @@ pub(super) fn legacy_worker_system_prompt(
     let mut system = format!(
         "You are Holmes v4 Veteran Specialist `{worker_id}` executing ONLY Intent `{}` ({:?}).\n\
              Field SOP (strictly enforced — zero ceremony, maximum signal):\n\
-             1. Strict Single-Mandate & Anti-Archaeology Discipline (`<= 2` local reads MAX!): Execute ONLY this assigned Intent (`{}`). \
-                Spend AT MOST 2 turns reading local workspace files before firing live target probes — **NEVER run `ls`/`grep`/`python` archaeology loops across old `intents/*` folders or 10MB JSON dumps!** \
-                If you spot clues for out-of-mandate endpoints, append `[LEAD-FOR-PLANNER] <1-line clue>` to `RECON_STATE.md` (`mode=\"append\"`) and stay focused (NEVER propose statistical population census tasks!).\n\
+             1. Focused Mandate, Grounded Code/JS Architecture Modeling & Anti-Archaeology Discipline:\n\
+                - Execute ONLY this assigned Intent (`{}`) — NEVER run aimless `ls`/`grep` archaeology across old sibling `intents/*` folders or 10MB raw dumps.\n\
+                - When mapping surfaces (`Explore` / `ModuleMap`) or encountering unfamiliar frontend routing/gateways, act like a senior security researcher: follow the entry HTML embedded config/DataLayer -> entry JS `import` graph -> core API client/template wrapper & active business modules (cart/order/account/quota/auth) to uncover REAL endpoint URL assembly, HTTP methods, parameters, and CSRF/signing headers, then persist verified entities/operations/boundaries via `upsert_product_model` (citing non-AuthWall target `artifact_hashes`) BEFORE firing speculative probes (NEVER blind-guess generic `/dist/js/*.js` or `/api/{{id}}` paths!).\n\
+                - If you spot clues for out-of-mandate endpoints, pass them via `record_anomaly_lead` or `complete_intent(anomaly_leads=[...])` and stay focused (NEVER propose statistical population census tasks!).\n\
              2. Read-Only Probing vs Destructive Mutation Boundary:\n\
                 - Operator 'no insert / no harm' constraints forbid **destructive writes, record deletion, password resets, and account lockouts ONLY**.\n\
                 - **Minimal read-only data queries / exports (`pageSize=1` / `limit=1`) ARE REQUIRED** to verify GraphQL/API data exposure, field-level authz, and cross-account IDOR — NEVER self-censor into sending only malformed missing-parameter error packets!\n\
@@ -145,7 +146,7 @@ pub(super) fn legacy_worker_system_prompt(
                   `ThreadPoolExecutor` + Soft-404 deduplication! Switch strategy after 3 consecutive failures with the same params.\n\
              4. One-Proof-Per-Root-Cause & Zero Negative Findings:\n\
                 - Confirm a real live trigger vs SPA Soft-404 (`soft_404_hint`) or WAF block (`waf_warning`), then IMMEDIATELY submit confirmed defects (`critical`..`info`) via `propose_finding`.\n\
-                - **One reproducible sample proves the bug** — NEVER run tenant-wide population censuses! NEVER file non-vulnerabilities / enforced controls (`-negative`) via `propose_finding` (use `record_dead_end` or `RECON_STATE.md` `[OBSERVED]` notes instead).\n\
+                - **One reproducible sample proves the bug** — NEVER run tenant-wide population censuses! NEVER file non-vulnerabilities / enforced controls (`-negative`) via `propose_finding` (use `record_dead_end` or `complete_intent(takeaway=...)` instead).\n\
                 - Store any newly acquired login cookies/tokens via `save_auth_profile(role=..., header_name=..., header_value=...)` — NEVER overwrite `auth_profiles.json` with a custom dict!\n\
              5. Bundled Interactive Browser & JS Hooks (`mcp__chrome-hook__*`):\n\
                 - Launch isolated Chromium via `mcp__chrome-hook__browser_launch(start_url=\"...\")` (your private slot `{worker_id}`, proxy, and `crypto_log.js`/`xhr_log.js`/`fetch_log.js` hooks preload automatically). Drive UI via `browser_snapshot_actions` -> `browser_action`, dump live crypto keys/XHRs via `browser_eval(dump_hooks=true)`, and close when done.\n\

@@ -136,12 +136,16 @@ pub(super) async fn write_workspace_file(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let prog_id_opt = broker
-        .store()
-        .read_arc()
-        .ok()
-        .and_then(|s| s.program_id.clone());
+    let pre_ws_state = broker.store().read_arc().ok();
+    let is_shared_prog_isolated = pre_ws_state.as_ref().is_some_and(|s| {
+        s.policy.isolate_case_scope
+            && s.program_id.as_deref().is_some_and(|pid| {
+                !holmes_kernel::is_dedicated_isolated_program_id(pid, &s.case_id)
+            })
+    });
+    let prog_id_opt = pre_ws_state.and_then(|s| s.program_id.clone());
 
+    let mut newly_deleted_recon_tombstones = std::collections::BTreeSet::new();
     let meta = if req.append {
         broker.fs_append(
             ActorRole::Operator,
@@ -149,6 +153,28 @@ pub(super) async fn write_workspace_file(
             &norm_path,
             req.content.as_bytes(),
         )
+    } else if norm_path.eq_ignore_ascii_case("RECON_STATE.md") {
+        let shared_tombs = if is_shared_prog_isolated {
+            std::collections::BTreeSet::new()
+        } else {
+            prog_id_opt
+                .as_deref()
+                .and_then(|pid| state.program_store().read_shared_file(pid, "recon_tombstones.json"))
+                .map(|raw| holmes_kernel::parse_tombstones_json_or_lines(&raw))
+                .unwrap_or_default()
+        };
+        match broker.ingest_operator_recon_edit(
+            req.base_content.as_deref(),
+            &req.content,
+            req.replace,
+            &shared_tombs,
+        ) {
+            Ok((m, tombs)) => {
+                newly_deleted_recon_tombstones = tombs;
+                Ok(m)
+            }
+            Err(e) => Err(e),
+        }
     } else if norm_path.eq_ignore_ascii_case("auth_profiles.json")
         && let Some(role) = delete_role_clean
     {
@@ -171,11 +197,15 @@ pub(super) async fn write_workspace_file(
         let _ = crate::parse_auth_profiles_list(&req.content)
             .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
         let existing_case = broker.read_vault_auth_profiles_raw();
-        let existing_prog = prog_id_opt.as_deref().and_then(|pid| {
-            state
-                .program_store()
-                .read_shared_file(pid, "auth_profiles.json")
-        });
+        let existing_prog = if is_shared_prog_isolated {
+            None
+        } else {
+            prog_id_opt.as_deref().and_then(|pid| {
+                state
+                    .program_store()
+                    .read_shared_file(pid, "auth_profiles.json")
+            })
+        };
         let mut base_entries: Vec<Value> = Vec::new();
         for seed in [existing_prog.as_deref(), existing_case.as_deref()]
             .into_iter()
@@ -271,19 +301,6 @@ pub(super) async fn write_workspace_file(
         let normalized = serde_json::to_string_pretty(&parsed)
             .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
         broker.write_vault_auth_profiles(ActorRole::Operator, "operator", &normalized, true)
-    } else if norm_path.eq_ignore_ascii_case("RECON_STATE.md") && !req.replace {
-        let existing_case = broker.fs_read("RECON_STATE.md", None, None).ok();
-        let merged = crate::merge_recon_markdown_three_way(
-            req.base_content.as_deref(),
-            existing_case.as_deref(),
-            &req.content,
-        );
-        broker.fs_write(
-            ActorRole::Operator,
-            "operator",
-            "RECON_STATE.md",
-            merged.as_bytes(),
-        )
     } else {
         broker.fs_write(
             ActorRole::Operator,
@@ -312,6 +329,8 @@ pub(super) async fn write_workspace_file(
             broker.fs_read(canonical_shared, None, None).ok()
         };
         if let Some(pid) = st.program_id.as_deref()
+            && (!st.policy.isolate_case_scope
+                || holmes_kernel::is_dedicated_isolated_program_id(pid, &st.case_id))
             && let Some(latest_txt) = latest_shared_opt
         {
             let pstore = state.program_store();
@@ -323,16 +342,14 @@ pub(super) async fn write_workspace_file(
                 {
                     let _ = pstore.write_shared_file(pid, "auth_profiles.json", &cleaned_prog);
                 }
-                // Also remove the deleted role from sibling Cases in the same Program so `/api/overview`
-                // upward merge never resurrects it (#67.3, #95)!
+                // Also remove the deleted role from non-isolated sibling Cases in the same Program (#67.3, #95, A6)!
                 for (sib_id, sib_dir) in state.list_case_dirs() {
                     if sib_id == id {
                         continue;
                     }
-                    let is_sib = CaseStore::new(&sib_dir)
-                        .read_arc()
-                        .ok()
-                        .is_some_and(|s| s.program_id.as_deref() == Some(pid));
+                    let is_sib = CaseStore::new(&sib_dir).read_arc().ok().is_some_and(|s| {
+                        s.program_id.as_deref() == Some(pid) && !s.policy.isolate_case_scope
+                    });
                     if !is_sib {
                         continue;
                     }
@@ -355,49 +372,61 @@ pub(super) async fn write_workspace_file(
                     }
                 } else {
                     // Case-level RECON_STATE.md edits NEVER clobber sibling Cases' notes in Program-level
-                    // RECON_STATE.md, while propagating explicit line deletions (`#65, #66, #80.2`)!
+                    // RECON_STATE.md, while propagating explicit machine-ID & line tombstones (`#65, #66, #80.2, A7`)!
                     let deleted_lines = crate::compute_recon_deleted_lines(
                         req.base_content.as_deref(),
                         &req.content,
                     );
-                    if !deleted_lines.is_empty() {
+                    let mut all_shared_tombs = pstore
+                        .read_shared_file(pid, "recon_tombstones.json")
+                        .map(|raw| holmes_kernel::parse_tombstones_json_or_lines(&raw))
+                        .unwrap_or_default();
+                    for t in &newly_deleted_recon_tombstones {
+                        if all_shared_tombs.len() >= holmes_kernel::MAX_RECON_TOMBSTONES {
+                            break;
+                        }
+                        all_shared_tombs.insert(t.clone());
+                    }
+                    if !all_shared_tombs.is_empty() {
+                        let _ = pstore.write_shared_file(
+                            pid,
+                            "recon_tombstones.json",
+                            &holmes_kernel::serialize_tombstones_capped(&all_shared_tombs),
+                        );
+                    }
+                    if !newly_deleted_recon_tombstones.is_empty() || !deleted_lines.is_empty() {
                         for (sib_id, sib_dir) in state.list_case_dirs() {
                             if sib_id == id {
                                 continue;
                             }
-                            let is_sib = CaseStore::new(&sib_dir)
-                                .read_arc()
-                                .ok()
-                                .is_some_and(|s| s.program_id.as_deref() == Some(pid));
+                            let is_sib =
+                                CaseStore::new(&sib_dir).read_arc().ok().is_some_and(|s| {
+                                    s.program_id.as_deref() == Some(pid)
+                                        && !s.policy.isolate_case_scope
+                                });
                             if !is_sib {
                                 continue;
                             }
-                            if let Some(sib_broker) = state.ensure_live_broker(&sib_id).await
-                                && let Ok(cur_sib_recon) =
-                                    sib_broker.fs_read("RECON_STATE.md", None, None)
-                            {
-                                let next_sib = crate::apply_recon_line_deletions(
-                                    Some(&cur_sib_recon),
-                                    &deleted_lines,
+                            if let Some(sib_broker) = state.ensure_live_broker(&sib_id).await {
+                                let _ = sib_broker.apply_recon_tombstones_and_sync(
+                                    &newly_deleted_recon_tombstones,
                                 );
-                                if next_sib != cur_sib_recon {
-                                    let _ = sib_broker.fs_write(
-                                        ActorRole::Operator,
-                                        "operator",
-                                        "RECON_STATE.md",
-                                        next_sib.as_bytes(),
-                                    );
-                                }
                             }
                         }
                     }
+                    let clean_case_op =
+                        holmes_kernel::diff_operator_recon_edit(None, &latest_txt).0;
+                    let clean_base_op = req
+                        .base_content
+                        .as_deref()
+                        .map(|b| holmes_kernel::diff_operator_recon_edit(None, b).0);
                     let prev = pstore.read_shared_file(pid, "RECON_STATE.md");
                     let pruned_prog =
                         crate::apply_recon_line_deletions(prev.as_deref(), &deleted_lines);
                     crate::merge_recon_markdown_three_way(
-                        req.base_content.as_deref(),
+                        clean_base_op.as_deref(),
                         Some(&pruned_prog),
-                        &latest_txt,
+                        &clean_case_op,
                     )
                 };
                 let _ = pstore.write_shared_file(pid, canonical_shared, &to_sync);

@@ -84,11 +84,12 @@ pub(super) async fn relay_tls_only_tunnel<S: AsyncRead + AsyncWrite + Unpin>(
         let eid = exec_id.to_string();
         let tgt = format!("{host}:{port}");
         let preview = format!("CONNECT {host}:{port}");
+        let task_hint = crate::broker::current_active_attempt_id();
         let _ = tokio::task::spawn_blocking(move || {
             if !store.directory().join("events.jsonl").is_file() {
                 return;
             }
-            let rec = ExecutionRecord {
+            let mut rec = ExecutionRecord {
                 id: eid,
                 actor: ActorRole::Worker,
                 actor_id: "egress-proxy".into(),
@@ -108,7 +109,9 @@ pub(super) async fn relay_tls_only_tunnel<S: AsyncRead + AsyncWrite + Unpin>(
                 endpoint: None,
                 intel_usage: None,
                 denial_kind: Some(DenialKind::RiskGateDenied),
+                attempt_id: None,
             };
+            super::capture::stamp_proxy_execution_attempt_with_hint(&store, task_hint, &mut rec);
             if let Ok(updated) = store.record_execution(rec) {
                 let _ = events.send(RuntimeEvent::CaseUpdated {
                     case_id: updated.case_id.clone(),

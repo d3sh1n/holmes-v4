@@ -206,6 +206,21 @@ pub(crate) fn extract_event_record_view(entry: &LedgerEntry) -> EventRecordView 
                 format!("[{:?}] {}", note.kind, note.content),
             )
         }
+        Event::CognitionNotesBatchRecorded { notes } => {
+            for n in notes {
+                artifacts.extend(n.artifact_hashes.iter().cloned());
+            }
+            let first_id = notes
+                .first()
+                .map(|n| n.id.clone())
+                .unwrap_or_else(|| "notes-batch".into());
+            let first_target = notes.iter().find_map(|n| n.target.clone());
+            (
+                first_id,
+                first_target,
+                format!("Recorded batch of {} cognition note(s)", notes.len()),
+            )
+        }
         Event::GoalUpserted { goal } => (
             goal.id.clone(),
             goal.target.clone(),
@@ -375,17 +390,28 @@ pub(crate) fn extract_event_record_view(entry: &LedgerEntry) -> EventRecordView 
             status,
             body_len,
             note,
+            protocol_extractors,
+            evidence_hashes,
             ..
-        } => (
-            origin.clone(),
-            Some(origin.clone()),
-            format!(
-                "calibrated baseline HTTP {status} ({body_len}B){}",
-                note.as_deref()
-                    .map(|n| format!(": {n}"))
-                    .unwrap_or_default()
-            ),
-        ),
+        } => {
+            artifacts.extend(evidence_hashes.iter().cloned());
+            let summary = if *status == 0 && protocol_extractors.is_some() {
+                format!(
+                    "calibrated origin protocol extractors{}",
+                    note.as_deref()
+                        .map(|n| format!(": {n}"))
+                        .unwrap_or_default()
+                )
+            } else {
+                format!(
+                    "calibrated baseline HTTP {status} ({body_len}B){}",
+                    note.as_deref()
+                        .map(|n| format!(": {n}"))
+                        .unwrap_or_default()
+                )
+            };
+            (origin.clone(), Some(origin.clone()), summary)
+        }
         Event::RiskCoverageRecorded { entry: cov } => {
             artifacts.extend(cov.artifact_hashes.iter().cloned());
             (
@@ -532,6 +558,237 @@ pub(crate) fn extract_event_record_view(entry: &LedgerEntry) -> EventRecordView 
                 format!("calibrated code `{business_code}` -> {verdict:?} ({source:?})"),
             )
         }
+        Event::AttemptStarted { attempt } => (
+            attempt.id.clone(),
+            Some(attempt.intent_id.clone()),
+            format!(
+                "[{:?}] intent `{}` by {} ({})",
+                attempt.status, attempt.intent_id, attempt.worker_id, attempt.model_route
+            ),
+        ),
+        Event::AttemptFinished {
+            attempt_id,
+            outcome,
+            usage,
+            tool_call_count,
+            capsule_hash,
+        } => {
+            if let Some(ch) = capsule_hash {
+                artifacts.push(ch.clone());
+            }
+            (
+                attempt_id.clone(),
+                None,
+                format!(
+                    "[{:?}] tools={} tokens={}",
+                    outcome, tool_call_count, usage.total_tokens
+                ),
+            )
+        }
+        Event::EvidenceLinked { links } => {
+            artifacts.extend(links.iter().map(|l| l.artifact_hash.clone()));
+            let first_subj = links
+                .first()
+                .map(|l| l.subject.index_key())
+                .unwrap_or_default();
+            (
+                first_subj,
+                None,
+                format!("linked {} evidence relation(s)", links.len()),
+            )
+        }
+        Event::AttemptSettlementCommitted { commit } => {
+            if let Some(ref ch) = commit.capsule_hash {
+                artifacts.push(ch.clone());
+            }
+            artifacts.extend(commit.intent_after.evidence_artifact_hashes.iter().cloned());
+            for cov in &commit.risk_coverage {
+                artifacts.extend(cov.artifact_hashes.iter().cloned());
+            }
+            for (_, _, ev) in &commit.axes_evaluated {
+                artifacts.extend(ev.iter().cloned());
+            }
+            for de in &commit.dead_ends {
+                artifacts.extend(de.artifact_hashes.iter().cloned());
+            }
+            for lead in &commit.anomaly_leads {
+                artifacts.extend(lead.evidence_artifact_hashes.iter().cloned());
+            }
+            for note in &commit.recon_notes {
+                artifacts.extend(note.artifact_hashes.iter().cloned());
+            }
+            for link in &commit.evidence_links {
+                artifacts.push(link.artifact_hash.clone());
+            }
+            (
+                commit.attempt_id.clone(),
+                commit.intent_after.target.clone(),
+                format!(
+                    "settled intent `{}` -> {:?} (attempt {:?})",
+                    commit.intent_id, commit.intent_after.status, commit.attempt_outcome
+                ),
+            )
+        }
+        Event::OobCanaryRegistered { canary } => {
+            if let Some(ref dh) = canary.delivery_artifact_hash {
+                artifacts.push(dh.clone());
+            }
+            (
+                canary.token.clone(),
+                canary.target_surface.clone(),
+                format!("registered OOB canary `{}`", canary.token),
+            )
+        }
+        Event::OobCallbackHit { token, hit } => {
+            artifacts.push(hit.callback_artifact_hash.clone());
+            (
+                token.clone(),
+                None,
+                format!(
+                    "OOB callback hit `{}` via {} from {}",
+                    hit.hit_id, hit.protocol, hit.source_ip
+                ),
+            )
+        }
+        Event::WirePlanExecuted { execution } => {
+            artifacts.extend(execution.all_artifact_hashes());
+            (
+                execution.id.clone(),
+                execution
+                    .step_receipts
+                    .last()
+                    .map(|r| r.resolved_url.clone()),
+                format!(
+                    "wire plan `{}` ({}) -> {:?} ({} step receipts)",
+                    execution.plan_id,
+                    execution.id,
+                    execution.status,
+                    execution.step_receipts.len()
+                ),
+            )
+        }
+        Event::WirePlanCrystallized {
+            plan,
+            source_execution_ids,
+        } => (
+            plan.plan_id.clone(),
+            plan.steps.last().map(|s| s.request.url.clone()),
+            format!(
+                "crystallized wire plan `{}` ({} steps from {} executions)",
+                plan.plan_id,
+                plan.steps.len(),
+                source_execution_ids.len()
+            ),
+        ),
+        Event::DifferentialExperimentRecorded { record } => {
+            for h in [
+                record.baseline_artifact_hash.as_ref(),
+                record.perturbation_artifact_hash.as_ref(),
+                record.readback_artifact_hash.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                artifacts.push(h.clone());
+            }
+            (
+                record.id.clone(),
+                Some(record.experiment.baseline_arm.request.url.clone()),
+                format!(
+                    "differential experiment `{}` on `{}` -> {:?}: {}",
+                    record.id, record.experiment.hypothesis_id, record.verdict, record.summary
+                ),
+            )
+        }
+        Event::PendingMicroCriticUpserted { record } => {
+            artifacts.extend(record.evidence_artifact_hashes.iter().cloned());
+            (
+                record.id.clone(),
+                Some(record.intent_id.clone()),
+                format!(
+                    "micro-critic `{}` on intent `{}` -> {:?} (slot_released={})",
+                    record.id, record.intent_id, record.status, record.browser_slot_released
+                ),
+            )
+        }
+        Event::FindingPreflightRecorded {
+            finding_id,
+            receipt,
+        } => {
+            artifacts.extend(receipt.artifact_hashes.iter().cloned());
+            (
+                finding_id.clone(),
+                None,
+                format!("[preflight:{:?}] {}", receipt.outcome, receipt.summary),
+            )
+        }
+        Event::ParameterDataflowObserved {
+            execution_id,
+            resp_body_keys,
+            secret_refs,
+        } => (
+            execution_id.clone(),
+            None,
+            format!(
+                "dataflow observed ({} resp keys, {} secret refs)",
+                resp_body_keys.len(),
+                secret_refs.len()
+            ),
+        ),
+        Event::WorkflowStateGraphUpserted { graph } => (
+            graph.workflow_id.clone(),
+            None,
+            format!(
+                "workflow state graph `{}` ({} states, {} transitions, {} invariants)",
+                graph.workflow_id,
+                graph.states.len(),
+                graph.transitions.len(),
+                graph.invariants.len()
+            ),
+        ),
+        Event::WorkflowTransitionCoverageRecorded { entry } => (
+            entry.workflow_id.clone(),
+            None,
+            format!(
+                "workflow transition `{}` ({} via {} {}) [{:?}] -> {:?}",
+                entry.workflow_id,
+                entry.from_state,
+                entry.via_op.method,
+                entry.via_op.path_template,
+                entry.perturbation,
+                entry.status
+            ),
+        ),
+        Event::CapabilityContractBound {
+            primitive_id,
+            contract,
+        } => (
+            primitive_id.clone(),
+            None,
+            format!(
+                "capability contract bound to `{}` ({:?}, verified={})",
+                primitive_id, contract.family, contract.verified
+            ),
+        ),
+        Event::PrerequisiteSetBound {
+            subject_kind,
+            subject_id,
+            prerequisites,
+        } => (
+            subject_id.clone(),
+            None,
+            format!(
+                "prerequisites bound on {} `{}` ({} predicates)",
+                subject_kind,
+                subject_id,
+                prerequisites.all_of.len()
+            ),
+        ),
+        Event::CrossOriginTrustEdgeUpserted { edge_id, .. } => (
+            edge_id.clone(),
+            None,
+            format!("cross-origin trust edge `{edge_id}` upserted"),
+        ),
         Event::Unknown => (
             String::new(),
             None,

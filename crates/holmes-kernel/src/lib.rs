@@ -20,53 +20,83 @@
 //!      `Verifier` re-execution before any `Finding` can be `Verified` or
 //!      operator-`Signed`.
 
+pub mod attempt;
 mod cache;
+pub mod capability;
 pub mod cognition;
+pub mod dataflow;
 pub mod estate;
 pub mod events;
 pub mod evolution;
+pub mod experience_telemetry;
 pub mod mind_palace;
 pub mod model;
 pub mod program;
 pub mod projection;
+pub mod projection_sqlite;
+pub mod recon_memory;
 pub mod redact;
 pub mod state;
 pub mod store;
+pub mod wire_plan;
+pub mod workflow_state;
 
 #[cfg(test)]
 mod tests;
 
+pub use attempt::{
+    Attempt, AttemptOutcome, AttemptStatus, AttemptTokenUsage, AttributionConfidence,
+    CoverageEvidenceLevel, EvidenceLink, EvidenceRelation, EvidenceSubject,
+};
 pub use cache::{RevisionCallback, RevisionSubscription};
+pub use capability::{
+    CapabilityContract, CapabilityFamily, CapabilityMaterialRef, CapabilityPredicate,
+    CrossOriginTrustEdge, LegacyTokenCompatibilityContract, PrerequisiteSet, TargetScope,
+    origin_authorized_by_case_targets, validate_trust_edge_within_case_scope,
+};
 pub use cognition::{
     AnomalyLead, AnomalyLeadKind, BlockedEdge, CognitionNote, CognitiveBasis, DeadEnd, Gap,
     GapStatus, Goal, GoalStatus, Hypothesis, HypothesisStatus, ImplementationAssumption, Intent,
     IntentAffinity, IntentKind, IntentStatus, Invariant, NoteKind, OpaqueBlockerKind, Primitive,
     ProductModel, ProductModelEntry, ProductModelEntryKind, RequirementSource, SettlementVerdict,
-    StaleReference, SurfaceProfile, TacticalPhase, VersionedObject, VersionedObjectRef,
-    capability_matches, is_target_scoped_capability,
+    StaleReference, SurfaceProfile, System1IntentOrigin, TacticalPhase, VersionedObject,
+    VersionedObjectRef, capability_matches, is_target_scoped_capability,
+};
+pub use dataflow::{
+    DataflowEdge, JsonSchemaSkeleton, MAX_TYPED_DATAFLOW_SLICE_BYTES, ParameterDataflowGraph,
+    ParameterValueKind, SecretMaterialRef, TypedDataflowSlice, is_secret_or_ephemeral_param_name,
+    sanitize_non_sensitive_entity_preview,
 };
 pub use estate::{
     ESTATE_PRIOR_BANNER, EmbeddedEstateGraph, EstateEdgeKind, EstateEdgeRecord, EstateGraphStats,
     EstateGraphStore, EstateNodeKind, EstateNodeRecord, EstatePathHit, EstateScopeFilter,
     EstateSearchHit, EstateSubgraphView,
 };
-pub use events::{Event, LedgerEntry};
+pub use events::{AttemptSettlementCommit, Event, LedgerEntry};
 pub use evolution::{
-    DEFAULT_HTTP_BATCH_PREVIEW_BYTES, DEFAULT_MAX_MOUNTED_PLAYBOOKS, DEFAULT_MAX_TOOL_OUTPUT_CHARS,
-    EvolutionAuditEntry, EvolutionManifest, EvolutionSnapshot, EvolutionTuning,
+    AssetExperienceStats, AttemptLifecycleJoinedRecord, BASELINE_UNEXPOSED_ASSET_ID,
+    ChallengerGenerationSpec, DEFAULT_CHALLENGER_HOLDOUT_RATIO, DEFAULT_CHAMPION_GENERATION,
+    DEFAULT_DR_MATURITY_WINDOW_MS, DEFAULT_HTTP_BATCH_PREVIEW_BYTES, DEFAULT_MAX_MOUNTED_PLAYBOOKS,
+    DEFAULT_MAX_TOOL_OUTPUT_CHARS, DoublyRobustAssetEstimate, DoublyRobustEvaluationReport,
+    EXPERIENCE_TELEMETRY_FILENAME, EvolutionAuditEntry, EvolutionManifest, EvolutionSnapshot,
+    EvolutionTuning, ExperienceTelemetry, ExperienceTelemetryStore, ExperienceTelemetrySummary,
     GENESIS_EVOLUTION_AUDIT_HASH, GlobalOperatorLanguage, GlobalOperatorNomination,
-    GlobalOperatorSpec, MAX_HTTP_BATCH_PREVIEW_BYTES, MAX_MOUNTED_PLAYBOOKS,
-    MAX_OPERATOR_DESC_BYTES, MAX_OPERATOR_SCRIPT_BYTES, MAX_PLAYBOOK_BYTES, PlatformEvolutionStore,
-    TacticalPlaybookSpec, TuningOverrides, audit_global_operator_script, builtin_seed_playbooks,
+    GlobalOperatorSpec, MAX_EXPERIENCE_TELEMETRY_RING, MAX_HTTP_BATCH_PREVIEW_BYTES,
+    MAX_MOUNTED_PLAYBOOKS, MAX_OPERATOR_DESC_BYTES, MAX_OPERATOR_SCRIPT_BYTES, MAX_PLAYBOOK_BYTES,
+    MountedAssetExposure, PlatformEvolutionStore, SurfaceDifficultyStrata, TacticalPlaybookSpec,
+    TuningOverrides, audit_global_operator_script, builtin_seed_playbooks,
     compute_operators_digest, compute_plain_text_diff, compute_playbooks_digest,
-    escape_plain_text_for_review, format_enabled_global_operators_block,
-    is_readonly_operator_action_class, script_contains_mutating_or_dynamic_http,
-    select_playbooks_for_haystack, sort_playbooks, strip_ansi_and_control_chars,
-    valid_evolution_slug,
+    compute_single_playbook_digest, escape_plain_text_for_review,
+    estimate_doubly_robust_asset_utility, format_enabled_global_operators_block,
+    is_readonly_operator_action_class, join_attempt_lifecycle_records,
+    route_case_evolution_generation, script_contains_mutating_or_dynamic_http,
+    select_playbooks_for_haystack, select_playbooks_for_haystack_with_meta, sort_playbooks,
+    strip_ansi_and_control_chars, summarize_experience_telemetry, valid_evolution_slug,
+    valid_generation_id,
 };
 pub use mind_palace::{
-    EpisodicCard, MindPalaceEntry, MindPalaceHit, MindPalaceKind, MindPalaceSearchQuery,
-    MindPalaceSearchResult, MindPalaceStore,
+    EpisodicCard, MechanismTemplate, MindPalaceEntry, MindPalaceHit, MindPalaceKind,
+    MindPalaceSearchQuery, MindPalaceSearchResult, MindPalaceStore,
 };
 pub use model::{
     ActorRole, ApprovalDecision, ApprovalRequest, ApprovalStatus, ArtifactMeta, AssetConfidence,
@@ -75,23 +105,25 @@ pub use model::{
     ChatMessage, ChatRole, CrystallizedTool, DeferralKind, DeferredDirection, DenialKind, DenyRule,
     DiscoveredAsset, DomainFixture, DomainFixtureBag, EndpointCoverageNode, EndpointMethodCoverage,
     EndpointObservation, EndpointRoleOutcome, EndpointSignal, EndpointVectorCoverage,
-    EnvelopeVerdict, ExecutionRecord, ExecutionStatus, Finding, FindingClass, FindingCurationPatch,
-    FindingGranularity, FindingInstance, FindingSignoff, FindingStatus, FiveDimOperationKey,
-    HttpSequenceStep, ImportedTrafficSummary, InstanceVerificationStatus,
-    MAX_ACTIVE_FIXTURES_PER_ENTITY_ROLE, MAX_ENDPOINT_NODES, MAX_ENDPOINT_OBSERVATIONS_PER_EVENT,
-    MAX_FINDING_INSTANCES, MAX_IMPORTED_TRAFFIC_ENTRIES, MAX_INSTANCE_ARTIFACTS,
-    MAX_RISK_COVERAGE_ENTRIES, MAX_ROOT_CAUSE_KEY_BYTES, MissionMode, OperationPenetrationRecord,
-    OriginEnvelopeCalibration, OriginFaultSignature, OuterGateEquivalenceClass,
-    PARTIAL_COMPLETION_GATE_NOTE_ID, PendingChatHold, PenetrationDepth, RequiredAxis,
-    ResolvedObjectIdSlot, RiskActionClass, RiskCoverageEntry, RiskCoverageOutcome, RiskTier,
-    SandboxMode, SeverityCandidate, TargetSpec, UpstreamProxyAuthMode, UpstreamProxyConfig,
-    VerificationOutcome, VerificationReceipt, VerificationSpec, WebIntelPolicy, WebIntelUsage,
-    can_auto_append_to_primary, can_auto_append_to_primary_in_state, canonical_origin_dedup_key,
-    compute_request_shape_hash, default_intel_fetch_allowed_hosts, default_osint_allowed_hosts,
-    derive_physical_required_axes, derive_required_axes, derive_suggested_axes,
-    endpoint_path_template, endpoint_vector, expand_cidr_or_ip_range_spec, expand_target_specs,
-    extract_finding_origins, extract_single_finding_origin, extract_target_web_origins,
-    finding_classes_compatible_for_consolidation, graphql_root_field,
+    EnvelopeVerdict, ExecutionRecord, ExecutionStatus, Finding, FindingClaimKind, FindingClass,
+    FindingCurationPatch, FindingGranularity, FindingInstance, FindingSignoff, FindingStatus,
+    FiveDimOperationKey, HttpRaceMode, HttpSequenceStep, ImportedTrafficSummary,
+    InstanceVerificationStatus, MAX_ACTIVE_FIXTURES_PER_ENTITY_ROLE, MAX_ENDPOINT_NODES,
+    MAX_ENDPOINT_OBSERVATIONS_PER_EVENT, MAX_FINDING_INSTANCES, MAX_IMPORTED_TRAFFIC_ENTRIES,
+    MAX_INSTANCE_ARTIFACTS, MAX_OPERATION_VECTORS_PER_METHOD, MAX_RISK_COVERAGE_ENTRIES,
+    MAX_ROOT_CAUSE_KEY_BYTES, MissionMode, OPERATION_VECTOR_OVERFLOW_KEY, OobCanaryRecord,
+    OobDaemonCapability, OobHitSummary, OperationExtractorRule, OperationPenetrationRecord,
+    OriginEnvelopeCalibration, OriginFaultSignature, OriginProtocolExtractors,
+    OuterGateEquivalenceClass, PARTIAL_COMPLETION_GATE_NOTE_ID, PendingChatHold, PenetrationDepth,
+    RequiredAxis, ResolvedObjectIdSlot, RiskActionClass, RiskCoverageEntry, RiskCoverageOutcome,
+    RiskTier, SandboxMode, SeverityCandidate, TargetSpec, UpstreamProxyAuthMode,
+    UpstreamProxyConfig, VerificationOutcome, VerificationReceipt, VerificationSpec,
+    WebIntelPolicy, WebIntelUsage, can_auto_append_to_primary, can_auto_append_to_primary_in_state,
+    canonical_origin_dedup_key, compute_request_shape_hash, default_intel_fetch_allowed_hosts,
+    default_osint_allowed_hosts, derive_physical_required_axes, derive_required_axes,
+    derive_suggested_axes, endpoint_path_template, endpoint_vector, expand_cidr_or_ip_range_spec,
+    expand_target_specs, extract_finding_origins, extract_single_finding_origin,
+    extract_target_web_origins, finding_classes_compatible_for_consolidation, graphql_root_field,
     hosts_belong_to_same_app_family, ipv4_range_to_minimal_cidrs, ipv6_range_to_minimal_cidrs,
     is_broad_root_ban_prefix, is_non_concrete_origin_target, is_self_scoped_operation,
     is_static_asset_path, is_synthetic_role, is_weak_structural_bac_needle,
@@ -100,17 +132,24 @@ pub use model::{
     normalize_web_origin_url, resolve_url_object_id_slot, rewrite_url_object_id,
     sanitize_sequence_template_url, sentinel_matches_id_shape,
     substitute_fallback_random_sentinel_url, synthesize_sentinel_for_id,
-    upsert_target_deduping_origin, validate_root_cause_key, wildcard_matches,
+    upsert_target_deduping_origin, url_has_explicit_non_empty_path, valid_oob_token,
+    validate_bounded_json_pointer, validate_root_cause_key, wildcard_matches,
 };
 pub use program::{
-    AssetProgram, AssetProgramOverview, AssetProgramStore, derive_program_seed_from_case,
-    sanitize_slug,
+    AssetProgram, AssetProgramOverview, AssetProgramStore, DEDICATED_ISOLATED_PROGRAM_PREFIX,
+    derive_isolated_program_id, derive_program_seed_from_case, is_dedicated_isolated_program_id,
+    is_dedicated_isolated_program_prefix, sanitize_slug,
 };
 pub use projection::{
     AnchorView, AttackGraphEdge, AttackGraphNode, AttackGraphView, BlackboardView,
     CaseCompletionAudit, CaseOverview, CompletionAudit, EndpointCoverageFilter,
     EndpointCoverageView, EventQuery, EventQueryPage, EventRecordView, ScopedContextLens,
 };
+pub use projection_sqlite::{
+    PROJECTION_SQLITE_FILENAME, PROJECTION_SQLITE_SCHEMA_VERSION, ProjectionFindingsSummary,
+    ProjectionSqliteCounts, ProjectionSqliteIndex, ProjectionSyncStats,
+};
+pub use recon_memory::*;
 pub use redact::{
     extract_auth_profiles_secret_literals, harvest_case_vault_secret_literals,
     is_sensitive_header_name, is_sensitive_json_key_name, json_secret_kv_regex,
@@ -118,8 +157,25 @@ pub use redact::{
     redact_inline_credentials_in_text, redact_secrets_in_text, redact_with_extra_secrets,
     scrub_extra_secrets, scrub_extra_secrets_in_value,
 };
-pub use state::CaseState;
+pub use state::{CaseState, clamp_campaign_role_intent_priority};
 pub use store::CaseStore;
+pub use wire_plan::{
+    AttemptWireReceipt, DifferentialExperiment, DifferentialExperimentRecord, ExperimentVerdict,
+    MAX_WIRE_PLAN_STEPS, MicroCriticStatus, OpenSeamSpec, PendingMicroCritic, PerturbationDelta,
+    ReadbackVerificationArm, StepAssertion, StepGuard, TerminalCohortSpec, WireExtractor,
+    WirePlanExecution, WirePlanExecutionStatus, WirePlanSpec, WirePlanStep, WirePlanStepReceipt,
+    WireRequestTemplate, extract_cookie_from_headers, extract_header_value_case_insensitive,
+    extract_html_csrf_token,
+};
+pub use workflow_state::{
+    CompareOp, CrossEndpointInvariant, EntityLifecycleNode, MAX_OBSERVED_ENTITY_STATE_SNAPSHOTS,
+    MAX_WORKFLOW_STATE_GRAPHS, MAX_WORKFLOW_TRANSITION_COVERAGE_ENTRIES,
+    ObservedEntityStateSnapshot, TransitionCoverageStatus, TransitionPerturbationClass,
+    WorkflowEntityStateKey, WorkflowStateGraph, WorkflowTransitionCoverageEntry,
+    WorkflowTransitionEdge, infer_entity_family_from_path, is_workflow_handle_param_name,
+    op_matches_observation, path_has_lifecycle_transition_verb,
+    should_activate_tier1_workflow_graph,
+};
 
 /// Maximum size of a single content-addressed artifact (16 MiB).
 pub const MAX_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;

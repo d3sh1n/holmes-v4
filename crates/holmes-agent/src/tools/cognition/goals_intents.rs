@@ -1,8 +1,7 @@
 use super::coverage_view::{check_closed_surface_intent_guard, normalize_risk_area};
 use super::hygiene::{
     detect_retest_promote_churn_intent, detect_semantic_duplicate_intent,
-    find_coalescable_active_intent, is_census_or_sweep_intent, is_prohibited_captcha_solver_text,
-    zero_touch_seed_prune_violation,
+    find_coalescable_active_intent, is_census_or_sweep_intent, zero_touch_seed_prune_violation,
 };
 use super::settlement::candidate_surface_keys_for_intent;
 use crate::tools::policy_intel::{
@@ -249,6 +248,23 @@ impl ToolExecutor {
                     Some(raw_ra) => Some(normalize_risk_area(&raw_ra)?),
                     None => existing.as_ref().and_then(|e| e.risk_area.clone()),
                 };
+                if status == IntentStatus::Merged {
+                    let valid_non_pruned_merge = merged_into.as_deref().is_some_and(|mid| {
+                        let mid_trim = mid.trim();
+                        !mid_trim.is_empty()
+                            && mid_trim != intent_id
+                            && cur_state_opt
+                                .as_ref()
+                                .and_then(|st| st.intents.get(mid_trim))
+                                .is_some_and(|t| t.status != IntentStatus::Pruned)
+                    });
+                    if !valid_non_pruned_merge {
+                        return Err(
+                            "status='merged' requires a non-empty `merged_into` referencing an existing non-self, non-Pruned intent on the blackboard"
+                                .into(),
+                        );
+                    }
+                }
                 if self.ablation.falsification_gate {
                     if ctx.actor != ActorRole::Runtime
                         && (matches!(
@@ -364,7 +380,9 @@ impl ToolExecutor {
                     .filter(|d| !d.is_empty());
                 if status == IntentStatus::Open {
                     if text_mutated
-                        && is_prohibited_captcha_solver_text(&format!("{title} {description}"))
+                        && super::hygiene::contains_hard_captcha_solver_library(&format!(
+                            "{title} {description}"
+                        ))
                     {
                         return Err(self.reject_prohibited_captcha_solver(
                             ctx,
@@ -679,37 +697,92 @@ impl ToolExecutor {
                     .map(|n| n as i32)
                     .or_else(|| existing.as_ref().map(|e| e.priority))
                     .unwrap_or(50);
-                // Operator / Lead P0 Preemption (`R3.6`): intents dispatched by `Lead` on behalf of
-                // the Operator jump straight to the front of the Swarm queue (`>= 400`), and non-Operator
-                // actors (`Strategist`) can NEVER demote an existing `>= 400` Lead/Operator intent!
-                let existing_p0_floor = existing
+                // Strict Operator P0 Preemption (`v4.2.3` `P1.5`): ONLY direct `Operator`-created
+                // intents reside in Band 0 (`260..=300`), and non-Operator callers (`Lead` /
+                // `Strategist` / `Worker`) are uniformly clamped into Band 3 (`120..=160`) or
+                // Band 4 (`80..=115`) via `clamp_campaign_intent_priority`.
+                let existing_op_floor = existing
                     .as_ref()
-                    .filter(|e| e.priority >= 400 && ctx.actor != ActorRole::Operator)
+                    .filter(|e| {
+                        ctx.actor != ActorRole::Operator
+                            && (e.created_by_role == Some(ActorRole::Operator)
+                                || (e.created_by_role.is_none() && e.priority >= 260))
+                    })
                     .map(|e| e.priority);
-                let effective_prio = if let Some(floor) = existing_p0_floor {
-                    raw_prio.max(floor)
-                } else if ctx.actor == ActorRole::Lead
-                    && matches!(status, IntentStatus::Open | IntentStatus::Claimed)
-                {
-                    raw_prio.max(400)
-                } else if self.ablation.tactical_priority && ctx.actor == ActorRole::Strategist {
-                    let is_op_or_lead_goal = goal_id.as_deref().is_some_and(|gid| {
-                        cur_state_opt
-                            .as_ref()
-                            .is_some_and(|st| st.is_operator_or_lead_goal(gid))
-                    });
-                    if is_op_or_lead_goal {
-                        raw_prio
-                    } else {
-                        raw_prio.clamp(40, 110)
+                let mut kind = kind;
+                let mut clamped_ungrounded_attack = false;
+                let resolved_ev_hashes = if args.get("evidence_artifact_hashes").is_some() {
+                    let raw_ev = opt_str_set(&args, "evidence_artifact_hashes");
+                    match cur_state_opt.as_deref() {
+                        Some(st) => resolve_artifact_hashes(st, raw_ev),
+                        None => raw_ev,
                     }
                 } else {
-                    raw_prio
+                    existing
+                        .as_ref()
+                        .map(|e| e.evidence_artifact_hashes.clone())
+                        .unwrap_or_default()
                 };
-                let effective_prio = if !matches!(ctx.actor, ActorRole::Operator | ActorRole::Lead)
-                    && existing_p0_floor.is_none()
-                    && is_census_or_sweep_intent(&intent_id, &title, &description)
+                if ctx.actor != ActorRole::Operator
+                    && existing_op_floor.is_none()
+                    && matches!(
+                        kind,
+                        IntentKind::DeepDive
+                            | IntentKind::DeepStrike
+                            | IntentKind::Chain
+                            | IntentKind::ProbeSynthesis
+                    )
+                    && let Some(ref st) = cur_state_opt
+                    && let Some(norm_orig) =
+                        st.resolve_target_in_scope_web_origin(resolved_target.as_deref())
+                    && st.is_target_surface_starved(resolved_target.as_deref())
                 {
+                    let has_mission_recon_or_wire_context = st.intents.values().any(|i| {
+                        matches!(
+                            i.system1_origin,
+                            Some(
+                                holmes_kernel::System1IntentOrigin::Tier0SeedRecon
+                                    | holmes_kernel::System1IntentOrigin::EpochSurfaceRecon
+                            )
+                        )
+                    }) || st
+                        .obs_by_artifact
+                        .values()
+                        .any(|o| o.origin.eq_ignore_ascii_case(&norm_orig))
+                        || st
+                            .endpoints
+                            .values()
+                            .any(|n| n.origins.iter().any(|o| o.eq_ignore_ascii_case(&norm_orig)));
+                    if has_mission_recon_or_wire_context
+                        && !intent_has_grounded_route_or_evidence_on_origin(
+                            store,
+                            st,
+                            &norm_orig,
+                            resolved_target.as_deref(),
+                            &title,
+                            &description,
+                            &resolved_ev_hashes,
+                        )
+                    {
+                        kind = IntentKind::ModuleMap;
+                        clamped_ungrounded_attack = true;
+                    }
+                }
+                let effective_prio = if let Some(floor) = existing_op_floor {
+                    raw_prio.max(floor)
+                } else if ctx.actor == ActorRole::Operator {
+                    holmes_kernel::clamp_campaign_role_intent_priority(
+                        ctx.actor,
+                        kind,
+                        raw_prio.max(260),
+                    )
+                } else {
+                    holmes_kernel::clamp_campaign_role_intent_priority(ctx.actor, kind, raw_prio)
+                };
+                let is_census = ctx.actor != ActorRole::Operator
+                    && existing_op_floor.is_none()
+                    && is_census_or_sweep_intent(kind, &intent_id, &title, &description);
+                let mut effective_prio = if is_census {
                     effective_prio.min(25)
                 } else {
                     effective_prio
@@ -741,18 +814,6 @@ impl ToolExecutor {
                     spilled_brief_path = Some(brief_rel);
                     spilled_brief_hash = Some(meta.hash);
                 }
-                let resolved_ev_hashes = if args.get("evidence_artifact_hashes").is_some() {
-                    let raw_ev = opt_str_set(&args, "evidence_artifact_hashes");
-                    match cur_state_opt.as_deref() {
-                        Some(st) => resolve_artifact_hashes(st, raw_ev),
-                        None => raw_ev,
-                    }
-                } else {
-                    existing
-                        .as_ref()
-                        .map(|e| e.evidence_artifact_hashes.clone())
-                        .unwrap_or_default()
-                };
                 let mut intent = Intent {
                     id: intent_id,
                     title,
@@ -830,6 +891,7 @@ impl ToolExecutor {
                         .and_then(|e| e.lineage_capsule_hash.clone()),
                     evidence_artifact_hashes: resolved_ev_hashes,
                     attempt_count: existing.as_ref().map(|e| e.attempt_count).unwrap_or(0),
+                    panic_count: existing.as_ref().map(|e| e.panic_count).unwrap_or(0),
                     escalation_tier: args
                         .get("escalation_tier")
                         .and_then(Value::as_u64)
@@ -866,20 +928,291 @@ impl ToolExecutor {
                         .and_then(Value::as_bool)
                         .or_else(|| existing.as_ref().map(|e| e.mutates_shared_session))
                         .unwrap_or(false),
+                    created_by_role: existing
+                        .as_ref()
+                        .and_then(|e| e.created_by_role)
+                        .or(Some(ctx.actor)),
+                    // `v4.2.3` `P1.5` (`ZCode` Round-3 Item #1): ALL tool-driven intent creations
+                    // force `system1_origin = None` regardless of `ctx.actor`.
+                    system1_origin: existing.as_ref().and_then(|e| e.system1_origin),
+                    prerequisite_plan_id: opt_str(&args, "prerequisite_plan_id").or_else(|| {
+                        existing
+                            .as_ref()
+                            .and_then(|e| e.prerequisite_plan_id.clone())
+                    }),
+                    prerequisites: args
+                        .get("prerequisites")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .or_else(|| existing.as_ref().map(|e| e.prerequisites.clone()))
+                        .unwrap_or_default(),
+                    active_attempt_id: None,
                 };
                 if let Some(ref st) = cur_state_opt {
                     intent.tactical_phase = st.derive_tactical_phase(&intent);
+                    if existing_op_floor.is_none() && !is_census {
+                        intent.priority = raw_prio;
+                        intent.priority = st.clamp_campaign_intent_priority(ctx.actor, &intent);
+                        effective_prio = intent.priority;
+                    }
                 }
-                let state = store
-                    .upsert_intent(ctx.actor, &ctx.actor_id, intent)
+                let explicit_lead_ids = opt_str_set(&args, "resolves_anomaly_lead_ids");
+                let mut state = store
+                    .upsert_intent(ctx.actor, &ctx.actor_id, intent.clone())
                     .map_err(|e| e.to_string())?;
+                let linked_anomaly_lead_ids = link_anomaly_leads_for_upserted_intent(
+                    store,
+                    ctx,
+                    &mut state,
+                    &intent,
+                    &explicit_lead_ids,
+                );
                 let mut out_obj =
                     json!({ "revision": state.revision, "effective_priority": effective_prio });
+                if !linked_anomaly_lead_ids.is_empty() {
+                    out_obj["linked_anomaly_lead_ids"] = json!(linked_anomaly_lead_ids);
+                }
+                if clamped_ungrounded_attack {
+                    out_obj["clamped_ungrounded_attack_to_module_map"] = Value::Bool(true);
+                    out_obj["clamp_note"] = Value::String(
+                        "Target WebOrigin is still surface-starved (< 3 substantive business operations) and this intent cited neither an observed ledger route nor substantive target-sourced evidence; clamped to `module_map` so surface reconnaissance runs before speculative exploitation.".into()
+                    );
+                }
                 if let Some(p) = spilled_brief_path {
                     out_obj["spilled_brief_path"] = Value::String(p);
                 }
                 if let Some(h) = spilled_brief_hash {
                     out_obj["spilled_brief_artifact_hash"] = Value::String(h);
+                }
+                Ok((out_obj, None))
+            }
+
+            "govern_existing_intent" => {
+                if !matches!(
+                    ctx.actor,
+                    ActorRole::Strategist
+                        | ActorRole::Lead
+                        | ActorRole::Operator
+                        | ActorRole::Runtime
+                ) {
+                    return Err(
+                        "only Strategist, Lead, or Operator may invoke `govern_existing_intent`"
+                            .into(),
+                    );
+                }
+                let intent_id = req_str(&args, "id")?;
+                let cur_state = store.read_arc().map_err(|e| e.to_string())?;
+                let Some(ex) = cur_state.intents.get(&intent_id).cloned() else {
+                    return Err(format!(
+                        "`govern_existing_intent` only updates existing intents on the blackboard (`remaining_new_intent_slots == 0`); intent '{intent_id}' does not exist"
+                    ));
+                };
+                let explicit_status = match args.get("status") {
+                    Some(v) if !v.is_null() => Some(
+                        serde_json::from_value::<IntentStatus>(v.clone()).map_err(|e| {
+                            format!(
+                                "invalid `status` ({e}); allowed: open, parked, hold_deferred, pruned, merged"
+                            )
+                        })?,
+                    ),
+                    _ => None,
+                };
+                if matches!(
+                    explicit_status,
+                    Some(IntentStatus::Completed | IntentStatus::Exhausted | IntentStatus::Claimed)
+                ) {
+                    return Err(
+                        "`govern_existing_intent` cannot set `completed`, `exhausted`, or `claimed`; allowed statuses: open, parked, hold_deferred, pruned, merged"
+                            .into(),
+                    );
+                }
+                let mut status = explicit_status.unwrap_or(ex.status);
+                if matches!(
+                    ex.status,
+                    IntentStatus::Completed | IntentStatus::Pruned | IntentStatus::Merged
+                ) && status == IntentStatus::Open
+                    && ctx.actor == ActorRole::Strategist
+                {
+                    return Err(format!(
+                        "Strategist cannot reopen terminal {:?} intent '{}' back to Open",
+                        ex.status, ex.id
+                    ));
+                }
+                let merged_into = opt_str(&args, "merged_into")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| ex.merged_into.clone());
+                let prune_reason = opt_str(&args, "prune_reason")
+                    .or_else(|| opt_str(&args, "reason"))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| ex.prune_reason.clone());
+                if status == IntentStatus::Merged {
+                    let Some(ref mid) = merged_into else {
+                        return Err(
+                            "`govern_existing_intent` with status='merged' requires a non-empty `merged_into` intent ID"
+                                .into(),
+                        );
+                    };
+                    if mid == &intent_id {
+                        return Err(
+                            "`govern_existing_intent` cannot merge an intent into itself (`merged_into == id`)"
+                                .into(),
+                        );
+                    }
+                    let Some(target_int) = cur_state.intents.get(mid) else {
+                        return Err(format!(
+                            "`merged_into` target intent '{mid}' does not exist on the blackboard"
+                        ));
+                    };
+                    if target_int.status == IntentStatus::Pruned {
+                        return Err(format!(
+                            "`merged_into` target intent '{mid}' is Pruned and cannot receive merged work"
+                        ));
+                    }
+                    if self.ablation.falsification_gate
+                        && !matches!(
+                            target_int.status,
+                            IntentStatus::Open | IntentStatus::Claimed
+                        )
+                    {
+                        return Err(format!(
+                            "falsification_gate requires `merged_into` target intent '{mid}' to be `Open` or `Claimed` (found {:?})",
+                            target_int.status
+                        ));
+                    }
+                }
+                if status == IntentStatus::Pruned {
+                    if prune_reason
+                        .as_deref()
+                        .is_none_or(|pr| pr.trim().is_empty())
+                    {
+                        return Err(
+                            "`govern_existing_intent` requires a non-empty `prune_reason` when setting status='pruned'"
+                                .into(),
+                        );
+                    }
+                    if ctx.actor == ActorRole::Strategist {
+                        if ex.status != IntentStatus::Open {
+                            return Err(format!(
+                                "Strategist may only prune `Open` intents (intent '{}' has status {:?})",
+                                ex.id, ex.status
+                            ));
+                        }
+                        if ex.attempt_count > 0 {
+                            return Err(format!(
+                                "Strategist may only prune unattempted intents (`attempt_count == 0`); intent '{}' has attempt_count={}",
+                                ex.id, ex.attempt_count
+                            ));
+                        }
+                        if ex.id.starts_with("int-seed-")
+                            || ex.id.starts_with("int-origin-baseline-")
+                        {
+                            return Err(format!("Strategist cannot prune seed intent '{}'", ex.id));
+                        }
+                        if cur_state.is_p0_command_or_verified_goal(&ex) {
+                            return Err(format!(
+                                "Strategist cannot prune Operator/Lead P0 intent '{}'",
+                                ex.id
+                            ));
+                        }
+                    } else if ctx.actor != ActorRole::Operator
+                        && let Some(refuse_msg) = zero_touch_seed_prune_violation(
+                            &cur_state,
+                            &ex,
+                            &ex.title,
+                            &ex.description,
+                            ex.target.as_deref(),
+                        )
+                    {
+                        return Err(refuse_msg);
+                    }
+                }
+                if ex.status == IntentStatus::Claimed
+                    && ex.claimed_by.as_deref() != Some(ctx.actor_id.as_str())
+                    && ex.lease_expires_at_ms.unwrap_or(0) > now_ms()
+                    && ctx.actor != ActorRole::Operator
+                {
+                    if status == IntentStatus::Open {
+                        status = IntentStatus::Claimed;
+                    } else if !matches!(
+                        status,
+                        IntentStatus::Claimed | IntentStatus::Pruned | IntentStatus::Merged
+                    ) {
+                        return Err(format!(
+                            "intent '{intent_id}' is actively claimed by '{}' — cannot revoke active lease via `govern_existing_intent`",
+                            ex.claimed_by.as_deref().unwrap_or("worker")
+                        ));
+                    }
+                }
+                let (claimed_by, lease_expires_at_ms) = if status == IntentStatus::Claimed {
+                    (ex.claimed_by.clone(), ex.lease_expires_at_ms)
+                } else {
+                    (None, None)
+                };
+                let raw_prio = args
+                    .get("priority")
+                    .and_then(Value::as_i64)
+                    .map(|n| n as i32)
+                    .unwrap_or(ex.priority);
+                let existing_op_floor = (ctx.actor != ActorRole::Operator
+                    && (ex.created_by_role == Some(ActorRole::Operator)
+                        || (ex.created_by_role.is_none() && ex.priority >= 260)))
+                    .then_some(ex.priority);
+                let mut updated = ex.clone();
+                updated.status = status;
+                updated.claimed_by = claimed_by;
+                updated.lease_expires_at_ms = lease_expires_at_ms;
+                updated.merged_into = merged_into;
+                updated.prune_reason = prune_reason;
+                if status == IntentStatus::HoldDeferred {
+                    updated.hold_reason = opt_str(&args, "hold_reason")
+                        .map(|s| clip_utf8_bytes(s.trim(), 480))
+                        .filter(|s| !s.is_empty())
+                        .or(ex.hold_reason.clone());
+                } else {
+                    updated.deferred_by_focus = false;
+                    updated.hold_reason = None;
+                }
+                if args.get("depends_on_intent_ids").is_some() {
+                    updated.depends_on_intent_ids = opt_str_set(&args, "depends_on_intent_ids");
+                }
+                if let Some(esc) = args.get("escalation_tier").and_then(Value::as_u64) {
+                    updated.escalation_tier = esc.min(2) as u8;
+                }
+                updated.priority = if let Some(floor) = existing_op_floor {
+                    raw_prio.max(floor)
+                } else {
+                    cur_state.clamp_campaign_intent_priority(
+                        ctx.actor,
+                        &Intent {
+                            priority: raw_prio,
+                            ..updated.clone()
+                        },
+                    )
+                };
+                let effective_prio = updated.priority;
+                let explicit_lead_ids = opt_str_set(&args, "resolves_anomaly_lead_ids");
+                let mut state = store
+                    .upsert_intent(ctx.actor, &ctx.actor_id, updated.clone())
+                    .map_err(|e| e.to_string())?;
+                let linked_anomaly_lead_ids = link_anomaly_leads_for_upserted_intent(
+                    store,
+                    ctx,
+                    &mut state,
+                    &updated,
+                    &explicit_lead_ids,
+                );
+                let mut out_obj = json!({
+                    "revision": state.revision,
+                    "governed_intent_id": updated.id,
+                    "status": updated.status,
+                    "effective_priority": effective_prio,
+                });
+                if let Some(ref mid) = updated.merged_into {
+                    out_obj["merged_into"] = Value::String(mid.clone());
+                }
+                if !linked_anomaly_lead_ids.is_empty() {
+                    out_obj["linked_anomaly_lead_ids"] = json!(linked_anomaly_lead_ids);
                 }
                 Ok((out_obj, None))
             }
@@ -1202,4 +1535,229 @@ pub(super) fn synthesize_intent_title(intent_id: &str, description: Option<&str>
     } else {
         clean
     }
+}
+
+fn intent_has_grounded_route_or_evidence_on_origin(
+    store: &holmes_kernel::CaseStore,
+    state: &holmes_kernel::CaseState,
+    norm_orig: &str,
+    target: Option<&str>,
+    title: &str,
+    description: &str,
+    resolved_ev_hashes: &BTreeSet<String>,
+) -> bool {
+    if resolved_ev_hashes.iter().any(|h| {
+        super::blackboard::is_target_sourced_substantive_evidence(
+            store,
+            state,
+            h,
+            holmes_kernel::ProductModelEntryKind::Operation,
+        )
+    }) {
+        return true;
+    }
+
+    let mut candidate_templates: BTreeSet<String> = BTreeSet::new();
+    let mut collect_paths_from = |text: &str| {
+        for raw_tok in text.split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '|' | ',' | ';' | '(' | ')' | '[' | ']' | '\'' | '"' | '`' | '<' | '>'
+                )
+        }) {
+            let tok = raw_tok.trim_end_matches(['.', ',', ':', '!', '?']);
+            let path_opt = if tok.starts_with("http://") || tok.starts_with("https://") {
+                tok.find("://")
+                    .and_then(|idx| tok[idx + 3..].find('/').map(|p| &tok[idx + 3 + p..]))
+            } else if tok.starts_with('/') && !tok.starts_with("//") {
+                Some(tok)
+            } else {
+                None
+            };
+            if let Some(p) = path_opt {
+                let path_only = p
+                    .split(['?', '#'])
+                    .next()
+                    .unwrap_or(p)
+                    .trim_end_matches('/');
+                if path_only.len() > 1 {
+                    candidate_templates.insert(
+                        holmes_kernel::endpoint_path_template(path_only).to_ascii_lowercase(),
+                    );
+                }
+            }
+        }
+    };
+    if let Some(t) = target {
+        collect_paths_from(t);
+    }
+    collect_paths_from(title);
+    collect_paths_from(description);
+
+    if candidate_templates.is_empty() {
+        return false;
+    }
+
+    let known_on_ledger = state.endpoints.values().any(|node| {
+        let on_orig = node.origins.iter().any(|o| {
+            holmes_kernel::normalize_web_origin_url(o)
+                .unwrap_or_else(|| o.trim_end_matches('/').to_string())
+                .eq_ignore_ascii_case(norm_orig)
+        });
+        on_orig
+            && node.path_template != "/"
+            && candidate_templates.contains(&node.path_template.to_ascii_lowercase())
+    });
+    if known_on_ledger {
+        return true;
+    }
+
+    state.obs_by_artifact.values().any(|obs| {
+        obs.origin.eq_ignore_ascii_case(norm_orig)
+            && obs.path_template != "/"
+            && candidate_templates.contains(&obs.path_template.to_ascii_lowercase())
+    })
+}
+
+fn extract_origin_and_templates_from_text(text: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut origins = BTreeSet::new();
+    let mut templates = BTreeSet::new();
+    for o in holmes_kernel::extract_target_web_origins(text) {
+        origins.insert(o.to_ascii_lowercase());
+    }
+    for tok in text.split_whitespace() {
+        let clean = tok.trim_matches(|c: char| {
+            matches!(
+                c,
+                '`' | '\'' | '"' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';'
+            )
+        });
+        let lc = clean.to_ascii_lowercase();
+        if lc.starts_with("http://") || lc.starts_with("https://") {
+            let after_scheme = clean
+                .find("://")
+                .map(|idx| &clean[idx + 3..])
+                .unwrap_or(clean);
+            let raw_path = match after_scheme.find('/') {
+                Some(slash) => after_scheme[slash..]
+                    .split(['?', '#'])
+                    .next()
+                    .unwrap_or("/"),
+                None => "",
+            };
+            if !raw_path.is_empty() && raw_path != "/" {
+                templates
+                    .insert(holmes_kernel::endpoint_path_template(raw_path).to_ascii_lowercase());
+            }
+        } else if clean.starts_with('/') && clean.len() > 1 {
+            let path_only = clean.split(['?', '#']).next().unwrap_or(clean);
+            if path_only.len() > 1 {
+                templates
+                    .insert(holmes_kernel::endpoint_path_template(path_only).to_ascii_lowercase());
+            }
+        }
+    }
+    (origins, templates)
+}
+
+fn intent_target_matches_lead_surface(intent: &Intent, lead_surface_key: &str) -> bool {
+    let (lead_origins, lead_templates) = extract_origin_and_templates_from_text(lead_surface_key);
+    if lead_origins.is_empty() || lead_templates.is_empty() {
+        return false;
+    }
+    let mut intent_origins = BTreeSet::new();
+    let mut intent_templates = BTreeSet::new();
+    for src in [
+        intent.target.as_deref().unwrap_or(""),
+        intent.domain_cell.as_deref().unwrap_or(""),
+        intent.title.as_str(),
+    ] {
+        let (o, t) = extract_origin_and_templates_from_text(src);
+        intent_origins.extend(o);
+        intent_templates.extend(t);
+    }
+    !lead_origins.is_disjoint(&intent_origins) && !lead_templates.is_disjoint(&intent_templates)
+}
+
+fn link_anomaly_leads_for_upserted_intent(
+    store: &CaseStore,
+    ctx: &ToolContext,
+    state: &mut std::sync::Arc<holmes_kernel::CaseState>,
+    intent: &Intent,
+    explicit_lead_ids: &BTreeSet<String>,
+) -> Vec<String> {
+    if matches!(
+        intent.status,
+        IntentStatus::Pruned
+            | IntentStatus::Merged
+            | IntentStatus::Completed
+            | IntentStatus::Exhausted
+    ) {
+        return Vec::new();
+    }
+    let mut to_link: Vec<holmes_kernel::AnomalyLead> = Vec::new();
+    for lid in explicit_lead_ids {
+        if let Some(lead) = state.anomaly_leads.get(lid)
+            && !lead.resolved
+            && lead.spawned_intent_id.as_deref() != Some(intent.id.as_str())
+        {
+            let mut updated = lead.clone();
+            updated.spawned_intent_id = Some(intent.id.clone());
+            to_link.push(updated);
+        }
+    }
+
+    // `R2` + Safeguard #6: Strict automatic binding ONLY for deep investigation kinds
+    // (`DeepStrike | DeepDive | Verify | Chain | ProbeSynthesis` — NEVER `ModuleMap | Explore`)
+    // AND ONLY when both intent `risk_area` and `infer_lead_risk_area(lead)` normalize to the
+    // exact same non-empty canonical risk area (`holmes_kernel::normalize_risk_area`).
+    if matches!(
+        intent.kind,
+        IntentKind::DeepStrike
+            | IntentKind::DeepDive
+            | IntentKind::Verify
+            | IntentKind::Chain
+            | IntentKind::ProbeSynthesis
+    ) && let Some(intent_ra) = intent
+        .risk_area
+        .as_deref()
+        .and_then(holmes_kernel::normalize_risk_area)
+    {
+        for lead in state.anomaly_leads.values() {
+            if lead.resolved || to_link.iter().any(|l| l.id == lead.id) {
+                continue;
+            }
+            let lead_unclaimed_or_stale = match lead.spawned_intent_id.as_deref() {
+                None => true,
+                Some(sid) => state
+                    .intents
+                    .get(sid)
+                    .is_none_or(|ex| ex.status == IntentStatus::Pruned),
+            };
+            if !lead_unclaimed_or_stale {
+                continue;
+            }
+            let lead_ra = holmes_kernel::normalize_risk_area(
+                crate::graph::triggers::infer_lead_risk_area(lead),
+            );
+            if lead_ra == Some(intent_ra)
+                && intent_target_matches_lead_surface(intent, &lead.surface_key)
+            {
+                let mut updated = lead.clone();
+                updated.spawned_intent_id = Some(intent.id.clone());
+                to_link.push(updated);
+            }
+        }
+    }
+
+    let mut linked_ids = Vec::new();
+    for updated in to_link {
+        let lid = updated.id.clone();
+        if let Ok(new_st) = store.record_anomaly_lead(ctx.actor, &ctx.actor_id, updated) {
+            *state = new_st;
+            linked_ids.push(lid);
+        }
+    }
+    linked_ids
 }

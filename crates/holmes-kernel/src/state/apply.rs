@@ -2,9 +2,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::leads::clip_utf8_state;
 use super::{CaseState, MAX_CASE_PROGRAM_NAMES};
+use crate::attempt::{
+    Attempt, AttributionConfidence, EvidenceLink, EvidenceRelation, EvidenceSubject,
+};
 use crate::cognition::{
-    Gap, GapStatus, Intent, IntentAffinity, IntentKind, IntentStatus, NoteKind, RequirementSource,
-    SettlementVerdict, SurfaceProfile, TacticalPhase, VersionedObject, capability_matches,
+    Gap, GapStatus, HypothesisStatus, Intent, IntentAffinity, IntentKind, IntentStatus, NoteKind,
+    RequirementSource, SettlementVerdict, SurfaceProfile, TacticalPhase, VersionedObject,
+    capability_matches,
 };
 use crate::events::{Event, LedgerEntry};
 use crate::model::{
@@ -13,8 +17,9 @@ use crate::model::{
     EndpointSignal, EnvelopeVerdict, ExecutionStatus, Finding, FindingGranularity, FindingInstance,
     FindingSignoff, FindingStatus, FiveDimOperationKey, InstanceVerificationStatus,
     MAX_ENDPOINT_NODES, MAX_ENDPOINT_OBSERVATIONS_PER_EVENT, MAX_FINDING_INSTANCES,
-    MAX_IMPORTED_TRAFFIC_ENTRIES, MAX_INSTANCE_ARTIFACTS, MAX_RISK_COVERAGE_ENTRIES,
-    OperationPenetrationRecord, OriginFaultSignature, RiskCoverageOutcome, SeverityCandidate,
+    MAX_IMPORTED_TRAFFIC_ENTRIES, MAX_INSTANCE_ARTIFACTS, MAX_OPERATION_VECTORS_PER_METHOD,
+    MAX_RISK_COVERAGE_ENTRIES, OPERATION_VECTOR_OVERFLOW_KEY, OperationPenetrationRecord,
+    OriginFaultSignature, RequiredAxis, RiskCoverageEntry, RiskCoverageOutcome, SeverityCandidate,
     TargetSpec, VerificationOutcome, canonical_origin_dedup_key, canonical_path_variants,
     derive_physical_required_axes, extract_single_finding_origin, host_matches_domain_rule,
     is_broad_root_ban_prefix, is_static_asset_path, is_valid_http_approval_pattern,
@@ -101,6 +106,9 @@ impl CaseState {
                         | Event::DomainFixturesUpdated { .. }
                         | Event::BlockedEdgeUpserted { .. }
                         | Event::OperationAxesEvaluated { .. }
+                        | Event::EvidenceLinked { .. }
+                        | Event::AttemptSettlementCommitted { .. }
+                        | Event::OobCanaryRegistered { .. }
                 );
             // A program rename reaches stopped Cases as well: its name is leak-guard data.
             let program_relink_on_stopped =
@@ -166,6 +174,9 @@ impl CaseState {
                 self.targets = map;
                 self.policy = effective_policy;
                 self.operational_state = CaseOperationalState::Active;
+                if !is_replay && !self.policy.origin_session_peers.is_empty() {
+                    self.validate_origin_session_peers(&self.policy)?;
+                }
             }
 
             Event::ProgramLinked {
@@ -231,6 +242,7 @@ impl CaseState {
                     }
                 }
                 self.focus_targets = cleaned;
+                self.prune_out_of_scope_origin_session_peers();
                 let reopen_ids: Vec<String> = self
                     .intents
                     .values()
@@ -280,6 +292,7 @@ impl CaseState {
                     self.compute_targets_update(add, remove_keys, reason, is_replay)?;
                 self.targets = next;
                 self.suppressed_target_keys = next_suppressed;
+                self.prune_out_of_scope_origin_session_peers();
             }
 
             Event::AssetDiscovered { asset } => {
@@ -403,6 +416,7 @@ impl CaseState {
                     if self.targets.len() > 1 {
                         self.targets.remove(&key);
                     }
+                    self.prune_out_of_scope_origin_session_peers();
                 }
             }
 
@@ -415,8 +429,10 @@ impl CaseState {
                 let prev_approved = self.policy.approved_patterns.clone();
                 if is_replay {
                     self.policy = policy.normalize_for_replay();
+                    self.prune_out_of_scope_origin_session_peers();
                 } else {
                     policy.validate()?;
+                    self.validate_origin_session_peers(policy)?;
                     self.policy = policy.clone();
                 }
                 self.post_intel_approved_patterns
@@ -448,6 +464,7 @@ impl CaseState {
                     )?;
                 }
                 self.operational_state = CaseOperationalState::Paused;
+                self.active_clock.record_suspend(entry.timestamp_ms);
             }
 
             Event::CaseResumed { reason } => {
@@ -461,6 +478,7 @@ impl CaseState {
                     "only a Paused Case can be resumed",
                 )?;
                 self.operational_state = CaseOperationalState::Active;
+                self.active_clock.record_resume(entry.timestamp_ms);
             }
 
             Event::CaseStopped { reason } => {
@@ -477,6 +495,7 @@ impl CaseState {
                 }
                 ensure(valid_text(reason, MAX_SUMMARY_BYTES), "reason is required")?;
                 self.operational_state = CaseOperationalState::Stopped;
+                self.active_clock.record_suspend(entry.timestamp_ms);
             }
 
             Event::CaseReopened { reason } => {
@@ -490,6 +509,7 @@ impl CaseState {
                     "Case is not stopped",
                 )?;
                 self.operational_state = CaseOperationalState::Active;
+                self.active_clock.record_resume(entry.timestamp_ms);
             }
 
             Event::ArtifactRegistered { meta } => {
@@ -509,6 +529,9 @@ impl CaseState {
                     record.args_preview.len() <= MAX_TEXT_BYTES,
                     "execution args_preview exceeds limit",
                 )?;
+                if let Some(ref aid) = record.attempt_id {
+                    ensure(valid_id(aid), "execution attempt_id is invalid")?;
+                }
                 for h in &record.artifact_hashes {
                     ensure(valid_hash(h), "execution artifact hash is malformed")?;
                 }
@@ -518,34 +541,60 @@ impl CaseState {
                 if let Some(usage) = &record.intel_usage {
                     usage.validate()?;
                 }
-                self.executions.insert(record.id.clone(), record.clone());
-                self.fold_intel_execution(record, entry.actor);
-                if record.status == ExecutionStatus::Succeeded {
+                let mut stored_record = record.clone();
+                if let Some(ref mut ep) = stored_record.endpoint
+                    && ep.attempt_id.is_none()
+                {
+                    ep.attempt_id = stored_record.attempt_id.clone();
+                }
+                if let Some(ref aid) = stored_record.attempt_id {
+                    let list = self.executions_by_attempt.entry(aid.clone()).or_default();
+                    if !list.contains(&stored_record.id) {
+                        list.push(stored_record.id.clone());
+                    }
+                }
+                self.executions
+                    .insert(stored_record.id.clone(), stored_record.clone());
+                self.fold_intel_execution(&stored_record, entry.actor);
+                if stored_record.status == ExecutionStatus::Succeeded {
                     // #91 Item 8: fold cross-Intent reuse count (`usage_count`) on crystallized tools.
                     for tool in self.crystallized_tools.values_mut() {
                         let rel = format!("tools/{}", tool.entrypoint.trim_start_matches('/'));
-                        if record.args_preview.contains(&rel) {
-                            let is_cross_intent = match (&record.intent_id, &tool.source_intent_id)
-                            {
-                                (Some(exec_int), Some(src_int)) => exec_int != src_int,
-                                _ => true,
-                            };
+                        if stored_record.args_preview.contains(&rel) {
+                            let is_cross_intent =
+                                match (&stored_record.intent_id, &tool.source_intent_id) {
+                                    (Some(exec_int), Some(src_int)) => exec_int != src_int,
+                                    _ => true,
+                                };
                             if is_cross_intent {
                                 tool.usage_count = tool.usage_count.saturating_add(1);
                             }
                         }
                     }
                 }
-                if let Some(observation) = &record.endpoint {
+                if let Some(observation) = &stored_record.endpoint {
                     // Proxied script traffic is on the wire too, but under its own label.
-                    let provenance = if record.tool.starts_with("proxy") {
+                    let provenance = if stored_record.tool.starts_with("proxy") {
                         "proxy"
                     } else {
                         "runtime"
                     };
+                    let pre_live_envs = self.active_non_superseded_env_note_count();
                     let classified_obs = self.classify_and_cluster_origin_fault(observation);
-                    self.index_endpoint_observation(&classified_obs, &record.artifact_hashes);
+                    self.index_endpoint_observation(
+                        &classified_obs,
+                        &stored_record.artifact_hashes,
+                    );
                     self.fold_endpoint_observation(&classified_obs, entry.revision, provenance);
+                    self.parameter_dataflow.observe_endpoint_exchange(
+                        &classified_obs,
+                        &[],
+                        self.credential_epoch,
+                        entry.revision,
+                    );
+                    if self.active_non_superseded_env_note_count() != pre_live_envs {
+                        self.last_recon_mutated_revision = entry.revision;
+                    }
                 }
             }
 
@@ -565,11 +614,15 @@ impl CaseState {
                 for observation in observations {
                     observation.validate()?;
                 }
+                let pre_live_envs = self.active_non_superseded_env_note_count();
                 let empty_hashes = BTreeSet::new();
                 for observation in observations {
                     let classified = self.classify_and_cluster_origin_fault(observation);
                     self.index_endpoint_observation(&classified, &empty_hashes);
                     self.fold_endpoint_observation(&classified, entry.revision, source);
+                }
+                if self.active_non_superseded_env_note_count() != pre_live_envs {
+                    self.last_recon_mutated_revision = entry.revision;
                 }
             }
 
@@ -837,36 +890,87 @@ impl CaseState {
 
             Event::HypothesisUpserted { hypothesis } => {
                 hypothesis.validate()?;
+                if !is_replay && hypothesis.deep_required {
+                    for h in hypothesis
+                        .supporting_artifacts
+                        .iter()
+                        .chain(hypothesis.contrary_artifacts.iter())
+                    {
+                        ensure(
+                            self.artifacts.contains_key(h),
+                            format!("deep hypothesis cites unregistered artifact '{h}'"),
+                        )?;
+                    }
+                    hypothesis.validate_evidence_backing(&self.evidence_links)?;
+                }
                 let mut stored = hypothesis.clone();
                 stored.updated_at_revision = entry.revision;
-                self.hypotheses.insert(stored.id.clone(), stored);
+                let hyp_id = stored.id.clone();
+                let hyp_status = stored.status;
+                self.hypotheses.insert(hyp_id.clone(), stored);
+
+                // Wave 3 (`Review §4.8`): When a hypothesis reaches a terminal status
+                // (`Supported | Refuted | DeadEnd`), auto-prune residual unattempted (`Open`,
+                // `attempt_count == 0`, non-Operator-P0, non-`int-seed-*`) intents bound to it
+                // that do not fill any Gap.
+                if matches!(
+                    hyp_status,
+                    HypothesisStatus::Supported
+                        | HypothesisStatus::Refuted
+                        | HypothesisStatus::DeadEnd
+                ) {
+                    let prune_ids: Vec<String> = self
+                        .intents
+                        .iter()
+                        .filter(|(_, intent)| {
+                            intent.status == IntentStatus::Open
+                                && intent.attempt_count == 0
+                                && intent.hypothesis_id.as_deref() == Some(hyp_id.as_str())
+                                && intent.fills_gap_ids.is_empty()
+                                && !intent.id.starts_with("int-seed-")
+                                && !matches!(
+                                    intent.system1_origin,
+                                    Some(
+                                        crate::cognition::System1IntentOrigin::Tier0SeedRecon
+                                            | crate::cognition::System1IntentOrigin::EpochSurfaceRecon
+                                    )
+                                )
+                                && !self.is_p0_command_or_verified_goal(intent)
+                        })
+                        .map(|(iid, _)| iid.clone())
+                        .collect();
+                    let reason = clip_utf8_state(
+                        &format!(
+                            "Auto-pruned on terminal hypothesis closure: '{}' -> {hyp_status:?}",
+                            hyp_id
+                        ),
+                        MAX_SUMMARY_BYTES,
+                    );
+                    for iid in prune_ids {
+                        if let Some(intent) = self.intents.get_mut(&iid) {
+                            intent.status = IntentStatus::Pruned;
+                            intent.claimed_by = None;
+                            intent.lease_expires_at_ms = None;
+                            intent.prune_reason = Some(reason.clone());
+                            intent.updated_at_revision = entry.revision;
+                        }
+                    }
+                }
             }
 
             Event::CognitionNoteRecorded { note } => {
-                ensure(valid_id(&note.id), "note id is invalid")?;
+                self.apply_single_cognition_note(entry, note, is_replay)?;
+            }
+
+            Event::CognitionNotesBatchRecorded { notes } => {
                 ensure(
-                    valid_text(&note.content, MAX_TEXT_BYTES),
-                    "note content is invalid",
+                    !notes.is_empty()
+                        && notes.len() <= crate::recon_memory::MAX_RECON_NOTES_BATCH_LEN,
+                    "cognition_notes_batch_recorded must contain 1..=32 notes",
                 )?;
-                if note.kind == NoteKind::OperatorHint || note.calibrated_confirmed.is_some() {
-                    ensure(
-                        entry.actor == ActorRole::Operator,
-                        "only Operator may record OperatorHint or calibration confirmation",
-                    )?;
+                for note in notes {
+                    self.apply_single_cognition_note(entry, note, is_replay)?;
                 }
-                if !is_replay
-                    && let Some(existing) = self.notes.get(&note.id)
-                    && (existing.kind == NoteKind::OperatorHint
-                        || existing.calibrated_confirmed.is_some())
-                {
-                    ensure(
-                        entry.actor == ActorRole::Operator,
-                        "non-Operator cannot overwrite an existing OperatorHint or calibrated note",
-                    )?;
-                }
-                let mut stored = note.clone();
-                stored.recorded_at_revision = entry.revision;
-                self.notes.insert(stored.id.clone(), stored);
             }
 
             Event::GoalUpserted { goal } => {
@@ -885,213 +989,7 @@ impl CaseState {
             }
 
             Event::IntentUpserted { intent } => {
-                intent.validate()?;
-                let mut stored = intent.clone();
-                if let Some(ref area) = stored.risk_area {
-                    stored.risk_area = Some(
-                        crate::model::normalize_risk_area(area)
-                            .map(ToOwned::to_owned)
-                            .unwrap_or_else(|| area.trim().to_ascii_lowercase()),
-                    );
-                }
-                stored.updated_at_revision = entry.revision;
-                if stored.status != IntentStatus::Parked {
-                    stored.parked_by_guard = false;
-                }
-                let was_already_settled_verdict = self.intents.get(&stored.id).is_some_and(|p| {
-                    matches!(p.status, IntentStatus::Completed | IntentStatus::Exhausted)
-                        && p.settlement_verdict.is_some()
-                });
-                if let Some(prev) = self.intents.get(&stored.id) {
-                    if !is_replay
-                        && matches!(
-                            prev.status,
-                            IntentStatus::Completed | IntentStatus::Pruned | IntentStatus::Merged
-                        )
-                        && stored.status == IntentStatus::Open
-                        && matches!(entry.actor, ActorRole::Worker | ActorRole::Strategist)
-                    {
-                        return Err(Error::Denied(format!(
-                            "{:?} cannot reopen terminal {:?} intent '{}' back to Open",
-                            entry.actor, prev.status, stored.id
-                        )));
-                    }
-                    if prev.status == IntentStatus::HoldDeferred
-                        && stored.status == IntentStatus::HoldDeferred
-                    {
-                        if !stored.deferred_by_focus {
-                            stored.deferred_by_focus = prev.deferred_by_focus;
-                        }
-                        if stored.hold_reason.is_none() {
-                            stored.hold_reason = prev.hold_reason.clone();
-                        }
-                    }
-                    if stored.outcome_summary.is_none() {
-                        stored.outcome_summary = prev.outcome_summary.clone();
-                    }
-                    // Lineage outlives the intents that carry it: an upsert that does not
-                    // mention it keeps what the ledger already knows.
-                    if stored.parent_intent_id.is_none() {
-                        stored.parent_intent_id = prev.parent_intent_id.clone();
-                    }
-                    if stored.lineage_capsule_hash.is_none() {
-                        stored.lineage_capsule_hash = prev.lineage_capsule_hash.clone();
-                    }
-                    if stored.attempt_count == 0 {
-                        stored.attempt_count = prev.attempt_count;
-                    }
-                    if stored.evidence_artifact_hashes.is_empty() {
-                        stored.evidence_artifact_hashes = prev.evidence_artifact_hashes.clone();
-                    }
-                    if stored.escalation_tier == 0 {
-                        stored.escalation_tier = prev.escalation_tier;
-                    }
-                    if stored.domain_cell.is_none() {
-                        stored.domain_cell = prev.domain_cell.clone();
-                    }
-                    if stored.risk_area.is_none() {
-                        stored.risk_area = prev.risk_area.clone();
-                    }
-                    if stored.settlement_verdict.is_none() {
-                        stored.settlement_verdict = prev.settlement_verdict.clone();
-                    }
-                    if !stored.fast_settlement_only {
-                        stored.fast_settlement_only = prev.fast_settlement_only;
-                    }
-                    if !stored.mutates_shared_session
-                        && raw_line.is_some_and(|l| !l.contains("\"mutates_shared_session\""))
-                    {
-                        stored.mutates_shared_session = prev.mutates_shared_session;
-                    }
-                    if stored.seam_depth == 0 {
-                        stored.seam_depth = prev.seam_depth;
-                    }
-                    if stored.setup_chain.is_empty() && !prev.setup_chain.is_empty() {
-                        stored.setup_chain = prev.setup_chain.clone();
-                    }
-                    if stored.surface_profile == SurfaceProfile::HttpCore
-                        && prev.surface_profile != SurfaceProfile::HttpCore
-                        && raw_line.is_some_and(|l| !l.contains("\"surface_profile\""))
-                    {
-                        stored.surface_profile = prev.surface_profile;
-                    }
-                    if stored.created_at_ms == 0 {
-                        stored.created_at_ms = prev.created_at_ms;
-                    }
-                    // Protect active Worker leases (`#42.4`, `#74.1`): a planner (`Lead` / `Strategist`)
-                    // reprioritizing an in-flight intent with default `status = Open` must NOT
-                    // silently revoke an unexpired lease held by a Worker — both live and on replay!
-                    let active_foreign_lease = prev.status == IntentStatus::Claimed
-                        && prev
-                            .lease_expires_at_ms
-                            .is_some_and(|exp| exp > entry.timestamp_ms)
-                        && prev.claimed_by.as_deref() != Some(entry.actor_id.as_str())
-                        && entry.actor != ActorRole::Operator;
-                    if active_foreign_lease && stored.status == IntentStatus::Open {
-                        stored.status = IntentStatus::Claimed;
-                        stored.claimed_by = prev.claimed_by.clone();
-                        stored.lease_expires_at_ms = prev.lease_expires_at_ms;
-                    } else {
-                        match stored.status {
-                            IntentStatus::Claimed => {
-                                if stored.claimed_by.is_none() {
-                                    stored.claimed_by = prev.claimed_by.clone();
-                                }
-                                if stored.lease_expires_at_ms.is_none() {
-                                    stored.lease_expires_at_ms = prev.lease_expires_at_ms;
-                                }
-                            }
-                            IntentStatus::Open
-                            | IntentStatus::Parked
-                            | IntentStatus::HoldDeferred
-                            | IntentStatus::Exhausted => {
-                                stored.claimed_by = None;
-                                stored.lease_expires_at_ms = None;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if stored.status == IntentStatus::HoldDeferred {
-                    stored.claimed_by = None;
-                    stored.lease_expires_at_ms = None;
-                } else {
-                    stored.deferred_by_focus = false;
-                    stored.hold_reason = None;
-                }
-                if stored.created_at_ms == 0 {
-                    stored.created_at_ms = entry.timestamp_ms;
-                }
-                if let Some(ref pid) = stored.parent_intent_id
-                    && let Some(parent) = self.intents.get(pid)
-                {
-                    stored.seam_depth = parent.seam_depth.saturating_add(1);
-                }
-                if !(entry.actor == ActorRole::Operator
-                    && intent.tactical_phase != TacticalPhase::default())
-                {
-                    stored.tactical_phase = self.derive_tactical_phase(&stored);
-                }
-                if !is_replay
-                    && intent.settlement_verdict.is_some()
-                    && let Some(ref verdict) = stored.settlement_verdict
-                {
-                    self.validate_settlement_verdict(entry.actor, &stored, verdict, 8)?;
-                }
-                // Migrate genuine pre-`parked_by_guard` ledgers (`#74.2`) AFTER `outcome_summary`
-                // inheritance, and ONLY when the raw JSON event omitted `"parked_by_guard"`.
-                let missing_parked_by_guard_field =
-                    raw_line.is_some_and(|l| !l.contains("\"parked_by_guard\""));
-                if is_replay
-                    && missing_parked_by_guard_field
-                    && stored.status == IntentStatus::Parked
-                    && !stored.parked_by_guard
-                    && stored
-                        .outcome_summary
-                        .as_deref()
-                        .is_some_and(|s| s.starts_with("[STALLGUARD]"))
-                {
-                    stored.parked_by_guard = true;
-                }
-                let entry_ts = entry.timestamp_ms;
-                self.intent_activity_ms
-                    .entry(stored.id.clone())
-                    .and_modify(|(_, last)| *last = (*last).max(entry_ts))
-                    .or_insert((entry_ts, entry_ts));
-                if stored.status == IntentStatus::Completed {
-                    for def in self.deferred_directions.values_mut() {
-                        if !def.resolved && def.related_intent_ids.contains(&stored.id) {
-                            def.resolved = true;
-                            def.updated_at_ms = entry_ts;
-                        }
-                    }
-                    let evaluated_conclusion = !matches!(
-                        stored.settlement_verdict,
-                        Some(
-                            SettlementVerdict::Opaque { .. }
-                                | SettlementVerdict::GateBlocked { .. }
-                        )
-                    );
-                    if evaluated_conclusion {
-                        for gid in &stored.fills_gap_ids {
-                            if let Some(gap) = self.gaps.get_mut(gid)
-                                && gap.status == GapStatus::Bridged
-                            {
-                                gap.status = GapStatus::Closed;
-                                gap.updated_at_revision = entry.revision;
-                            }
-                        }
-                    }
-                }
-                if !was_already_settled_verdict
-                    && matches!(
-                        stored.status,
-                        IntentStatus::Completed | IntentStatus::Exhausted
-                    )
-                {
-                    self.fold_completed_intent_outer_gate_defended(&stored);
-                }
-                self.intents.insert(stored.id.clone(), stored);
+                self.apply_intent_upserted_core(entry, intent, is_replay, raw_line)?;
             }
 
             Event::IntentClaimed {
@@ -1133,7 +1031,7 @@ impl CaseState {
                         "cannot claim a Parked, Completed, Pruned, or Merged intent",
                     )?;
                     ensure(
-                        self.is_intent_dag_ready(target_intent),
+                        self.is_intent_dag_ready_at(target_intent, entry.timestamp_ms),
                         format!(
                             "intent '{intent_id}' has unmet DAG dependencies or required capabilities"
                         ),
@@ -1209,59 +1107,79 @@ impl CaseState {
                     return Ok(());
                 }
                 if is_verified && !was_already_verified {
-                    self.unlock_blocked_edges_for_capability(&prim_kind);
+                    self.unlock_blocked_edges_for_capability(&prim_kind, Some(&prim_target));
                     if capability_matches(&prim_kind, "auth_session") {
                         self.bump_credential_epoch(entry.revision);
                     }
                 }
 
                 // --- REACTIVE GRAPH PROPAGATION (Gated Forward Message Passing) ---
-                // 1. Auto-bridge ONLY genuinely `Open` Gaps whose `required_capability` causally matches
-                //    `prim_kind` AND (for session/privilege/signer or unverified primitives) whose
-                //    target matches `prim_target` (`#91` Item 2).
+                // 1. Auto-bridge ONLY genuinely `Open` Gaps when `primitive.verified == true` (`v4.5` `G-05`),
+                //    whose `required_capability` causally matches `prim_kind` AND (for target-scoped
+                //    capabilities) whose target matches `prim_target` (`#91` Item 2).
+                //    Unverified candidate primitives leave `GapStatus::Open` untouched so a subsequent
+                //    verified primitive still transitions `Open -> Bridged` and synthesizes Band-1
+                //    `KernelAutoBridgedGapChain`.
                 let allow_summary_match =
                     matches!(prim_kind.as_str(), "custom" | "capability" | "general");
                 let consolidated = self.consolidated_host_set();
                 let mut newly_bridged_gaps: Vec<Gap> = Vec::new();
-                for gap in self.gaps.values_mut() {
-                    let matched = capability_matches(&prim_kind, &gap.required_capability)
-                        || (allow_summary_match
-                            && capability_matches(&prim_summary, &gap.required_capability));
-                    if !matched {
-                        continue;
-                    }
-                    let requires_target_match =
-                        crate::cognition::is_target_scoped_capability(&prim_kind)
-                            || crate::cognition::is_target_scoped_capability(
-                                &gap.required_capability,
+                if is_verified {
+                    for gap in self.gaps.values_mut() {
+                        // When a typed `PrerequisiteSet` is bound on this Gap (`v4.5` Wave 2),
+                        // evaluate ONLY through `reconcile_typed_capabilities_and_wakeup` below
+                        // so a low-privilege `guest` session or `CipherInfoLeak` NEVER falsely bridges it!
+                        if self
+                            .gap_prerequisites
+                            .get(&gap.id)
+                            .is_some_and(|ps| !ps.is_empty())
+                        {
+                            continue;
+                        }
+                        // Likewise, if THIS primitive carries a typed `CapabilityContract`, do NOT
+                        // allow untyped legacy token widening if its typed family/scope disagrees.
+                        let matched = capability_matches(&prim_kind, &gap.required_capability)
+                            || (allow_summary_match
+                                && capability_matches(&prim_summary, &gap.required_capability));
+                        if !matched {
+                            continue;
+                        }
+                        let requires_target_match =
+                            crate::cognition::is_target_scoped_capability(&prim_kind)
+                                || crate::cognition::is_target_scoped_capability(
+                                    &gap.required_capability,
+                                );
+                        if requires_target_match
+                            && !crate::projection::primitive_matches_intent_target(
+                                &prim_target,
+                                &gap.target,
+                                &self.targets,
+                                &consolidated,
                             )
-                            || !is_verified;
-                    if requires_target_match
-                        && !crate::projection::primitive_matches_intent_target(
-                            &prim_target,
-                            &gap.target,
-                            &self.targets,
-                            &consolidated,
-                        )
-                    {
-                        continue;
-                    }
-                    if gap.status == GapStatus::Open {
-                        gap.bridged_by_primitive_ids.insert(prim_id.clone());
-                        gap.status = GapStatus::Bridged;
-                        gap.updated_at_revision = entry.revision;
-                        newly_bridged_gaps.push(gap.clone());
-                    } else if gap.status == GapStatus::Bridged {
-                        // Record supplemental primitive lineage silently without re-spawning `int-autochain-*`!
-                        gap.bridged_by_primitive_ids.insert(prim_id.clone());
+                        {
+                            continue;
+                        }
+                        if gap.status == GapStatus::Open {
+                            gap.bridged_by_primitive_ids.insert(prim_id.clone());
+                            gap.status = GapStatus::Bridged;
+                            gap.updated_at_revision = entry.revision;
+                            newly_bridged_gaps.push(gap.clone());
+                        } else if gap.status == GapStatus::Bridged {
+                            // Record supplemental primitive lineage silently without re-spawning `int-autochain-*`!
+                            gap.bridged_by_primitive_ids.insert(prim_id.clone());
+                        }
                     }
                 }
                 let bridged_ids: BTreeSet<String> =
                     newly_bridged_gaps.iter().map(|g| g.id.clone()).collect();
 
                 // 2. Wake any Parked Intent (except StallGuard-parked intents, `#44.3`) whose
-                //    `required_capabilities` or `fills_gap_ids` just unlocked on a compatible target (`#47.2`)!
-                for intent in self.intents.values_mut() {
+                //    `required_capabilities` or `fills_gap_ids` matched on a compatible target (`#47.2`),
+                //    ONLY when ALL `required_capabilities` are satisfied (`.all(...)`) AND all
+                //    `depends_on_intent_ids` are terminal (`is_intent_dag_ready`, `v4.5` `G-05`)!
+                let mut attach_prim_intent_ids: Vec<String> = Vec::new();
+                let mut wake_intent_ids: Vec<String> = Vec::new();
+                for (iid, intent) in &self.intents {
                     let target_ok = intent.target.as_deref().is_none_or(|it| {
                         crate::projection::primitive_matches_intent_target(
                             &prim_target,
@@ -1280,17 +1198,43 @@ impl CaseState {
                         .iter()
                         .any(|gid| bridged_ids.contains(gid));
                     if cap_match || gap_match {
-                        intent.source_primitive_ids.insert(prim_id.clone());
-                        if intent.status == IntentStatus::Parked && !intent.parked_by_guard {
-                            intent.status = IntentStatus::Open;
-                            intent.claimed_by = None;
-                            intent.lease_expires_at_ms = None;
-                            intent.priority = intent.priority.max(85);
-                            intent.escalation_tier = intent.escalation_tier.max(1);
-                            intent.updated_at_revision = entry.revision;
+                        attach_prim_intent_ids.push(iid.clone());
+                        let all_deps_terminal = intent.depends_on_intent_ids.iter().all(|dep_id| {
+                            self.intents.get(dep_id).is_some_and(|dep| {
+                                matches!(
+                                    dep.status,
+                                    IntentStatus::Completed
+                                        | IntentStatus::Exhausted
+                                        | IntentStatus::Pruned
+                                        | IntentStatus::Merged
+                                )
+                            })
+                        });
+                        if intent.status == IntentStatus::Parked
+                            && !intent.parked_by_guard
+                            && all_deps_terminal
+                            && self.is_intent_dag_ready_at(intent, entry.timestamp_ms)
+                        {
+                            wake_intent_ids.push(iid.clone());
                         }
                     }
                 }
+                for iid in attach_prim_intent_ids {
+                    if let Some(intent) = self.intents.get_mut(&iid) {
+                        intent.source_primitive_ids.insert(prim_id.clone());
+                    }
+                }
+                for iid in wake_intent_ids {
+                    if let Some(intent) = self.intents.get_mut(&iid) {
+                        intent.status = IntentStatus::Open;
+                        intent.claimed_by = None;
+                        intent.lease_expires_at_ms = None;
+                        intent.priority = intent.priority.max(120);
+                        intent.escalation_tier = intent.escalation_tier.max(1);
+                        intent.updated_at_revision = entry.revision;
+                    }
+                }
+                self.reconcile_typed_capabilities_and_wakeup(entry.revision, entry.timestamp_ms);
 
                 // 3. For newly bridged Gaps (`Open -> Bridged` transition ONLY) that have NO existing
                 //    non-pruned Intent targeting them and no blocking DeadEnd, coalesce by
@@ -1382,11 +1326,15 @@ impl CaseState {
                                 kind: IntentKind::Chain,
                                 affinity: IntentAffinity::Stateless,
                                 target: Some(gap.target.clone()),
-                                priority: 88,
+                                priority: if is_verified { 200 } else { 140 },
                                 status: IntentStatus::Open,
                                 source_primitive_ids: [prim_id.clone()].into(),
                                 fills_gap_ids: all_gap_ids,
                                 escalation_tier: 2,
+                                created_by_role: Some(ActorRole::Runtime),
+                                system1_origin: is_verified.then_some(
+                                    crate::cognition::System1IntentOrigin::KernelAutoBridgedGapChain,
+                                ),
                                 updated_at_revision: entry.revision,
                                 ..Intent::default()
                             },
@@ -1450,6 +1398,7 @@ impl CaseState {
                 }
                 // Auto-prune still-Open `int-autochain-*` intents synthesized solely from this
                 // invalidated primitive so Swarm Workers never burn tokens chasing ghosts.
+                let mut auto_pruned_ids: Vec<String> = Vec::new();
                 for intent in self.intents.values_mut() {
                     if intent.id.starts_with("int-autochain-")
                         && intent.status == IntentStatus::Open
@@ -1467,7 +1416,11 @@ impl CaseState {
                             MAX_SUMMARY_BYTES,
                         ));
                         intent.updated_at_revision = entry.revision;
+                        auto_pruned_ids.push(intent.id.clone());
                     }
+                }
+                for pid in auto_pruned_ids {
+                    self.sync_anomaly_leads_for_intent_transition(&pid);
                 }
             }
 
@@ -1559,6 +1512,16 @@ impl CaseState {
                 }
                 self.finding_proposed_at_ms
                     .insert(stored.id.clone(), entry.timestamp_ms);
+                for lead in self.anomaly_leads.values_mut() {
+                    if !lead.resolved
+                        && lead
+                            .evidence_artifact_hashes
+                            .iter()
+                            .any(|h| stored.artifact_hashes.contains(h))
+                    {
+                        lead.resolved = true;
+                    }
+                }
                 self.auto_record_finding_risk_coverage(&stored, &entry.actor_id, entry.revision);
                 self.findings.insert(stored.id.clone(), stored);
             }
@@ -1802,6 +1765,12 @@ impl CaseState {
                             "finding remediation is invalid",
                         )?;
                     }
+                    if let Some(ref cl) = patch.claim {
+                        ensure(
+                            valid_text(cl, MAX_SUMMARY_BYTES),
+                            "finding claim must be non-empty and <= 512 bytes",
+                        )?;
+                    }
                     if !is_replay && let Some(ref parent_id) = patch.appends_to {
                         ensure(
                             valid_id(parent_id)
@@ -1865,6 +1834,8 @@ impl CaseState {
                         }
                     }
                     if let Some(f) = self.findings.get_mut(&patch.finding_id) {
+                        let prev_claim_hash = f.canonical_claim_hash();
+                        let prev_ver = f.verification.clone();
                         if let Some(ref t) = patch.title {
                             f.title = t.clone();
                         }
@@ -1899,6 +1870,12 @@ impl CaseState {
                         if let Some(ref app) = patch.appends_to {
                             f.appends_to = Some(app.clone());
                         }
+                        if let Some(ck) = patch.claim_kind {
+                            f.claim_kind = Some(ck);
+                        }
+                        if let Some(ref cl) = patch.claim {
+                            f.claim = Some(cl.clone());
+                        }
                         for h in &patch.add_artifact_hashes {
                             if f.artifact_hashes.len() < crate::MAX_ARTIFACT_REFS {
                                 f.artifact_hashes.insert(h.clone());
@@ -1907,12 +1884,13 @@ impl CaseState {
                         f.primitive_ids
                             .extend(patch.add_primitive_ids.iter().cloned());
                         if let Some(ref new_ver) = patch.verification
-                            && new_ver != &f.verification
+                            && new_ver != &prev_ver
                         {
                             f.verification = new_ver.clone();
-                            if f.status == FindingStatus::Verified {
-                                f.status = FindingStatus::Candidate;
-                            }
+                        }
+                        let claim_invalidated = f.canonical_claim_hash() != prev_claim_hash;
+                        if claim_invalidated && f.status == FindingStatus::Verified {
+                            f.status = FindingStatus::Candidate;
                         }
                     }
                 }
@@ -1932,6 +1910,9 @@ impl CaseState {
                     !receipt.artifact_hashes.is_empty(),
                     "verification receipt must cite at least one fresh verification artifact",
                 )?;
+                if let Some(ref ch) = receipt.claim_hash {
+                    ensure(valid_hash(ch), "verification claim_hash is malformed")?;
+                }
                 for h in &receipt.artifact_hashes {
                     ensure(valid_hash(h), "verification artifact hash is malformed")?;
                     ensure(
@@ -1959,10 +1940,7 @@ impl CaseState {
                         "Verifier identity must be distinct from the finding proposer",
                     )?;
                 }
-                let contract_matches = receipt
-                    .verification_hash
-                    .as_deref()
-                    .is_none_or(|vh| vh == finding.verification.canonical_hash());
+                let contract_matches = finding.receipt_matches_current_contract(receipt);
                 finding.verifications.push(receipt.clone());
                 if contract_matches {
                     match receipt.outcome {
@@ -1970,8 +1948,17 @@ impl CaseState {
                             if finding.status == FindingStatus::Candidate {
                                 finding.status = FindingStatus::Verified;
                             }
+                            let ceiling = finding.effective_verified_severity_ceiling();
+                            if entry.actor != ActorRole::Operator
+                                && finding.severity_candidate.severity_rank()
+                                    > ceiling.severity_rank()
+                            {
+                                finding.severity_candidate = ceiling;
+                            }
                         }
-                        VerificationOutcome::Falsified | VerificationOutcome::NeedsRepair => {
+                        VerificationOutcome::Falsified
+                        | VerificationOutcome::NeedsRepair
+                        | VerificationOutcome::PendingAsyncOob => {
                             if finding.status == FindingStatus::Verified {
                                 finding.status = FindingStatus::Candidate;
                             }
@@ -2113,6 +2100,9 @@ impl CaseState {
                     !receipt.artifact_hashes.is_empty(),
                     "verification receipt must cite at least one fresh verification artifact",
                 )?;
+                if let Some(ref ch) = receipt.claim_hash {
+                    ensure(valid_hash(ch), "verification claim_hash is malformed")?;
+                }
                 for h in &receipt.artifact_hashes {
                     ensure(valid_hash(h), "verification artifact hash is malformed")?;
                     ensure(
@@ -2161,12 +2151,25 @@ impl CaseState {
                     match receipt.outcome {
                         VerificationOutcome::Verified => {
                             inst.status = InstanceVerificationStatus::Verified;
+                            if entry.actor != ActorRole::Operator
+                                && let Some(cap) = receipt.max_severity
+                                && inst
+                                    .severity_candidate
+                                    .is_some_and(|s| s.severity_rank() > cap.severity_rank())
+                            {
+                                inst.severity_candidate = Some(cap);
+                            }
                         }
                         VerificationOutcome::Falsified => {
                             inst.status = InstanceVerificationStatus::Falsified;
                         }
                         VerificationOutcome::NeedsRepair => {
                             inst.status = InstanceVerificationStatus::NeedsRepair;
+                        }
+                        VerificationOutcome::PendingAsyncOob => {
+                            if inst.status == InstanceVerificationStatus::Verified {
+                                inst.status = InstanceVerificationStatus::Unverified;
+                            }
                         }
                         VerificationOutcome::Inconclusive
                         | VerificationOutcome::Tier1ReplayedPendingReview => {}
@@ -2229,6 +2232,16 @@ impl CaseState {
                         to.severity_rank() > finding.severity_candidate.severity_rank(),
                         "severity_candidate escalation must be strictly monotonic (only increase severity)",
                     )?;
+                    if entry.actor != ActorRole::Operator {
+                        let ceiling = finding.effective_verified_severity_ceiling();
+                        ensure(
+                            to.severity_rank() <= ceiling.severity_rank(),
+                            format!(
+                                "severity escalation to {:?} exceeds verified receipt max_severity ceiling {:?}",
+                                to, ceiling
+                            ),
+                        )?;
+                    }
                     if entry.actor == ActorRole::Verifier {
                         let base_sev = finding
                             .base_severity_candidate
@@ -2358,11 +2371,14 @@ impl CaseState {
                     ),
                     class: parent_snapshot.class,
                     severity_candidate: detached_sev,
+                    claim_kind: parent_snapshot.claim_kind,
+                    claim: parent_snapshot.claim,
                     cwe: parent_snapshot.cwe.clone(),
                     target: inst.location,
                     summary: inst.symptom,
                     impact: parent_snapshot.impact,
                     remediation: parent_snapshot.remediation,
+                    attempt_id: parent_snapshot.attempt_id,
                     hypothesis_id: parent_snapshot.hypothesis_id,
                     primitive_ids: parent_snapshot.primitive_ids,
                     artifact_hashes: inst.artifact_hashes,
@@ -2428,6 +2444,8 @@ impl CaseState {
                 body_len,
                 body_contains,
                 note,
+                protocol_extractors,
+                evidence_hashes,
             } => {
                 let norm_origin = match normalize_web_origin_url(origin) {
                     Some(o) => o,
@@ -2439,140 +2457,152 @@ impl CaseState {
                         ));
                     }
                 };
-                let raw_fp = body_contains.as_deref().map(str::trim).unwrap_or("");
-                if !is_replay {
+                for h in evidence_hashes {
                     ensure(
-                        (200..=599).contains(status),
-                        "origin_baseline_calibrated status must be in 200..=599",
+                        valid_hash(h),
+                        "origin_baseline_calibrated evidence_hash is malformed",
                     )?;
-                    if (200..300).contains(status) {
+                    if !is_replay {
                         ensure(
-                            !raw_fp.is_empty(),
-                            "origin_baseline_calibrated 2xx soft-error baseline requires a non-empty fault fingerprint",
-                        )?;
-                    }
-                    if let Some(bc) = body_contains {
-                        ensure(
-                            bc.len() <= MAX_SUMMARY_BYTES,
-                            "origin_baseline_calibrated body_contains exceeds 512 bytes",
-                        )?;
-                    }
-                    if let Some(n) = note {
-                        ensure(
-                            n.len() <= MAX_SUMMARY_BYTES,
-                            "origin_baseline_calibrated note exceeds 512 bytes",
+                            self.artifacts.contains_key(h),
+                            format!("origin_baseline_calibrated cites unregistered artifact '{h}'"),
                         )?;
                     }
                 }
-                let fp = if !raw_fp.is_empty() {
-                    raw_fp.to_owned()
-                } else {
-                    format!("calibrated:{status}:{body_len}")
-                };
-                let sigs = self
-                    .origin_fault_baselines
-                    .entry(norm_origin.clone())
-                    .or_default();
-                if let Some(existing) = sigs
-                    .iter_mut()
-                    .find(|s| s.status == *status && s.body_len == *body_len)
-                {
-                    existing.body_fingerprint = fp;
-                    existing.calibrated_by_ai = entry.actor != ActorRole::Operator;
-                    if note.is_some() {
-                        existing.note = note.clone();
+                if let Some(spec) = protocol_extractors {
+                    if !is_replay {
+                        spec.validate()?;
+                        if entry.actor != ActorRole::Operator {
+                            ensure(
+                                !evidence_hashes.is_empty(),
+                                "non-Operator origin protocol extractor calibration requires at least one physical wire artifact hash",
+                            )?;
+                            for h in evidence_hashes {
+                                let meta = self.artifacts.get(h).ok_or_else(|| {
+                                    Error::Denied(format!(
+                                        "origin_baseline_calibrated cites unregistered artifact '{h}'"
+                                    ))
+                                })?;
+                                ensure(
+                                    meta.media_type == "application/vnd.holmes.http+json",
+                                    format!(
+                                        "protocol extractor physical anchor '{h}' must have media_type 'application/vnd.holmes.http+json'"
+                                    ),
+                                )?;
+                                let obs = self
+                                    .resolve_observation_by_artifact(h)
+                                    .ok_or_else(|| {
+                                        Error::Denied(format!(
+                                            "protocol extractor physical anchor '{h}' must resolve to an indexed on-wire observation for '{norm_origin}'"
+                                        ))
+                                    })?;
+                                let obs_orig = normalize_web_origin_url(&obs.origin)
+                                    .unwrap_or_else(|| obs.origin.trim().to_string());
+                                ensure(
+                                    obs.on_wire && obs_orig == norm_origin,
+                                    format!(
+                                        "protocol extractor physical anchor '{h}' must be an on-wire observation for '{norm_origin}'"
+                                    ),
+                                )?;
+                            }
+                        }
                     }
-                } else if sigs.len() < 32 {
-                    sigs.push(OriginFaultSignature {
-                        origin: norm_origin.clone(),
-                        status: *status,
-                        body_len: *body_len,
-                        body_fingerprint: fp,
-                        sample_paths: BTreeSet::new(),
-                        calibrated_by_ai: entry.actor != ActorRole::Operator,
-                        note: note.clone(),
-                    });
+                    self.origin_protocol_extractors
+                        .insert(norm_origin.clone(), spec.clone());
                 }
-                // Canary Blacklist backfill: any wire observation on `norm_origin` matching the
-                // calibrated fault baseline blacklists its extracted `business_code`.
-                let canary_codes: Vec<String> = self
-                    .method_wire_index
-                    .iter()
-                    .filter(|((orig, _, _), _)| orig == &norm_origin)
-                    .flat_map(|(_, bucket)| bucket.iter())
-                    .filter(|obs| {
-                        obs.on_wire
-                            && obs.status == Some(*status)
-                            && (*body_len == 0 || obs.body_len.abs_diff(*body_len) <= 4)
-                    })
-                    .filter_map(|obs| obs.business_code.clone())
-                    .collect();
-                if !canary_codes.is_empty() {
-                    let cal = self
-                        .origin_envelope_calibrations
-                        .entry(norm_origin)
+
+                let is_protocol_only = protocol_extractors.is_some() && *status == 0;
+                if !is_protocol_only {
+                    let raw_fp = body_contains.as_deref().map(str::trim).unwrap_or("");
+                    if !is_replay {
+                        ensure(
+                            (200..=599).contains(status),
+                            "origin_baseline_calibrated status must be in 200..=599",
+                        )?;
+                        if (200..300).contains(status) {
+                            ensure(
+                                !raw_fp.is_empty(),
+                                "origin_baseline_calibrated 2xx soft-error baseline requires a non-empty fault fingerprint",
+                            )?;
+                        }
+                        if let Some(bc) = body_contains {
+                            ensure(
+                                bc.len() <= MAX_SUMMARY_BYTES,
+                                "origin_baseline_calibrated body_contains exceeds 512 bytes",
+                            )?;
+                        }
+                        if let Some(n) = note {
+                            ensure(
+                                n.len() <= MAX_SUMMARY_BYTES,
+                                "origin_baseline_calibrated note exceeds 512 bytes",
+                            )?;
+                        }
+                    }
+                    let fp = if !raw_fp.is_empty() {
+                        raw_fp.to_owned()
+                    } else {
+                        format!("calibrated:{status}:{body_len}")
+                    };
+                    let sigs = self
+                        .origin_fault_baselines
+                        .entry(norm_origin.clone())
                         .or_default();
-                    for code in canary_codes {
-                        if cal.denied_codes.len() < 128 {
-                            cal.denied_codes.insert(code.clone());
+                    if let Some(existing) = sigs
+                        .iter_mut()
+                        .find(|s| s.status == *status && s.body_len == *body_len)
+                    {
+                        existing.body_fingerprint = fp;
+                        existing.calibrated_by_ai = entry.actor != ActorRole::Operator;
+                        if note.is_some() {
+                            existing.note = note.clone();
                         }
-                        if cal.success_codes.get(&code) == Some(&CalibrationSource::System1Advisory)
-                        {
-                            cal.success_codes.remove(&code);
+                    } else if sigs.len() < 32 {
+                        sigs.push(OriginFaultSignature {
+                            origin: norm_origin.clone(),
+                            status: *status,
+                            body_len: *body_len,
+                            body_fingerprint: fp,
+                            sample_paths: BTreeSet::new(),
+                            calibrated_by_ai: entry.actor != ActorRole::Operator,
+                            note: note.clone(),
+                        });
+                    }
+                    // Canary Blacklist backfill: any wire observation on `norm_origin` matching the
+                    // calibrated fault baseline blacklists its extracted `business_code`.
+                    let canary_codes: Vec<String> = self
+                        .method_wire_index
+                        .iter()
+                        .filter(|((orig, _, _), _)| orig == &norm_origin)
+                        .flat_map(|(_, bucket)| bucket.iter())
+                        .filter(|obs| {
+                            obs.on_wire
+                                && obs.status == Some(*status)
+                                && (*body_len == 0 || obs.body_len.abs_diff(*body_len) <= 4)
+                        })
+                        .filter_map(|obs| obs.business_code.clone())
+                        .collect();
+                    if !canary_codes.is_empty() {
+                        let cal = self
+                            .origin_envelope_calibrations
+                            .entry(norm_origin.clone())
+                            .or_default();
+                        for code in canary_codes {
+                            if cal.denied_codes.len() < 128 {
+                                cal.denied_codes.insert(code.clone());
+                            }
+                            if cal.success_codes.get(&code)
+                                == Some(&CalibrationSource::System1Advisory)
+                            {
+                                cal.success_codes.remove(&code);
+                            }
                         }
+                        self.refresh_origin_penetration_roles_2xx(&norm_origin);
                     }
                 }
             }
 
             Event::RiskCoverageRecorded { entry: cov } => {
-                if !is_replay {
-                    cov.validate()?;
-                } else {
-                    ensure(
-                        !cov.surface_key.trim().is_empty() && !cov.risk_area.trim().is_empty(),
-                        "risk_coverage surface_key and risk_area are required",
-                    )?;
-                }
-                for h in &cov.artifact_hashes {
-                    ensure(
-                        self.artifacts.contains_key(h),
-                        format!("risk_coverage cites unregistered artifact '{h}'"),
-                    )?;
-                }
-                if !is_replay
-                    && entry.actor != ActorRole::Operator
-                    && matches!(
-                        cov.outcome,
-                        RiskCoverageOutcome::NoIssueObserved | RiskCoverageOutcome::RuledOut
-                    )
-                {
-                    ensure(
-                        !cov.reason.trim().is_empty(),
-                        "NoIssueObserved and RuledOut require a non-empty reason",
-                    )?;
-                    ensure(
-                        cov.artifact_hashes
-                            .iter()
-                            .any(|h| self.is_target_measured_artifact(h)),
-                        "NoIssueObserved and RuledOut require at least one target-measured artifact_hash",
-                    )?;
-                }
-                let key = cov.canonical_key();
-                if !is_replay && !self.risk_coverage.contains_key(&key) {
-                    ensure(
-                        self.risk_coverage.len() < MAX_RISK_COVERAGE_ENTRIES,
-                        "Case risk_coverage limit (2048) reached",
-                    )?;
-                }
-                let mut stored = cov.clone();
-                stored.surface_key = stored.surface_key.trim().to_string();
-                stored.risk_area = stored.risk_area.trim().to_ascii_lowercase();
-                if stored.recorded_by.trim().is_empty() {
-                    stored.recorded_by = entry.actor_id.clone();
-                }
-                stored.updated_at_revision = entry.revision;
-                self.fold_risk_coverage_into_penetration_axes(&stored);
-                self.risk_coverage.insert(key, stored);
+                self.apply_single_risk_coverage(entry, cov, is_replay)?;
             }
 
             Event::TrafficImported { entries } => {
@@ -2716,51 +2746,13 @@ impl CaseState {
                 axes,
                 evidence_hashes,
             } => {
-                ensure(
-                    !axes.is_empty() && axes.len() <= 16,
-                    "operation_axes_evaluated requires between 1 and 16 axes",
+                self.apply_single_operation_axes(
+                    entry.revision,
+                    operation,
+                    axes,
+                    evidence_hashes,
+                    is_replay,
                 )?;
-                for h in evidence_hashes {
-                    ensure(
-                        valid_hash(h),
-                        "operation_axes_evaluated evidence_hash is malformed",
-                    )?;
-                    if !is_replay {
-                        ensure(
-                            self.artifacts.contains_key(h),
-                            format!("operation_axes_evaluated cites unregistered artifact '{h}'"),
-                        )?;
-                    }
-                }
-                let norm_op = FiveDimOperationKey::new(
-                    &operation.origin,
-                    &operation.path_template,
-                    &operation.method,
-                    &operation.operation,
-                    operation.credential_epoch,
-                );
-                if norm_op.credential_epoch == self.credential_epoch
-                    && (self.penetration_ledger.contains_key(&norm_op)
-                        || self.penetration_ledger.len() < MAX_ENDPOINT_NODES * 2)
-                {
-                    let auth_roles_count = self.known_auth_roles_count();
-                    let rec = self
-                        .penetration_ledger
-                        .entry(norm_op.clone())
-                        .or_insert_with(|| OperationPenetrationRecord {
-                            required_axes: derive_physical_required_axes(
-                                &norm_op.operation,
-                                auth_roles_count,
-                                false,
-                            ),
-                            key: norm_op,
-                            ..OperationPenetrationRecord::default()
-                        });
-                    rec.last_updated_revision = entry.revision;
-                    for &ax in axes {
-                        rec.mark_axis_evaluated(ax);
-                    }
-                }
             }
 
             Event::PendingChatHoldUpserted { hold } => {
@@ -2888,6 +2880,7 @@ impl CaseState {
                         self.policy.deny_rules.push(norm_rule);
                     }
                     let prune_msg = format!("Operator Endpoint Ban `{rule_label}`: {reason}");
+                    let mut ban_pruned_ids: Vec<String> = Vec::new();
                     for intent in self.intents.values_mut() {
                         if matches!(
                             intent.status,
@@ -2904,7 +2897,11 @@ impl CaseState {
                             intent.claimed_by = None;
                             intent.lease_expires_at_ms = None;
                             intent.updated_at_revision = entry.revision;
+                            ban_pruned_ids.push(intent.id.clone());
                         }
+                    }
+                    for pid in ban_pruned_ids {
+                        self.sync_anomaly_leads_for_intent_transition(&pid);
                     }
                 }
             }
@@ -3075,15 +3072,17 @@ impl CaseState {
                 }
                 let blocked_system1_deny = *source == CalibrationSource::System1Advisory
                     && *verdict == EnvelopeVerdict::BusinessDenied;
+                let mut added_deny = false;
                 if !code.is_empty() && code.len() <= 64 && !blocked_system1_deny {
                     let cal = self
                         .origin_envelope_calibrations
-                        .entry(norm_origin)
+                        .entry(norm_origin.clone())
                         .or_default();
                     match verdict {
                         EnvelopeVerdict::BusinessDenied => {
                             if cal.denied_codes.len() < 128 {
                                 cal.denied_codes.insert(code.to_string());
+                                added_deny = true;
                             }
                             if cal.success_codes.get(code)
                                 == Some(&CalibrationSource::System1Advisory)
@@ -3103,11 +3102,878 @@ impl CaseState {
                                 } else {
                                     cal.success_codes.insert(code.to_string(), *source);
                                 }
+                                added_deny = true;
                             }
                         }
                         EnvelopeVerdict::Ambiguous => {}
                     }
                 }
+                if added_deny {
+                    self.refresh_origin_penetration_roles_2xx(&norm_origin);
+                }
+            }
+
+            Event::AttemptStarted { attempt } => {
+                attempt.validate()?;
+                if !is_replay {
+                    let known_target = self.intents.contains_key(&attempt.intent_id)
+                        || (attempt.actor == ActorRole::Verifier
+                            && attempt
+                                .intent_id
+                                .strip_prefix("verify:")
+                                .is_some_and(|raw_fid| self.has_verifiable_finding_key(raw_fid)));
+                    ensure(
+                        known_target,
+                        format!("attempt references unknown intent '{}'", attempt.intent_id),
+                    )?;
+                    ensure(
+                        !self.attempts.contains_key(&attempt.id),
+                        format!("attempt '{}' already exists", attempt.id),
+                    )?;
+                    if let Some(ref ph) = attempt.prompt_snapshot_hash {
+                        ensure(
+                            self.artifacts.contains_key(ph),
+                            format!("attempt cites unregistered prompt_snapshot_hash '{ph}'"),
+                        )?;
+                    }
+                    if let Some(ref th) = attempt.tool_snapshot_hash {
+                        ensure(
+                            self.artifacts.contains_key(th),
+                            format!("attempt cites unregistered tool_snapshot_hash '{th}'"),
+                        )?;
+                    }
+                }
+                let mut stored = attempt.clone();
+                if stored.started_at_ms == 0 {
+                    stored.started_at_ms = entry.timestamp_ms;
+                }
+                stored.attribution_confidence = AttributionConfidence::Exact;
+                stored.updated_at_revision = entry.revision;
+                let by_int = self
+                    .attempts_by_intent
+                    .entry(stored.intent_id.clone())
+                    .or_default();
+                if !by_int.contains(&stored.id) {
+                    by_int.push(stored.id.clone());
+                }
+                if let Some(intent) = self.intents.get_mut(&stored.intent_id)
+                    && intent.status == IntentStatus::Claimed
+                    && intent.claimed_by.as_deref() == Some(stored.worker_id.as_str())
+                    && !stored.status.is_terminal()
+                {
+                    intent.active_attempt_id = Some(stored.id.clone());
+                    intent.updated_at_revision = entry.revision;
+                }
+                self.attempts.insert(stored.id.clone(), stored);
+            }
+
+            Event::AttemptFinished {
+                attempt_id,
+                outcome,
+                usage,
+                tool_call_count,
+                capsule_hash,
+            } => {
+                ensure(valid_id(attempt_id), "attempt_id is invalid")?;
+                if let Some(ch) = capsule_hash {
+                    ensure(valid_hash(ch), "attempt capsule_hash is malformed")?;
+                    if !is_replay {
+                        ensure(
+                            self.artifacts.contains_key(ch),
+                            format!("attempt_finished cites unregistered capsule_hash '{ch}'"),
+                        )?;
+                    }
+                }
+                if !is_replay {
+                    ensure(
+                        self.attempts.contains_key(attempt_id),
+                        format!("unknown attempt '{attempt_id}'"),
+                    )?;
+                }
+                let mut clear_intent_id: Option<String> = None;
+                if let Some(att) = self.attempts.get_mut(attempt_id) {
+                    if !att.status.is_terminal() {
+                        att.outcome = Some(*outcome);
+                        att.status = outcome.to_terminal_status();
+                        att.tokens_used = *usage;
+                        att.tool_call_count = *tool_call_count;
+                    } else if att.status != crate::attempt::AttemptStatus::OutcomeUnknown {
+                        if att.tokens_used.total_tokens == 0 && usage.total_tokens > 0 {
+                            att.tokens_used = *usage;
+                        }
+                        if att.tool_call_count == 0 && *tool_call_count > 0 {
+                            att.tool_call_count = *tool_call_count;
+                        }
+                    }
+                    if capsule_hash.is_some() {
+                        att.lineage_capsule_hash = capsule_hash.clone();
+                    }
+                    if att.finished_at_ms.is_none() {
+                        att.finished_at_ms = Some(entry.timestamp_ms);
+                    }
+                    att.updated_at_revision = entry.revision;
+                    clear_intent_id = Some(att.intent_id.clone());
+                }
+                if let Some(iid) = clear_intent_id
+                    && let Some(intent) = self.intents.get_mut(&iid)
+                {
+                    if intent.active_attempt_id.as_deref() == Some(attempt_id.as_str()) {
+                        intent.active_attempt_id = None;
+                    }
+                    if let Some(ch) = capsule_hash {
+                        intent.lineage_capsule_hash = Some(ch.clone());
+                    }
+                }
+            }
+
+            Event::EvidenceLinked { links } => {
+                ensure(
+                    !links.is_empty() && links.len() <= 256,
+                    "evidence_linked requires between 1 and 256 links",
+                )?;
+                self.apply_evidence_links_batch(links, is_replay)?;
+            }
+
+            Event::AttemptSettlementCommitted { commit } => {
+                ensure(
+                    valid_id(&commit.attempt_id),
+                    "settlement attempt_id is invalid",
+                )?;
+                ensure(
+                    valid_id(&commit.intent_id),
+                    "settlement intent_id is invalid",
+                )?;
+                ensure(
+                    valid_id(&commit.lease_owner),
+                    "settlement lease_owner is invalid",
+                )?;
+                ensure(
+                    commit.intent_after.id == commit.intent_id,
+                    "settlement intent_after.id must match commit.intent_id",
+                )?;
+                if let Some(ref ch) = commit.capsule_hash {
+                    ensure(valid_hash(ch), "settlement capsule_hash is malformed")?;
+                    if !is_replay {
+                        ensure(
+                            self.artifacts.contains_key(ch),
+                            format!("settlement cites unregistered capsule_hash '{ch}'"),
+                        )?;
+                    }
+                }
+
+                // 1. Validate lease & attempt fencing FIRST before touching any state!
+                if !is_replay {
+                    let cur_intent = self.intents.get(&commit.intent_id).ok_or_else(|| {
+                        Error::Denied(format!(
+                            "attempt settlement references unknown intent '{}'",
+                            commit.intent_id
+                        ))
+                    })?;
+                    let is_privileged_non_claimed = cur_intent.status != IntentStatus::Claimed
+                        && matches!(entry.actor, ActorRole::Lead | ActorRole::Operator);
+                    let is_claimed_by_lease_owner = cur_intent.status == IntentStatus::Claimed
+                        && cur_intent.claimed_by.as_deref() == Some(commit.lease_owner.as_str());
+                    ensure(
+                        is_claimed_by_lease_owner || is_privileged_non_claimed,
+                        format!(
+                            "fenced out: intent '{}' (status={:?}, claimed_by={:?}) is no longer owned by lease_owner '{}'",
+                            commit.intent_id,
+                            cur_intent.status,
+                            cur_intent.claimed_by,
+                            commit.lease_owner
+                        ),
+                    )?;
+                    if entry.actor == ActorRole::Worker {
+                        ensure(
+                            entry.actor_id == commit.lease_owner,
+                            format!(
+                                "fenced out: worker actor_id '{}' does not match commit.lease_owner '{}'",
+                                entry.actor_id, commit.lease_owner
+                            ),
+                        )?;
+                    }
+                    if let Some(ref active_aid) = cur_intent.active_attempt_id
+                        && active_aid != &commit.attempt_id
+                        && !matches!(entry.actor, ActorRole::Operator)
+                    {
+                        return Err(Error::Denied(format!(
+                            "fenced out: intent '{}' active_attempt_id '{}' supersedes attempt '{}'",
+                            commit.intent_id, active_aid, commit.attempt_id
+                        )));
+                    }
+                    if let Some(existing_att) = self.attempts.get(&commit.attempt_id) {
+                        ensure(
+                            existing_att.intent_id == commit.intent_id
+                                && existing_att.worker_id == commit.lease_owner,
+                            format!(
+                                "fenced out: attempt '{}' belongs to (intent='{}', worker='{}'), not ('{}', '{}')",
+                                commit.attempt_id,
+                                existing_att.intent_id,
+                                existing_att.worker_id,
+                                commit.intent_id,
+                                commit.lease_owner
+                            ),
+                        )?;
+                    }
+                }
+
+                // 2. Execute all bundled updates atomically on a staging clone so any validation
+                //    failure anywhere in the bundle produces ZERO partial mutations on `self`!
+                let mut stage = self.clone();
+                if !commit.evidence_links.is_empty() {
+                    ensure(
+                        commit.evidence_links.len() <= 256,
+                        "settlement evidence_links exceeds 256 limit",
+                    )?;
+                    stage.apply_evidence_links_batch(&commit.evidence_links, is_replay)?;
+                }
+                ensure(
+                    commit.risk_coverage.len() <= 128
+                        && commit.axes_evaluated.len() <= 128
+                        && commit.dead_ends.len() <= 64
+                        && commit.gaps.len() <= 64
+                        && commit.deferred_directions.len() <= 32
+                        && commit.blocked_edges.len() <= 64
+                        && commit.anomaly_leads.len() <= 64
+                        && commit.recon_notes.len()
+                            <= crate::recon_memory::MAX_RECON_NOTES_BATCH_LEN,
+                    "settlement bundle exceeds per-commit collection bounds",
+                )?;
+                for cov in &commit.risk_coverage {
+                    stage.apply_single_risk_coverage(entry, cov, is_replay)?;
+                }
+                for (op_key, axes, ev_hashes) in &commit.axes_evaluated {
+                    stage.apply_single_operation_axes(
+                        entry.revision,
+                        op_key,
+                        axes,
+                        ev_hashes,
+                        is_replay,
+                    )?;
+                }
+                for dead_end in &commit.dead_ends {
+                    if !is_replay {
+                        dead_end.validate()?;
+                    } else {
+                        ensure(
+                            !dead_end.fingerprint.trim().is_empty(),
+                            "dead_end fingerprint is required",
+                        )?;
+                    }
+                    let mut stored = dead_end.clone();
+                    stored.recorded_at_revision = entry.revision;
+                    stage.dead_ends.insert(stored.fingerprint.clone(), stored);
+                }
+                for gap in &commit.gaps {
+                    if !is_replay {
+                        gap.validate()?;
+                    } else {
+                        ensure(valid_id(&gap.id), "gap id is invalid")?;
+                    }
+                    let mut stored = gap.clone();
+                    stored.updated_at_revision = entry.revision;
+                    stage.gaps.insert(stored.id.clone(), stored);
+                }
+                for deferral in &commit.deferred_directions {
+                    if !is_replay {
+                        deferral.validate()?;
+                    } else {
+                        ensure(valid_id(&deferral.id), "deferred direction id is invalid")?;
+                    }
+                    let mut next = deferral.clone();
+                    if let Some(prev) = stage.deferred_directions.get(&next.id) {
+                        if next.created_at_ms == 0 {
+                            next.created_at_ms = prev.created_at_ms;
+                        }
+                    } else if next.created_at_ms == 0 {
+                        next.created_at_ms = entry.timestamp_ms;
+                    }
+                    if next.updated_at_ms == 0 {
+                        next.updated_at_ms = entry.timestamp_ms;
+                    }
+                    stage.deferred_directions.insert(next.id.clone(), next);
+                }
+                for edge in &commit.blocked_edges {
+                    if !is_replay {
+                        edge.validate()?;
+                    } else {
+                        ensure(
+                            !edge.surface_key.trim().is_empty(),
+                            "blocked_edge surface_key is required",
+                        )?;
+                    }
+                    let key = edge.surface_key.trim().to_string();
+                    if stage.blocked_edges.contains_key(&key) || stage.blocked_edges.len() < 1024 {
+                        let mut stored = edge.clone();
+                        stored.surface_key = key.clone();
+                        stage.blocked_edges.insert(key, stored);
+                    }
+                }
+                for lead in &commit.anomaly_leads {
+                    if !is_replay {
+                        lead.validate()?;
+                        for h in &lead.evidence_artifact_hashes {
+                            ensure(
+                                stage.artifacts.contains_key(h)
+                                    || stage.resolve_observation_by_artifact(h).is_some(),
+                                format!("anomaly_lead cites unregistered artifact '{h}'"),
+                            )?;
+                        }
+                    } else {
+                        ensure(valid_id(&lead.id), "anomaly lead id is invalid")?;
+                    }
+                    stage.upsert_anomaly_lead(lead.clone(), entry.revision);
+                }
+                for note in &commit.recon_notes {
+                    stage.apply_single_cognition_note(entry, note, is_replay)?;
+                }
+
+                let mut intent_next = commit.intent_after.clone();
+                intent_next.active_attempt_id = None;
+                if let Some(ref ch) = commit.capsule_hash {
+                    intent_next.lineage_capsule_hash = Some(ch.clone());
+                }
+                stage.apply_intent_upserted_core(entry, &intent_next, is_replay, raw_line)?;
+
+                let terminal_status = commit.attempt_outcome.to_terminal_status();
+                if let Some(att) = stage.attempts.get_mut(&commit.attempt_id) {
+                    att.outcome = Some(commit.attempt_outcome);
+                    att.status = terminal_status;
+                    att.tokens_used = commit.usage;
+                    att.tool_call_count = commit.tool_call_count;
+                    if commit.capsule_hash.is_some() {
+                        att.lineage_capsule_hash = commit.capsule_hash.clone();
+                    }
+                    att.finished_at_ms = Some(entry.timestamp_ms);
+                    att.updated_at_revision = entry.revision;
+                } else {
+                    let synthesized = Attempt {
+                        id: commit.attempt_id.clone(),
+                        intent_id: commit.intent_id.clone(),
+                        hypothesis_id: intent_next.hypothesis_id.clone(),
+                        parent_attempt_id: None,
+                        worker_id: commit.lease_owner.clone(),
+                        actor: entry.actor,
+                        model_route: String::new(),
+                        provider_id: None,
+                        prompt_snapshot_hash: None,
+                        tool_snapshot_hash: None,
+                        started_at_ms: entry.timestamp_ms,
+                        finished_at_ms: Some(entry.timestamp_ms),
+                        status: terminal_status,
+                        turn_budget: 0,
+                        token_budget: None,
+                        tokens_used: commit.usage,
+                        tool_call_count: commit.tool_call_count,
+                        lineage_capsule_hash: commit.capsule_hash.clone(),
+                        outcome: Some(commit.attempt_outcome),
+                        mounted_card_ids: BTreeSet::new(),
+                        explicitly_cited_card_ids: BTreeSet::new(),
+                        attribution_confidence: AttributionConfidence::Inferred,
+                        updated_at_revision: entry.revision,
+                    };
+                    let by_int = stage
+                        .attempts_by_intent
+                        .entry(commit.intent_id.clone())
+                        .or_default();
+                    if !by_int.contains(&commit.attempt_id) {
+                        by_int.push(commit.attempt_id.clone());
+                    }
+                    stage
+                        .attempts
+                        .insert(commit.attempt_id.clone(), synthesized);
+                }
+
+                *self = stage;
+            }
+
+            Event::OobCanaryRegistered { canary } => {
+                canary.validate()?;
+                if !is_replay {
+                    if let Some(ref dh) = canary.delivery_artifact_hash {
+                        ensure(
+                            self.artifacts.contains_key(dh),
+                            format!(
+                                "oob_canary_registered cites unregistered delivery_artifact_hash '{dh}'"
+                            ),
+                        )?;
+                    }
+                    if let Some(ref eid) = canary.execution_id {
+                        ensure(
+                            self.executions.contains_key(eid),
+                            format!("oob_canary_registered cites unknown execution_id '{eid}'"),
+                        )?;
+                    }
+                    if !self.oob_canaries.contains_key(&canary.token) {
+                        ensure(
+                            self.oob_canaries.len() < 2048,
+                            "Case oob_canaries limit (2048) reached",
+                        )?;
+                    }
+                }
+                let mut stored = canary.clone();
+                if stored.registered_at_ms == 0 {
+                    stored.registered_at_ms = entry.timestamp_ms;
+                }
+                stored.updated_at_revision = entry.revision;
+                if let Some(prev) = self.oob_canaries.get(&stored.token) {
+                    if stored.hits.is_empty() && !prev.hits.is_empty() {
+                        stored.hits = prev.hits.clone();
+                    }
+                    if stored.attempt_id.is_none() {
+                        stored.attempt_id = prev.attempt_id.clone();
+                    }
+                    if stored.execution_id.is_none() {
+                        stored.execution_id = prev.execution_id.clone();
+                    }
+                    if stored.delivery_artifact_hash.is_none() {
+                        stored.delivery_artifact_hash = prev.delivery_artifact_hash.clone();
+                    }
+                }
+                self.oob_canaries.insert(stored.token.clone(), stored);
+            }
+
+            Event::OobCallbackHit { token, hit } => {
+                ensure(
+                    crate::model::valid_oob_token(token),
+                    "oob_callback_hit token is invalid",
+                )?;
+                hit.validate()?;
+                if !is_replay {
+                    ensure(
+                        entry.actor == ActorRole::Runtime,
+                        "only Runtime OOB daemon may record OobCallbackHit",
+                    )?;
+                    ensure(
+                        self.artifacts.contains_key(&hit.callback_artifact_hash),
+                        format!(
+                            "oob_callback_hit cites unregistered callback_artifact_hash '{}'",
+                            hit.callback_artifact_hash
+                        ),
+                    )?;
+                    let canary_check = self.oob_canaries.get(token).ok_or_else(|| {
+                        Error::Denied(format!(
+                            "oob_callback_hit references unknown OOB canary token '{token}'"
+                        ))
+                    })?;
+                    if let Some(ref dh) = canary_check.delivery_artifact_hash {
+                        ensure(
+                            self.artifacts.contains_key(dh),
+                            format!("oob_callback_hit delivery anchor artifact '{dh}' is missing"),
+                        )?;
+                    }
+                    if let Some(ref eid) = canary_check.execution_id {
+                        ensure(
+                            self.executions.contains_key(eid),
+                            format!("oob_callback_hit delivery execution '{eid}' is missing"),
+                        )?;
+                    }
+                }
+                let mut reopen_hyp_id: Option<String> = None;
+                if let Some(canary) = self.oob_canaries.get_mut(token) {
+                    if !canary.hits.iter().any(|h| h.hit_id == hit.hit_id) && canary.hits.len() < 64
+                    {
+                        canary.hits.push(hit.clone());
+                    }
+                    canary.updated_at_revision = entry.revision;
+                    reopen_hyp_id = canary.hypothesis_id.clone();
+                }
+                if let Some(hid) = reopen_hyp_id
+                    && let Some(hyp) = self.hypotheses.get_mut(&hid)
+                    && matches!(
+                        hyp.status,
+                        HypothesisStatus::Inconclusive | HypothesisStatus::Parked
+                    )
+                {
+                    hyp.status = HypothesisStatus::Active;
+                    hyp.updated_at_revision = entry.revision;
+                }
+            }
+
+            Event::WirePlanExecuted { execution } => {
+                execution.validate()?;
+                if !is_replay {
+                    for h in execution.all_artifact_hashes() {
+                        ensure(
+                            self.artifacts.contains_key(&h),
+                            format!(
+                                "wire_plan_executed '{}' cites unregistered artifact '{}'",
+                                execution.id, h
+                            ),
+                        )?;
+                    }
+                    for nonce_key in &execution.refreshable_nonce_vars {
+                        ensure(
+                            !execution.frozen_bindings.contains_key(nonce_key),
+                            format!(
+                                "wire_plan_executed '{}' violates vault boundary: refreshable nonce/secret '{}' must never be persisted in frozen_bindings",
+                                execution.id, nonce_key
+                            ),
+                        )?;
+                    }
+                }
+                self.parameter_dataflow.observe_wire_plan_execution(
+                    execution,
+                    self.credential_epoch,
+                    entry.revision,
+                );
+                self.wire_plan_executions
+                    .insert(execution.id.clone(), (**execution).clone());
+            }
+
+            Event::WirePlanCrystallized {
+                plan,
+                source_execution_ids,
+            } => {
+                plan.validate()?;
+                if !is_replay {
+                    for eid in source_execution_ids {
+                        let exec = self.executions.get(eid).ok_or_else(|| {
+                            Error::Denied(format!(
+                                "wire_plan_crystallized '{}' references unknown source execution '{}'",
+                                plan.plan_id, eid
+                            ))
+                        })?;
+                        ensure(
+                            exec.endpoint.as_ref().is_some_and(|ep| ep.on_wire),
+                            format!(
+                                "wire_plan_crystallized '{}' source execution '{}' is not on_wire",
+                                plan.plan_id, eid
+                            ),
+                        )?;
+                    }
+                }
+                self.crystallized_wire_plans
+                    .insert(plan.plan_id.clone(), (**plan).clone());
+            }
+
+            Event::DifferentialExperimentRecorded { record } => {
+                ensure(
+                    valid_id(&record.id),
+                    "differential_experiment_recorded id is invalid",
+                )?;
+                record.experiment.validate()?;
+                if !is_replay {
+                    ensure(
+                        self.wire_plan_executions
+                            .contains_key(&record.wire_plan_execution_id),
+                        format!(
+                            "differential_experiment_recorded '{}' references unknown wire_plan_execution_id '{}'",
+                            record.id, record.wire_plan_execution_id
+                        ),
+                    )?;
+                    for h in [
+                        record.baseline_artifact_hash.as_deref(),
+                        record.perturbation_artifact_hash.as_deref(),
+                        record.readback_artifact_hash.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        ensure(
+                            self.artifacts.contains_key(h),
+                            format!(
+                                "differential_experiment_recorded '{}' cites unregistered artifact '{h}'",
+                                record.id
+                            ),
+                        )?;
+                    }
+                }
+                // Automatic Dual `EvidenceLink` Indexing (`v4.5` Wave 1B §3.3 & Review §4.3):
+                // simultaneously records `OwnerBaseline` + `Supporting` / `Contradicting` links across
+                // the primary hypothesis and declared competing hypotheses whenever an attempt_id
+                // and executed wire receipts exist.
+                if let Some(ref att_id) = record.attempt_id
+                    && let Some(wp_exec) = self
+                        .wire_plan_executions
+                        .get(&record.wire_plan_execution_id)
+                        .cloned()
+                {
+                    let find_exec_id_for_hash = |target_h: &str| -> Option<String> {
+                        wp_exec
+                            .step_receipts
+                            .iter()
+                            .chain(wp_exec.readback_receipts.iter())
+                            .find(|r| r.artifact_hash.as_deref() == Some(target_h))
+                            .and_then(|r| r.execution_id.clone())
+                            .or_else(|| {
+                                self.executions
+                                    .values()
+                                    .find(|e| e.artifact_hashes.contains(target_h))
+                                    .map(|e| e.id.clone())
+                            })
+                    };
+                    let mut auto_links = Vec::new();
+                    if let Some(ref bh) = record.baseline_artifact_hash
+                        && let Some(eid) = find_exec_id_for_hash(bh)
+                    {
+                        auto_links.push(EvidenceLink {
+                            attempt_id: att_id.clone(),
+                            execution_id: eid,
+                            artifact_hash: bh.clone(),
+                            relation: EvidenceRelation::OwnerBaseline,
+                            subject: EvidenceSubject::Hypothesis {
+                                id: record.experiment.hypothesis_id.clone(),
+                            },
+                            note: Some(format!(
+                                "DifferentialExperiment `{}` baseline arm",
+                                record.id
+                            )),
+                        });
+                    }
+                    let primary_ev_hash = record
+                        .readback_artifact_hash
+                        .as_ref()
+                        .or(record.perturbation_artifact_hash.as_ref())
+                        .or(record.baseline_artifact_hash.as_ref());
+                    if let Some(ph) = primary_ev_hash
+                        && let Some(eid) = find_exec_id_for_hash(ph)
+                    {
+                        match record.verdict {
+                            crate::wire_plan::ExperimentVerdict::SupportsHypothesis => {
+                                auto_links.push(EvidenceLink {
+                                    attempt_id: att_id.clone(),
+                                    execution_id: eid.clone(),
+                                    artifact_hash: ph.clone(),
+                                    relation: if record.readback_artifact_hash.as_ref() == Some(ph)
+                                    {
+                                        EvidenceRelation::Readback
+                                    } else {
+                                        EvidenceRelation::Supporting
+                                    },
+                                    subject: EvidenceSubject::Hypothesis {
+                                        id: record.experiment.hypothesis_id.clone(),
+                                    },
+                                    note: Some(record.summary.clone()),
+                                });
+                                for comp_id in &record.experiment.competing_hypothesis_ids {
+                                    if valid_id(comp_id) {
+                                        auto_links.push(EvidenceLink {
+                                            attempt_id: att_id.clone(),
+                                            execution_id: eid.clone(),
+                                            artifact_hash: ph.clone(),
+                                            relation: EvidenceRelation::Contradicting,
+                                            subject: EvidenceSubject::Hypothesis {
+                                                id: comp_id.clone(),
+                                            },
+                                            note: Some(format!(
+                                                "Disconfirmed by DifferentialExperiment `{}` supporting `{}`",
+                                                record.id, record.experiment.hypothesis_id
+                                            )),
+                                        });
+                                    }
+                                }
+                            }
+                            crate::wire_plan::ExperimentVerdict::RefutesHypothesis => {
+                                auto_links.push(EvidenceLink {
+                                    attempt_id: att_id.clone(),
+                                    execution_id: eid.clone(),
+                                    artifact_hash: ph.clone(),
+                                    relation: EvidenceRelation::Contradicting,
+                                    subject: EvidenceSubject::Hypothesis {
+                                        id: record.experiment.hypothesis_id.clone(),
+                                    },
+                                    note: Some(record.summary.clone()),
+                                });
+                                if record.experiment.competing_hypothesis_ids.len() == 1 {
+                                    let comp_id = &record.experiment.competing_hypothesis_ids[0];
+                                    if valid_id(comp_id) {
+                                        auto_links.push(EvidenceLink {
+                                            attempt_id: att_id.clone(),
+                                            execution_id: eid,
+                                            artifact_hash: ph.clone(),
+                                            relation: EvidenceRelation::Supporting,
+                                            subject: EvidenceSubject::Hypothesis {
+                                                id: comp_id.clone(),
+                                            },
+                                            note: Some(format!(
+                                                "Supported by DifferentialExperiment `{}` refuting `{}`",
+                                                record.id, record.experiment.hypothesis_id
+                                            )),
+                                        });
+                                    }
+                                }
+                            }
+                            crate::wire_plan::ExperimentVerdict::Inconclusive => {}
+                        }
+                    }
+                    if !auto_links.is_empty() {
+                        self.apply_evidence_links_batch(&auto_links, is_replay)?;
+                    }
+                }
+                self.differential_experiments
+                    .insert(record.id.clone(), (**record).clone());
+            }
+
+            Event::PendingMicroCriticUpserted { record } => {
+                if !is_replay && !valid_id(&record.id) {
+                    return Err(Error::Denied(format!(
+                        "invalid PendingMicroCritic id '{}'",
+                        record.id
+                    )));
+                }
+                self.pending_micro_critics
+                    .insert(record.id.clone(), (**record).clone());
+            }
+
+            Event::FindingPreflightRecorded {
+                finding_id,
+                receipt,
+            } => {
+                if !is_replay {
+                    if !self.findings.contains_key(finding_id) {
+                        return Err(Error::Denied(format!(
+                            "FindingPreflightRecorded references unknown finding '{finding_id}'"
+                        )));
+                    }
+                    if receipt.finding_id != *finding_id {
+                        return Err(Error::Denied(
+                            "FindingPreflightRecorded receipt finding_id mismatch".into(),
+                        ));
+                    }
+                }
+                let list = self
+                    .finding_preflight_receipts
+                    .entry(finding_id.clone())
+                    .or_default();
+                if list.len() >= 32 {
+                    list.remove(0);
+                }
+                list.push((**receipt).clone());
+            }
+
+            Event::ParameterDataflowObserved {
+                execution_id,
+                resp_body_keys,
+                secret_refs,
+            } => {
+                for sref in secret_refs {
+                    // Enforce Vault secret boundary: fingerprint must be <= 24 hex/prefix chars, NEVER raw secrets.
+                    if sref.secret_fingerprint.len() <= 24
+                        && !crate::redact::looks_like_inline_auth_token(&sref.secret_fingerprint)
+                    {
+                        self.parameter_dataflow.upsert_secret_ref(sref.clone());
+                    }
+                }
+                if let Some(obs) = self
+                    .executions
+                    .get(execution_id)
+                    .and_then(|ex| ex.endpoint.clone())
+                {
+                    let bounded_keys: Vec<String> = resp_body_keys
+                        .iter()
+                        .filter(|k| !k.trim().is_empty() && k.len() <= 128)
+                        .take(64)
+                        .cloned()
+                        .collect();
+                    self.parameter_dataflow.observe_endpoint_exchange(
+                        &obs,
+                        &bounded_keys,
+                        self.credential_epoch,
+                        entry.revision,
+                    );
+                    self.maybe_auto_activate_tier1_workflow_graph(
+                        &obs,
+                        &bounded_keys,
+                        entry.revision,
+                    );
+                }
+            }
+
+            Event::WorkflowStateGraphUpserted { graph } => {
+                if !is_replay && !valid_id(&graph.workflow_id) {
+                    return Err(Error::Denied(format!(
+                        "invalid WorkflowStateGraph id '{}'",
+                        graph.workflow_id
+                    )));
+                }
+                let mut stored = (**graph).clone();
+                stored.updated_at_revision = entry.revision;
+                for cov in stored.seed_default_transition_coverage() {
+                    let k = cov.key();
+                    if self.workflow_transition_coverage.len()
+                        < crate::workflow_state::MAX_WORKFLOW_TRANSITION_COVERAGE_ENTRIES
+                    {
+                        self.workflow_transition_coverage.entry(k).or_insert(cov);
+                    }
+                }
+                if self.workflow_state_graphs.len()
+                    < crate::workflow_state::MAX_WORKFLOW_STATE_GRAPHS
+                    || self.workflow_state_graphs.contains_key(&stored.workflow_id)
+                {
+                    self.workflow_state_graphs
+                        .insert(stored.workflow_id.clone(), stored);
+                }
+            }
+
+            Event::WorkflowTransitionCoverageRecorded { entry: cov } => {
+                let mut stored = (**cov).clone();
+                stored.updated_at_revision = entry.revision;
+                let k = stored.key();
+                if self.workflow_transition_coverage.len()
+                    < crate::workflow_state::MAX_WORKFLOW_TRANSITION_COVERAGE_ENTRIES
+                    || self.workflow_transition_coverage.contains_key(&k)
+                {
+                    self.workflow_transition_coverage.insert(k, stored);
+                }
+            }
+
+            Event::CapabilityContractBound {
+                primitive_id,
+                contract,
+            } => {
+                if !is_replay && !self.primitives.contains_key(primitive_id) {
+                    return Err(Error::Denied(format!(
+                        "CapabilityContractBound references unknown primitive '{primitive_id}'"
+                    )));
+                }
+                self.capability_contracts
+                    .insert(primitive_id.clone(), (**contract).clone());
+                self.reconcile_typed_capabilities_and_wakeup(entry.revision, entry.timestamp_ms);
+            }
+
+            Event::PrerequisiteSetBound {
+                subject_kind,
+                subject_id,
+                prerequisites,
+            } => {
+                match subject_kind.trim().to_ascii_lowercase().as_str() {
+                    "gap" => {
+                        self.gap_prerequisites
+                            .insert(subject_id.clone(), prerequisites.clone());
+                    }
+                    "blocked_edge" | "surface" => {
+                        self.surface_prerequisites
+                            .insert(subject_id.clone(), prerequisites.clone());
+                    }
+                    "intent" => {
+                        if let Some(it) = self.intents.get_mut(subject_id) {
+                            it.prerequisites = prerequisites.clone();
+                            it.updated_at_revision = entry.revision;
+                        }
+                    }
+                    other if !is_replay => {
+                        return Err(Error::Denied(format!(
+                            "unknown PrerequisiteSetBound subject_kind '{other}'"
+                        )));
+                    }
+                    _ => {}
+                }
+                self.reconcile_typed_capabilities_and_wakeup(entry.revision, entry.timestamp_ms);
+            }
+
+            Event::CrossOriginTrustEdgeUpserted { edge_id, edge } => {
+                if !is_replay {
+                    if !valid_id(edge_id) {
+                        return Err(Error::Denied(format!(
+                            "invalid CrossOriginTrustEdge id '{edge_id}'"
+                        )));
+                    }
+                    crate::capability::validate_trust_edge_within_case_scope(edge, &self.targets)?;
+                }
+                self.cross_origin_trust_edges
+                    .insert(edge_id.clone(), (**edge).clone());
+                self.reconcile_typed_capabilities_and_wakeup(entry.revision, entry.timestamp_ms);
             }
 
             Event::Unknown => {
@@ -3123,6 +3989,8 @@ impl CaseState {
         if entry.actor == ActorRole::Operator && !matches!(entry.event, Event::CaseOpened { .. }) {
             self.last_operator_action_revision = entry.revision;
         }
+        self.active_clock
+            .observe_event_timestamp(entry.timestamp_ms);
         self.head_hash = entry.hash.clone();
         Ok(())
     }
@@ -3203,10 +4071,27 @@ impl CaseState {
         revision: u64,
         provenance: &str,
     ) {
-        if is_static_asset_path(&obs.path) {
+        let is_pure_static_read = matches!(
+            obs.method.trim().to_ascii_uppercase().as_str(),
+            "GET" | "HEAD" | "OPTIONS" | "*"
+        ) && is_static_asset_path(&obs.path)
+            && !obs.path.contains('?')
+            && !obs.vector.trim().starts_with("param:")
+            && obs.req_body_keys.is_empty()
+            && !obs.content_type.as_deref().is_some_and(|ct| {
+                let lc = ct.to_ascii_lowercase();
+                lc.contains("json") || lc.contains("graphql") || lc.contains("xml")
+            });
+        if is_pure_static_read {
             return;
         }
-        self.fold_penetration_observation(obs, None, false, None, revision);
+        let is_greybox_static = !obs.on_wire
+            && (matches!(provenance, "greybox_sourcemap" | "greybox_repo")
+                || provenance.starts_with("greybox_sourcemap:")
+                || provenance.starts_with("greybox_repo:"));
+        if !is_greybox_static {
+            self.fold_penetration_observation(obs, None, false, None, revision);
+        }
         let key = format!("{}{}", obs.origin, obs.path_template);
         if !self.endpoints.contains_key(&key) {
             if !obs.on_wire {
@@ -3221,14 +4106,27 @@ impl CaseState {
                 }
             }
             if self.endpoints.len() >= MAX_ENDPOINT_NODES {
-                // Evict one self-reported-only node if needed to make room for real wire traffic.
-                if obs.on_wire
-                    && let Some(evict_key) = self
-                        .endpoints
+                // Evict one self-reported-only or unprobed static/greybox node to make room for real wire traffic.
+                let evict_candidate = if obs.on_wire {
+                    self.endpoints
                         .iter()
                         .find(|(_, n)| n.self_reported_only())
                         .map(|(k, _)| k.clone())
-                {
+                        .or_else(|| {
+                            self.endpoints
+                                .values()
+                                .filter(|n| !n.probed())
+                                .min_by(|a, b| {
+                                    a.last_seen_revision
+                                        .cmp(&b.last_seen_revision)
+                                        .then_with(|| a.key.cmp(&b.key))
+                                })
+                                .map(|n| n.key.clone())
+                        })
+                } else {
+                    None
+                };
+                if let Some(evict_key) = evict_candidate {
                     self.endpoints.remove(&evict_key);
                     self.endpoint_nodes_dropped = self.endpoint_nodes_dropped.saturating_add(1);
                 } else {
@@ -3274,6 +4172,12 @@ impl CaseState {
             node.denied_attempts = node.denied_attempts.saturating_add(1);
         }
         let method = node.methods.entry(obs.method.clone()).or_default();
+        if matches!(
+            provenance,
+            "static_confirmed" | "openapi" | "traffic_import" | "sitemap"
+        ) {
+            method.static_confirmed = true;
+        }
         if !not_sent && !discovered {
             method.request_count = method.request_count.saturating_add(1);
             method.last_status = obs.status;
@@ -3286,12 +4190,42 @@ impl CaseState {
         {
             method.statuses.push(status);
         }
-        if method.vectors.len() >= crate::model::MAX_ENDPOINT_VECTORS_PER_METHOD
-            && !method.vectors.contains_key(&obs.vector)
-        {
-            return;
-        }
-        let vector = method.vectors.entry(obs.vector.clone()).or_default();
+        let eff_op = obs.effective_operation();
+        let raw_vec = obs.vector.trim();
+        let norm_vec = if raw_vec.is_empty() && eff_op != EndpointObservation::DEFAULT_OPERATION {
+            format!("op:{eff_op}")
+        } else {
+            raw_vec.to_string()
+        };
+        let target_vec_key = if norm_vec.starts_with("op:") {
+            if method.vectors.contains_key(&norm_vec) || norm_vec == OPERATION_VECTOR_OVERFLOW_KEY {
+                norm_vec
+            } else {
+                let op_count = method
+                    .vectors
+                    .keys()
+                    .filter(|k| k.starts_with("op:") && k.as_str() != OPERATION_VECTOR_OVERFLOW_KEY)
+                    .count();
+                if op_count < MAX_OPERATION_VECTORS_PER_METHOD {
+                    norm_vec
+                } else {
+                    OPERATION_VECTOR_OVERFLOW_KEY.to_string()
+                }
+            }
+        } else {
+            let non_op_count = method
+                .vectors
+                .keys()
+                .filter(|k| !k.starts_with("op:"))
+                .count();
+            if non_op_count >= crate::model::MAX_ENDPOINT_VECTORS_PER_METHOD
+                && !method.vectors.contains_key(&norm_vec)
+            {
+                return;
+            }
+            norm_vec
+        };
+        let vector = method.vectors.entry(target_vec_key).or_default();
         if vector.roles.len() >= crate::model::MAX_ENDPOINT_ROLES_PER_VECTOR
             && !vector.roles.contains_key(&obs.role)
         {
@@ -3341,11 +4275,496 @@ impl CaseState {
         outcome.last_seen_revision = revision;
         outcome.last_seen_at_ms = obs.observed_at_ms;
         outcome.last_body_len = obs.body_len;
+        outcome.last_business_code = obs.business_code.clone();
+        outcome.last_content_type = obs.content_type.clone();
+        outcome.last_envelope_deny_hint = obs.response_envelope_deny_hint;
+        outcome.last_physical_verdict = obs.envelope_verdict;
         outcome.same_outcome_streak = if same_status_and_size {
             outcome.same_outcome_streak.saturating_add(1)
         } else {
             0
         };
+    }
+
+    pub(super) fn apply_evidence_links_batch(
+        &mut self,
+        links: &[EvidenceLink],
+        is_replay: bool,
+    ) -> Result<()> {
+        for link in links {
+            if !is_replay {
+                link.validate()?;
+                ensure(
+                    self.artifacts.contains_key(&link.artifact_hash),
+                    format!(
+                        "evidence_link cites unregistered artifact '{}'",
+                        link.artifact_hash
+                    ),
+                )?;
+            } else {
+                ensure(
+                    valid_hash(&link.artifact_hash),
+                    "evidence_link artifact_hash is malformed",
+                )?;
+            }
+            let idx = self.evidence_links.len();
+            let subj_key = link.subject.index_key();
+            self.evidence_by_subject
+                .entry(subj_key)
+                .or_default()
+                .push(idx);
+            self.evidence_by_artifact
+                .entry(link.artifact_hash.clone())
+                .or_default()
+                .push(idx);
+            self.evidence_links.push(link.clone());
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply_single_risk_coverage(
+        &mut self,
+        entry: &LedgerEntry,
+        cov: &RiskCoverageEntry,
+        is_replay: bool,
+    ) -> Result<()> {
+        if !is_replay {
+            cov.validate()?;
+        } else {
+            ensure(
+                !cov.surface_key.trim().is_empty() && !cov.risk_area.trim().is_empty(),
+                "risk_coverage surface_key and risk_area are required",
+            )?;
+        }
+        for h in &cov.artifact_hashes {
+            ensure(
+                self.artifacts.contains_key(h),
+                format!("risk_coverage cites unregistered artifact '{h}'"),
+            )?;
+        }
+        if !is_replay
+            && entry.actor != ActorRole::Operator
+            && matches!(
+                cov.outcome,
+                RiskCoverageOutcome::NoIssueObserved | RiskCoverageOutcome::RuledOut
+            )
+        {
+            ensure(
+                !cov.reason.trim().is_empty(),
+                "NoIssueObserved and RuledOut require a non-empty reason",
+            )?;
+            ensure(
+                cov.artifact_hashes
+                    .iter()
+                    .any(|h| self.is_target_measured_artifact(h)),
+                "NoIssueObserved and RuledOut require at least one target-measured artifact_hash",
+            )?;
+            let key_check = cov.canonical_key();
+            let active_reported_here = self.risk_coverage.get(&key_check).is_some_and(|prev| {
+                prev.outcome == RiskCoverageOutcome::Reported
+                    && prev.finding_id.as_deref().is_some_and(|fid| {
+                        self.findings
+                            .get(fid)
+                            .is_some_and(|f| f.status != FindingStatus::Rejected)
+                    })
+            });
+            if active_reported_here
+                || self.has_active_finding_covering_risk_surface(&cov.surface_key, &cov.risk_area)
+            {
+                return Err(Error::Denied(format!(
+                    "cannot record {:?} on '{}' under '{}': concrete surface is already covered by an active non-Rejected Finding",
+                    cov.outcome, cov.surface_key, cov.risk_area
+                )));
+            }
+        }
+        let key = cov.canonical_key();
+        if !is_replay && !self.risk_coverage.contains_key(&key) {
+            ensure(
+                self.risk_coverage.len() < MAX_RISK_COVERAGE_ENTRIES,
+                "Case risk_coverage limit (2048) reached",
+            )?;
+        }
+        let mut stored = cov.clone();
+        stored.surface_key = stored.surface_key.trim().to_string();
+        stored.risk_area = stored.risk_area.trim().to_ascii_lowercase();
+        if stored.recorded_by.trim().is_empty() {
+            stored.recorded_by = entry.actor_id.clone();
+        }
+        stored.updated_at_revision = entry.revision;
+        self.fold_risk_coverage_into_penetration_axes(&stored);
+        self.risk_coverage.insert(key, stored);
+        Ok(())
+    }
+
+    pub(super) fn apply_single_operation_axes(
+        &mut self,
+        revision: u64,
+        operation: &FiveDimOperationKey,
+        axes: &BTreeSet<RequiredAxis>,
+        evidence_hashes: &BTreeSet<String>,
+        is_replay: bool,
+    ) -> Result<()> {
+        ensure(
+            !axes.is_empty() && axes.len() <= 16,
+            "operation_axes_evaluated requires between 1 and 16 axes",
+        )?;
+        for h in evidence_hashes {
+            ensure(
+                valid_hash(h),
+                "operation_axes_evaluated evidence_hash is malformed",
+            )?;
+            if !is_replay {
+                ensure(
+                    self.artifacts.contains_key(h),
+                    format!("operation_axes_evaluated cites unregistered artifact '{h}'"),
+                )?;
+            }
+        }
+        let norm_op = FiveDimOperationKey::new(
+            &operation.origin,
+            &operation.path_template,
+            &operation.method,
+            &operation.operation,
+            operation.credential_epoch,
+        );
+        if norm_op.credential_epoch == self.credential_epoch
+            && (is_replay || self.is_business_operation_eligible_for_axes(&norm_op))
+            && (self.penetration_ledger.contains_key(&norm_op)
+                || self.penetration_ledger.len() < MAX_ENDPOINT_NODES * 2)
+        {
+            let auth_roles_count = self.known_auth_roles_count_for_origin(&norm_op.origin);
+            let rec = self
+                .penetration_ledger
+                .entry(norm_op.clone())
+                .or_insert_with(|| OperationPenetrationRecord {
+                    required_axes: derive_physical_required_axes(
+                        &norm_op.operation,
+                        auth_roles_count,
+                        false,
+                    ),
+                    key: norm_op,
+                    ..OperationPenetrationRecord::default()
+                });
+            rec.last_updated_revision = revision;
+            for &ax in axes {
+                rec.mark_axis_evaluated(ax);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply_intent_upserted_core(
+        &mut self,
+        entry: &LedgerEntry,
+        intent: &Intent,
+        is_replay: bool,
+        raw_line: Option<&str>,
+    ) -> Result<()> {
+        intent.validate()?;
+        let mut stored = intent.clone();
+        if let Some(ref area) = stored.risk_area {
+            stored.risk_area = Some(
+                crate::model::normalize_risk_area(area)
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| area.trim().to_ascii_lowercase()),
+            );
+        }
+        stored.updated_at_revision = entry.revision;
+        if stored.status != IntentStatus::Parked {
+            stored.parked_by_guard = false;
+        }
+        let was_already_settled_verdict = self.intents.get(&stored.id).is_some_and(|p| {
+            matches!(p.status, IntentStatus::Completed | IntentStatus::Exhausted)
+                && p.settlement_verdict.is_some()
+        });
+        if !is_replay
+            && entry.actor == ActorRole::Runtime
+            && intent.system1_origin.is_some()
+            && let Some(prev) = self.intents.get(&stored.id)
+            && prev
+                .created_by_role
+                .is_some_and(|r| r != ActorRole::Runtime)
+        {
+            return Err(Error::Denied(format!(
+                "non-Runtime actor {:?} already squatted kernel System-1 intent id '{}'",
+                prev.created_by_role, stored.id
+            )));
+        }
+        if let Some(prev) = self.intents.get(&stored.id) {
+            stored.created_by_role = prev.created_by_role.or(Some(entry.actor));
+            stored.system1_origin = prev
+                .system1_origin
+                .or(if entry.actor == ActorRole::Runtime {
+                    intent.system1_origin
+                } else {
+                    None
+                });
+            if !is_replay
+                && matches!(
+                    prev.status,
+                    IntentStatus::Completed | IntentStatus::Pruned | IntentStatus::Merged
+                )
+                && stored.status == IntentStatus::Open
+                && matches!(entry.actor, ActorRole::Worker | ActorRole::Strategist)
+            {
+                return Err(Error::Denied(format!(
+                    "{:?} cannot reopen terminal {:?} intent '{}' back to Open",
+                    entry.actor, prev.status, stored.id
+                )));
+            }
+            if prev.status == IntentStatus::HoldDeferred
+                && stored.status == IntentStatus::HoldDeferred
+            {
+                if !stored.deferred_by_focus {
+                    stored.deferred_by_focus = prev.deferred_by_focus;
+                }
+                if stored.hold_reason.is_none() {
+                    stored.hold_reason = prev.hold_reason.clone();
+                }
+            }
+            if stored.outcome_summary.is_none() {
+                stored.outcome_summary = prev.outcome_summary.clone();
+            }
+            if stored.parent_intent_id.is_none() {
+                stored.parent_intent_id = prev.parent_intent_id.clone();
+            }
+            if stored.lineage_capsule_hash.is_none() {
+                stored.lineage_capsule_hash = prev.lineage_capsule_hash.clone();
+            }
+            if stored.hypothesis_id.is_none() {
+                stored.hypothesis_id = prev.hypothesis_id.clone();
+            }
+            if stored.attempt_count == 0 {
+                stored.attempt_count = prev.attempt_count;
+            }
+            if stored.panic_count == 0 {
+                stored.panic_count = prev.panic_count;
+            }
+            if stored.evidence_artifact_hashes.is_empty() {
+                stored.evidence_artifact_hashes = prev.evidence_artifact_hashes.clone();
+            }
+            if stored.escalation_tier == 0 {
+                stored.escalation_tier = prev.escalation_tier;
+            }
+            if stored.domain_cell.is_none() {
+                stored.domain_cell = prev.domain_cell.clone();
+            }
+            if stored.risk_area.is_none() {
+                stored.risk_area = prev.risk_area.clone();
+            }
+            if stored.settlement_verdict.is_none() {
+                stored.settlement_verdict = prev.settlement_verdict.clone();
+            }
+            if !stored.fast_settlement_only
+                && stored.status == prev.status
+                && stored.escalation_tier <= prev.escalation_tier
+                && stored.attempt_count <= prev.attempt_count
+            {
+                stored.fast_settlement_only = prev.fast_settlement_only;
+            }
+            if !stored.mutates_shared_session
+                && raw_line.is_some_and(|l| !l.contains("\"mutates_shared_session\""))
+            {
+                stored.mutates_shared_session = prev.mutates_shared_session;
+            }
+            if stored.seam_depth == 0 {
+                stored.seam_depth = prev.seam_depth;
+            }
+            if stored.setup_chain.is_empty() && !prev.setup_chain.is_empty() {
+                stored.setup_chain = prev.setup_chain.clone();
+            }
+            if stored.surface_profile == SurfaceProfile::HttpCore
+                && prev.surface_profile != SurfaceProfile::HttpCore
+                && raw_line.is_some_and(|l| !l.contains("\"surface_profile\""))
+            {
+                stored.surface_profile = prev.surface_profile;
+            }
+            if stored.created_at_ms == 0 {
+                stored.created_at_ms = prev.created_at_ms;
+            }
+            let active_foreign_lease = prev.status == IntentStatus::Claimed
+                && prev
+                    .lease_expires_at_ms
+                    .is_some_and(|exp| exp > entry.timestamp_ms)
+                && prev.claimed_by.as_deref() != Some(entry.actor_id.as_str())
+                && entry.actor != ActorRole::Operator;
+            if active_foreign_lease && stored.status == IntentStatus::Open {
+                stored.status = IntentStatus::Claimed;
+                stored.claimed_by = prev.claimed_by.clone();
+                stored.lease_expires_at_ms = prev.lease_expires_at_ms;
+                stored.active_attempt_id = prev.active_attempt_id.clone();
+            } else {
+                match stored.status {
+                    IntentStatus::Claimed => {
+                        if stored.claimed_by.is_none() {
+                            stored.claimed_by = prev.claimed_by.clone();
+                        }
+                        if stored.lease_expires_at_ms.is_none() {
+                            stored.lease_expires_at_ms = prev.lease_expires_at_ms;
+                        }
+                        if stored.active_attempt_id.is_none() {
+                            stored.active_attempt_id = prev.active_attempt_id.clone();
+                        }
+                    }
+                    IntentStatus::Open
+                    | IntentStatus::Parked
+                    | IntentStatus::HoldDeferred
+                    | IntentStatus::Exhausted => {
+                        stored.claimed_by = None;
+                        stored.lease_expires_at_ms = None;
+                        stored.active_attempt_id = None;
+                    }
+                    IntentStatus::Completed | IntentStatus::Pruned | IntentStatus::Merged => {
+                        stored.active_attempt_id = None;
+                    }
+                }
+            }
+        } else {
+            stored.created_by_role = Some(entry.actor);
+            if entry.actor != ActorRole::Runtime {
+                stored.system1_origin = None;
+            } else if is_replay && stored.system1_origin.is_none() {
+                stored.system1_origin = match entry.actor_id.as_str() {
+                    "anomaly-triage" => {
+                        if stored.id.starts_with("int-oracle-verify-") {
+                            Some(crate::cognition::System1IntentOrigin::ErrorOracleFastVerify)
+                        } else if !stored.fills_gap_ids.is_empty()
+                            || stored.title.contains("CapabilityUnlock")
+                        {
+                            Some(crate::cognition::System1IntentOrigin::CapabilityUnlockStrike)
+                        } else {
+                            Some(crate::cognition::System1IntentOrigin::AnomalyDeepStrike)
+                        }
+                    }
+                    "tier0-seeder" | "origin-baseline-seeder" => {
+                        Some(crate::cognition::System1IntentOrigin::Tier0SeedRecon)
+                    }
+                    "epoch-recon-seeder" => {
+                        Some(crate::cognition::System1IntentOrigin::EpochSurfaceRecon)
+                    }
+                    "completion-gate" => {
+                        Some(crate::cognition::System1IntentOrigin::CompletionSweep)
+                    }
+                    _ => None,
+                };
+            }
+        }
+        if stored.status == IntentStatus::HoldDeferred {
+            stored.claimed_by = None;
+            stored.lease_expires_at_ms = None;
+            stored.active_attempt_id = None;
+        } else {
+            stored.deferred_by_focus = false;
+            stored.hold_reason = None;
+        }
+        if stored.created_at_ms == 0 {
+            stored.created_at_ms = entry.timestamp_ms;
+        }
+        if let Some(ref pid) = stored.parent_intent_id
+            && let Some(parent) = self.intents.get(pid)
+        {
+            stored.seam_depth = parent.seam_depth.saturating_add(1);
+        }
+        if !(entry.actor == ActorRole::Operator
+            && intent.tactical_phase != TacticalPhase::default())
+        {
+            stored.tactical_phase = self.derive_tactical_phase(&stored);
+        }
+        if !is_replay
+            && intent.settlement_verdict.is_some()
+            && let Some(ref verdict) = stored.settlement_verdict
+        {
+            self.validate_settlement_verdict(entry.actor, &stored, verdict, 8)?;
+        }
+        let missing_parked_by_guard_field =
+            raw_line.is_some_and(|l| !l.contains("\"parked_by_guard\""));
+        if is_replay
+            && missing_parked_by_guard_field
+            && stored.status == IntentStatus::Parked
+            && !stored.parked_by_guard
+            && stored
+                .outcome_summary
+                .as_deref()
+                .is_some_and(|s| s.starts_with("[STALLGUARD]"))
+        {
+            stored.parked_by_guard = true;
+        }
+        let entry_ts = entry.timestamp_ms;
+        self.intent_activity_ms
+            .entry(stored.id.clone())
+            .and_modify(|(_, last)| *last = (*last).max(entry_ts))
+            .or_insert((entry_ts, entry_ts));
+        if stored.status == IntentStatus::Completed {
+            for def in self.deferred_directions.values_mut() {
+                if !def.resolved && def.related_intent_ids.contains(&stored.id) {
+                    def.resolved = true;
+                    def.updated_at_ms = entry_ts;
+                }
+            }
+            let evaluated_conclusion = !matches!(
+                stored.settlement_verdict,
+                Some(SettlementVerdict::Opaque { .. } | SettlementVerdict::GateBlocked { .. })
+            );
+            if evaluated_conclusion {
+                for gid in &stored.fills_gap_ids {
+                    if let Some(gap) = self.gaps.get_mut(gid)
+                        && gap.status == GapStatus::Bridged
+                    {
+                        gap.status = GapStatus::Closed;
+                        gap.updated_at_revision = entry.revision;
+                    }
+                }
+            }
+        }
+        if !was_already_settled_verdict
+            && matches!(
+                stored.status,
+                IntentStatus::Completed | IntentStatus::Exhausted
+            )
+        {
+            self.fold_completed_intent_outer_gate_defended(&stored);
+        }
+        let intent_id_for_leads = stored.id.clone();
+        let transitioned_terminal_status = stored.status;
+        self.intents.insert(stored.id.clone(), stored);
+        self.sync_anomaly_leads_for_intent_transition(&intent_id_for_leads);
+
+        // `v4.5` `G-05`: Symmetric DAG wakeup — if a prerequisite intent in `depends_on_intent_ids`
+        // reaches a terminal state AFTER all `required_capabilities` of a capability-parked
+        // dependent intent were already satisfied, wake that dependent `Parked -> Open` now so it
+        // never deadlocks waiting for another redundant `PrimitiveRecorded` event.
+        if matches!(
+            transitioned_terminal_status,
+            IntentStatus::Completed
+                | IntentStatus::Merged
+                | IntentStatus::Pruned
+                | IntentStatus::Exhausted
+        ) {
+            let ready_dependents: Vec<String> = self
+                .intents
+                .iter()
+                .filter(|(_, cand)| {
+                    cand.status == IntentStatus::Parked
+                        && !cand.parked_by_guard
+                        && cand.depends_on_intent_ids.contains(&intent_id_for_leads)
+                        && (!cand.required_capabilities.is_empty()
+                            || !cand.source_primitive_ids.is_empty())
+                        && self.is_intent_dag_ready_at(cand, entry.timestamp_ms)
+                })
+                .map(|(iid, _)| iid.clone())
+                .collect();
+            for dep_iid in ready_dependents {
+                if let Some(dep_intent) = self.intents.get_mut(&dep_iid) {
+                    dep_intent.status = IntentStatus::Open;
+                    dep_intent.claimed_by = None;
+                    dep_intent.lease_expires_at_ms = None;
+                    dep_intent.priority = dep_intent.priority.max(120);
+                    dep_intent.escalation_tier = dep_intent.escalation_tier.max(1);
+                    dep_intent.updated_at_revision = entry.revision;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -3566,4 +4985,532 @@ fn is_write_or_exploit_intent(intent: &Intent) -> bool {
             .is_some_and(text_has_mutating_http_method)
         || text_has_mutating_http_method(&intent.title)
         || text_has_mutating_http_method(&intent.description)
+}
+
+impl CaseState {
+    pub(crate) fn active_non_superseded_env_note_count(&self) -> usize {
+        self.notes
+            .values()
+            .filter(|n| n.id.starts_with("note-env-") && !self.is_env_note_superseded_by_wire(n))
+            .count()
+    }
+
+    pub(crate) fn apply_single_cognition_note(
+        &mut self,
+        entry: &LedgerEntry,
+        note: &crate::CognitionNote,
+        is_replay: bool,
+    ) -> Result<()> {
+        ensure(valid_id(&note.id), "note id is invalid")?;
+        let is_operator_recon_slot = note.id.starts_with("note-op-recon");
+        if is_operator_recon_slot
+            || note.kind == NoteKind::OperatorHint
+            || note.calibrated_confirmed.is_some()
+        {
+            ensure(
+                entry.actor == ActorRole::Operator,
+                "only Operator may record OperatorHint, note-op-recon*, or calibration confirmation",
+            )?;
+        }
+        if note.id == crate::recon_memory::OPERATOR_RECON_NOTE_ID {
+            ensure(
+                note.content.len() <= crate::recon_memory::MAX_OPERATOR_RECON_NOTE_BYTES,
+                "note-op-recon exceeds 24 KiB limit",
+            )?;
+        } else {
+            ensure(
+                valid_text(&note.content, MAX_TEXT_BYTES),
+                "note content is invalid",
+            )?;
+        }
+        if !is_replay
+            && let Some(existing) = self.notes.get(&note.id)
+            && (existing.kind == NoteKind::OperatorHint
+                || existing.id.starts_with("note-op-recon")
+                || existing.calibrated_confirmed.is_some())
+        {
+            ensure(
+                entry.actor == ActorRole::Operator,
+                "non-Operator cannot overwrite an existing OperatorHint, note-op-recon*, or calibrated note",
+            )?;
+        }
+        if note.id == crate::recon_memory::OPERATOR_RECON_NOTE_ID && note.content.trim().is_empty()
+        {
+            self.notes.remove(&note.id);
+            self.last_recon_mutated_revision = entry.revision;
+            return Ok(());
+        }
+        let mut stored = note.clone();
+        stored.recorded_at_revision = entry.revision;
+        let is_new_key = !self.notes.contains_key(&stored.id);
+        if is_new_key {
+            if crate::recon_memory::is_settled_takeaway_note_id(&stored.id) {
+                let settled_count = self
+                    .notes
+                    .keys()
+                    .filter(|k| crate::recon_memory::is_settled_takeaway_note_id(k))
+                    .count();
+                if settled_count >= crate::recon_memory::MAX_SETTLED_TAKEAWAY_NOTES_IN_STATE
+                    && let Some(oldest_key) = self
+                        .notes
+                        .values()
+                        .filter(|n| crate::recon_memory::is_settled_takeaway_note_id(&n.id))
+                        .min_by(|a, b| {
+                            a.recorded_at_revision
+                                .cmp(&b.recorded_at_revision)
+                                .then_with(|| a.id.cmp(&b.id))
+                        })
+                        .map(|n| n.id.clone())
+                {
+                    self.notes.remove(&oldest_key);
+                }
+            } else if crate::recon_memory::is_adhoc_takeaway_note_id(&stored.id) {
+                let adhoc_count = self
+                    .notes
+                    .keys()
+                    .filter(|k| crate::recon_memory::is_adhoc_takeaway_note_id(k))
+                    .count();
+                if adhoc_count >= crate::recon_memory::MAX_ADHOC_RECON_NOTES_IN_STATE
+                    && let Some(oldest_key) = self
+                        .notes
+                        .values()
+                        .filter(|n| crate::recon_memory::is_adhoc_takeaway_note_id(&n.id))
+                        .min_by(|a, b| {
+                            a.recorded_at_revision
+                                .cmp(&b.recorded_at_revision)
+                                .then_with(|| a.id.cmp(&b.id))
+                        })
+                        .map(|n| n.id.clone())
+                {
+                    self.notes.remove(&oldest_key);
+                }
+            }
+        }
+        self.notes.insert(stored.id.clone(), stored);
+        self.last_recon_mutated_revision = entry.revision;
+        Ok(())
+    }
+
+    /// Follow `Intent.merged_into` up to `8` hops (with cycle detection) to find the ultimate
+    /// primary `Intent` when an intent enters `IntentStatus::Merged` (`v4.4` `A2` / `R1`).
+    pub fn resolve_merged_intent_chain(&self, start_id: &str) -> Option<&Intent> {
+        let mut cur_id = start_id;
+        let mut visited: BTreeSet<&str> = BTreeSet::new();
+        for _ in 0..8 {
+            if !visited.insert(cur_id) {
+                return None;
+            }
+            let cur = self.intents.get(cur_id)?;
+            if cur.status != IntentStatus::Merged {
+                return Some(cur);
+            }
+            let next_id = cur
+                .merged_into
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            cur_id = next_id;
+        }
+        let final_int = self.intents.get(cur_id)?;
+        if final_int.status == IntentStatus::Merged {
+            None
+        } else {
+            Some(final_int)
+        }
+    }
+
+    /// Lossless 3-state `AnomalyLead` lifecycle synchronization (`v4.4` `A2` / `R1` + `M1`):
+    /// - `Completed | Exhausted` -> `lead.resolved = true`;
+    /// - `Pruned` on a Runtime `AnomalyDeepStrike` (`int-strike-*` / `int-cap-strike-*`, deterministic ID
+    ///   that will never re-materialize) -> `lead.resolved = true` (keeping `spawned_intent_id`);
+    /// - `Pruned` on a Strategist/Lead manual intent -> unlinks `lead.spawned_intent_id = None`
+    ///   (keeping `lead.resolved = false` so Strategist or fallback auto-strike can still claim it);
+    /// - `Merged` -> follows `merged_into` (`<= 8` hops): resolves if target is `Completed | Exhausted`
+    ///   (or a `Pruned` Runtime `AnomalyDeepStrike`), repoints `spawned_intent_id` if target is
+    ///   active/non-`Pruned`, or unlinks to `None` if target is manual-`Pruned` / missing / cyclic.
+    pub(crate) fn sync_anomaly_leads_for_intent_transition(&mut self, intent_id: &str) {
+        let is_deterministic_strike = |i: &Intent| {
+            matches!(
+                i.system1_origin,
+                Some(
+                    crate::cognition::System1IntentOrigin::AnomalyDeepStrike
+                        | crate::cognition::System1IntentOrigin::CapabilityUnlockStrike
+                        | crate::cognition::System1IntentOrigin::ErrorOracleFastVerify
+                )
+            )
+        };
+        let Some((status, is_auto_strike)) = self
+            .intents
+            .get(intent_id)
+            .map(|i| (i.status, is_deterministic_strike(i)))
+        else {
+            return;
+        };
+        enum LeadTransition {
+            ResolveKeepId,
+            Unlink,
+            RepointAndResolve(String),
+            RepointActive(String),
+            Noop,
+        }
+        let action = match status {
+            IntentStatus::Completed | IntentStatus::Exhausted => LeadTransition::ResolveKeepId,
+            IntentStatus::Pruned if is_auto_strike => LeadTransition::ResolveKeepId,
+            IntentStatus::Pruned => LeadTransition::Unlink,
+            IntentStatus::Merged => match self.resolve_merged_intent_chain(intent_id) {
+                Some(primary)
+                    if matches!(
+                        primary.status,
+                        IntentStatus::Completed | IntentStatus::Exhausted
+                    ) || (primary.status == IntentStatus::Pruned
+                        && is_deterministic_strike(primary)) =>
+                {
+                    LeadTransition::RepointAndResolve(primary.id.clone())
+                }
+                Some(primary)
+                    if !matches!(primary.status, IntentStatus::Pruned | IntentStatus::Merged) =>
+                {
+                    LeadTransition::RepointActive(primary.id.clone())
+                }
+                _ => LeadTransition::Unlink,
+            },
+            _ => LeadTransition::Noop,
+        };
+        if matches!(action, LeadTransition::Noop) {
+            return;
+        }
+        for lead in self.anomaly_leads.values_mut() {
+            if lead.resolved || lead.spawned_intent_id.as_deref() != Some(intent_id) {
+                continue;
+            }
+            match &action {
+                LeadTransition::ResolveKeepId => {
+                    lead.resolved = true;
+                }
+                LeadTransition::Unlink => {
+                    lead.spawned_intent_id = None;
+                    lead.resolved = false;
+                }
+                LeadTransition::RepointAndResolve(pid) => {
+                    lead.spawned_intent_id = Some(pid.clone());
+                    lead.resolved = true;
+                }
+                LeadTransition::RepointActive(pid) => {
+                    lead.spawned_intent_id = Some(pid.clone());
+                    lead.resolved = false;
+                }
+                LeadTransition::Noop => {}
+            }
+        }
+    }
+
+    fn has_verifiable_finding_key(&self, raw_fid: &str) -> bool {
+        let base_fid = raw_fid
+            .split_once('#')
+            .map(|(fid, _)| fid)
+            .unwrap_or(raw_fid)
+            .trim();
+        if base_fid.is_empty() {
+            return false;
+        }
+        if self.findings.contains_key(base_fid) {
+            return true;
+        }
+        self.findings.iter().any(|(k, f)| {
+            let sanitized = sanitize_verify_id(k);
+            if sanitized == base_fid
+                || (sanitized.len() > 100
+                    && sanitized.chars().take(100).collect::<String>() == base_fid)
+            {
+                return true;
+            }
+            f.instances.iter().any(|inst| {
+                let combined = sanitize_verify_id(&format!("{k}#{}", inst.id));
+                combined == base_fid
+                    || (combined.len() > 100
+                        && combined.chars().take(100).collect::<String>() == base_fid)
+            })
+        })
+    }
+
+    /// On-demand Tier-1 `WorkflowStateGraph` auto-activation (`v4.5` Wave 2 `Review §5.3 & §6.10`).
+    ///
+    /// Plain stateless CRUD endpoints allocate **0** nodes. A `WorkflowStateGraph` is instantiated
+    /// ONLY when `should_activate_tier1_workflow_graph` detects BOTH a workflow handle / explicit
+    /// lifecycle transition verb AND a domain lifecycle state field.
+    pub(crate) fn maybe_auto_activate_tier1_workflow_graph(
+        &mut self,
+        obs: &EndpointObservation,
+        resp_body_keys: &[String],
+        revision: u64,
+    ) {
+        if !obs.on_wire {
+            return;
+        }
+        let mut handle_names: BTreeSet<String> = obs.req_body_keys.clone();
+        for fx in &self.fixture_bag.fixtures {
+            if !fx.tombstoned {
+                handle_names.insert(fx.entity_type.clone());
+            }
+        }
+        let read_keys: BTreeSet<String> = resp_body_keys.iter().cloned().collect();
+        let Some((family, state_field)) =
+            crate::workflow_state::should_activate_tier1_workflow_graph(
+                &obs.method,
+                &obs.path_template,
+                &handle_names,
+                &read_keys,
+            )
+        else {
+            return;
+        };
+
+        let host_slug = url::Url::parse(&obs.origin)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.replace(['.', ':'], "-")))
+            .unwrap_or_else(|| "origin".into());
+        let wf_id = format!("wf-auto-{host_slug}-{family}");
+        if self.workflow_state_graphs.len() >= crate::workflow_state::MAX_WORKFLOW_STATE_GRAPHS
+            && !self.workflow_state_graphs.contains_key(&wf_id)
+        {
+            return;
+        }
+
+        let op_key = FiveDimOperationKey::from_observation(obs, self.credential_epoch);
+        let graph = self
+            .workflow_state_graphs
+            .entry(wf_id.clone())
+            .or_insert_with(|| crate::workflow_state::WorkflowStateGraph {
+                workflow_id: wf_id.clone(),
+                origin: obs.origin.clone(),
+                entity_family: family.clone(),
+                states: BTreeMap::new(),
+                transitions: Vec::new(),
+                invariants: Vec::new(),
+                updated_at_revision: revision,
+            });
+        graph.updated_at_revision = revision;
+
+        let readback_op = FiveDimOperationKey {
+            origin: obs.origin.clone(),
+            path_template: obs.path_template.clone(),
+            method: "GET".into(),
+            operation: String::new(),
+            credential_epoch: self.credential_epoch,
+        };
+        graph
+            .states
+            .entry("ObservedActive".into())
+            .or_insert_with(|| crate::workflow_state::EntityLifecycleNode {
+                state_name: "ObservedActive".into(),
+                readback_op,
+                state_json_pointer: format!("/{state_field}"),
+            });
+
+        let is_mut = matches!(obs.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
+        if is_mut && !graph.transitions.iter().any(|t| t.via_op == op_key) {
+            let req_handles: Vec<String> = handle_names
+                .into_iter()
+                .filter(|h| crate::workflow_state::is_workflow_handle_param_name(h))
+                .take(8)
+                .collect();
+            let edge = crate::workflow_state::WorkflowTransitionEdge {
+                from_state: "ObservedActive".into(),
+                to_state: "Mutated".into(),
+                via_op: op_key,
+                required_handles: req_handles,
+            };
+            graph.transitions.push(edge);
+        }
+
+        let seeded = graph.seed_default_transition_coverage();
+        for cov in seeded {
+            let k = cov.key();
+            if self.workflow_transition_coverage.len()
+                < crate::workflow_state::MAX_WORKFLOW_TRANSITION_COVERAGE_ENTRIES
+            {
+                self.workflow_transition_coverage.entry(k).or_insert(cov);
+            }
+        }
+    }
+
+    /// Unified reactive propagation for typed `CapabilityContract`, `PrerequisiteSet`, and
+    /// `CrossOriginTrustEdge` (`v4.5` Wave 2 `NextGen §6.2`).
+    ///
+    /// Atomically evaluates:
+    /// 1. `BlockedEdge` waiving (`surface_prerequisites`),
+    /// 2. `GapStatus::Open -> Bridged` (`gap_prerequisites`, strictly enforcing `verified == true`),
+    /// 3. `IntentStatus::Parked -> Open` wakeup (`is_intent_dag_ready`, including `intent.prerequisites`
+    ///    and single-hop `CrossOriginTrustEdge` propagation).
+    pub(crate) fn reconcile_typed_capabilities_and_wakeup(&mut self, revision: u64, now_ms: u64) {
+        // 1. Waive BlockedEdges whose bound `PrerequisiteSet` is now satisfied.
+        let waive_surface_keys: Vec<String> = self
+            .blocked_edges
+            .iter()
+            .filter(|(sk, edge)| {
+                !edge.waived
+                    && self.surface_prerequisites.get(*sk).is_some_and(|ps| {
+                        !ps.is_empty()
+                            && self.is_prerequisite_set_satisfied_at(
+                                super::penetration::extract_blocked_edge_web_origin(sk).as_deref(),
+                                ps,
+                                true,
+                                now_ms,
+                            )
+                    })
+            })
+            .map(|(sk, _)| sk.clone())
+            .collect();
+        for sk in waive_surface_keys {
+            if let Some(edge) = self.blocked_edges.get_mut(&sk) {
+                edge.waived = true;
+            }
+        }
+
+        // 2. Bridge `Open` Gaps whose bound `PrerequisiteSet` is satisfied by verified, unexpired
+        //    `CapabilityContract`s at deterministic ledger `now_ms`, and synthesize a Band-1
+        //    `int-autochain-*` (`KernelAutoBridgedGapChain`) if no active intent covers the gap yet.
+        let gap_ids_to_bridge: Vec<(String, Gap, BTreeSet<String>)> = self
+            .gaps
+            .iter()
+            .filter_map(|(gid, gap)| {
+                if gap.status != GapStatus::Open {
+                    return None;
+                }
+                let ps = self.gap_prerequisites.get(gid)?;
+                if ps.is_empty()
+                    || !self.is_prerequisite_set_satisfied_at(Some(&gap.target), ps, true, now_ms)
+                {
+                    return None;
+                }
+                let matching_prims: BTreeSet<String> = self
+                    .capability_contracts
+                    .iter()
+                    .filter(|(pid, c)| {
+                        self.primitives
+                            .get(*pid)
+                            .is_some_and(|p| p.verified && !p.invalidated)
+                            && ps.all_of.iter().any(|pred| {
+                                c.satisfies_predicate(
+                                    pred,
+                                    Some(&gap.target),
+                                    self.credential_epoch,
+                                    now_ms,
+                                    &self.cross_origin_trust_edges,
+                                )
+                            })
+                    })
+                    .map(|(pid, _)| pid.clone())
+                    .collect();
+                Some((gid.clone(), gap.clone(), matching_prims))
+            })
+            .collect();
+        for (gid, gap_snapshot, prims) in gap_ids_to_bridge {
+            if let Some(gap) = self.gaps.get_mut(&gid) {
+                gap.status = GapStatus::Bridged;
+                gap.bridged_by_primitive_ids.extend(prims.clone());
+                gap.updated_at_revision = revision;
+            }
+            let covered = self.intents.values().any(|i| {
+                !matches!(i.status, IntentStatus::Pruned) && i.fills_gap_ids.contains(&gid)
+            });
+            let blocked_by_dead_end = self.dead_ends.values().any(|de| {
+                de.target.eq_ignore_ascii_case(&gap_snapshot.target)
+                    && (de
+                        .fingerprint
+                        .to_ascii_lowercase()
+                        .contains(&gid.to_ascii_lowercase())
+                        || de
+                            .fingerprint
+                            .to_ascii_lowercase()
+                            .starts_with("waf-block:"))
+            });
+            if !covered && !blocked_by_dead_end && self.intents.len() < 512 {
+                let slug: String = gid
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                    .take(28)
+                    .collect();
+                let chain_id = format!("int-autochain-{slug}-r{revision}");
+                if valid_id(&chain_id) && !self.intents.contains_key(&chain_id) {
+                    let prim_label = if prims.is_empty() {
+                        "typed-contract".to_string()
+                    } else {
+                        prims.iter().cloned().collect::<Vec<_>>().join(", ")
+                    };
+                    let gap_desc_clipped = clip_utf8_state(&gap_snapshot.description, 320);
+                    let handoff_desc = clip_utf8_state(
+                        &format!(
+                            "[Known Facts & Typed Capability] primitives=[{prim_label}] | [Single Mandate] Bridge gap '{}' ({}: {gap_desc_clipped}) via non-destructive validation | [Scope] {} | [Deliverable] Measured target artifact + propose_finding or falsified hypothesis",
+                            gap_snapshot.id, gap_snapshot.required_capability, gap_snapshot.target
+                        ),
+                        MAX_TEXT_BYTES,
+                    );
+                    self.intents.insert(
+                        chain_id.clone(),
+                        Intent {
+                            id: chain_id,
+                            title: clip_utf8_state(
+                                &format!(
+                                    "Chain '{}' -> bridge gap '{}' on {}",
+                                    prim_label, gap_snapshot.id, gap_snapshot.target
+                                ),
+                                MAX_SUMMARY_BYTES,
+                            ),
+                            description: handoff_desc,
+                            kind: IntentKind::Chain,
+                            affinity: IntentAffinity::Stateless,
+                            target: Some(gap_snapshot.target.clone()),
+                            priority: 200,
+                            status: IntentStatus::Open,
+                            source_primitive_ids: prims,
+                            fills_gap_ids: [gid].into(),
+                            escalation_tier: 2,
+                            created_by_role: Some(ActorRole::Runtime),
+                            system1_origin: Some(
+                                crate::cognition::System1IntentOrigin::KernelAutoBridgedGapChain,
+                            ),
+                            created_at_ms: now_ms,
+                            updated_at_revision: revision,
+                            ..Intent::default()
+                        },
+                    );
+                }
+            }
+        }
+
+        // 3. Wake `Parked` Intents (not guard-parked) that are now `is_intent_dag_ready_at(..., now_ms)`.
+        let ready_parked_ids: Vec<String> = self
+            .intents
+            .iter()
+            .filter(|(_, intent)| {
+                intent.status == IntentStatus::Parked
+                    && !intent.parked_by_guard
+                    && self.is_intent_dag_ready_at(intent, now_ms)
+            })
+            .map(|(iid, _)| iid.clone())
+            .collect();
+        for iid in ready_parked_ids {
+            if let Some(intent) = self.intents.get_mut(&iid) {
+                intent.status = IntentStatus::Open;
+                intent.claimed_by = None;
+                intent.lease_expires_at_ms = None;
+                intent.priority = intent.priority.max(120);
+                intent.escalation_tier = intent.escalation_tier.max(1);
+                intent.updated_at_revision = revision;
+            }
+        }
+    }
+}
+
+fn sanitize_verify_id(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
 }

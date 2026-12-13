@@ -1,8 +1,11 @@
 use super::auth_capture::sync_chrome_hook_session_to_case;
-use super::dom_actions::is_native_browser_tool;
+use super::dom_actions::{is_native_browser_tool, resolve_in_scope_browser_origin};
 use super::{extract_mcp_json_payload, scoped_worker_browser_slot};
 use crate::tools::{ToolContext, ToolExecutionOutput, ToolExecutor, now_ms, req_str};
-use holmes_kernel::{ActorRole, CaseOperationalState, ExecutionRecord, ExecutionStatus};
+use holmes_kernel::{
+    ActorRole, CaseOperationalState, EndpointCoverageNode, EndpointObservation, EndpointSignal,
+    Event, ExecutionRecord, ExecutionStatus, TargetSpec, endpoint_path_template,
+};
 use holmes_runtime::RuntimeBroker;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -63,7 +66,7 @@ impl ToolExecutor {
                 ctx.active_intent_id.as_deref(),
             )
         {
-            let _ = self.broker.store().record_execution(ExecutionRecord {
+            let _ = self.broker.record_execution_attributed(ExecutionRecord {
                 id: exec_id,
                 actor: ctx.actor,
                 actor_id: ctx.actor_id.clone(),
@@ -80,6 +83,7 @@ impl ToolExecutor {
                 endpoint: None,
                 intel_usage: None,
                 denial_kind: None,
+                attempt_id: None,
             });
             return ToolExecutionOutput {
                 content: json!({ "error": reason }).to_string(),
@@ -92,30 +96,54 @@ impl ToolExecutor {
             if !args.is_object() {
                 args = json!({});
             }
+            let has_external_chrome_hook = self.mcp.has_server("chrome-hook").await;
             let mut stripped_unknown_args: Vec<String> = Vec::new();
             let mut arg_warning: Option<String> = None;
-            // Fail-closed Case Scope + Ban + DNS SSRF enforcement on target URLs (`url`, `start_url`) and loopback guard on `cdp_url`.
+            // Fail-closed Zero-Trust Navigation (`v4.2.2` `P4.2`) + Case Scope + Ban + DNS SSRF enforcement
+            // on target URLs (`url`, `start_url`) and loopback guard on `cdp_url`.
             for url_field in ["url", "start_url"] {
                 if let Some(raw_url) = args
                     .get(url_field)
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty() && *s != "about:blank")
-                    && let Err(err) = self
-                        .broker
-                        .validate_effective_url_target(&state, raw_url)
-                        .await
                 {
-                    return ToolExecutionOutput {
-                        content: json!({
-                            "error": format!(
-                                "chrome-hook `{remote_tool}` `{url_field}` denied: {err}"
-                            )
-                        })
-                        .to_string(),
-                        is_error: true,
-                        proposed_finding_id: None,
-                    };
+                    let nav_check = self
+                        .broker
+                        .validate_browser_navigation_url(raw_url, !has_external_chrome_hook);
+                    if let Err(err) = nav_check {
+                        return ToolExecutionOutput {
+                            content: json!({
+                                "error": format!(
+                                    "chrome-hook `{remote_tool}` `{url_field}` denied: {err}"
+                                )
+                            })
+                            .to_string(),
+                            is_error: true,
+                            proposed_finding_id: None,
+                        };
+                    }
+                    let is_native_ephemeral_poc = !has_external_chrome_hook
+                        && nav_check
+                            .as_ref()
+                            .is_ok_and(|u| u.path().starts_with("/__holmes_poc/"));
+                    if !is_native_ephemeral_poc
+                        && let Err(err) = self
+                            .broker
+                            .validate_effective_url_target(&state, raw_url)
+                            .await
+                    {
+                        return ToolExecutionOutput {
+                            content: json!({
+                                "error": format!(
+                                    "chrome-hook `{remote_tool}` `{url_field}` denied: {err}"
+                                )
+                            })
+                            .to_string(),
+                            is_error: true,
+                            proposed_finding_id: None,
+                        };
+                    }
                 }
             }
             if let Some(cdp_url) = args
@@ -759,7 +787,11 @@ impl ToolExecutor {
                             }
                         }
                     }
-                    let _ = self.broker.store().record_execution(ExecutionRecord {
+                    if !is_err && matches!(remote_tool, "browser_sitemap" | "browser_network_dump")
+                    {
+                        sync_mcp_browser_endpoints_to_ledger(&self.broker, ctx, &result);
+                    }
+                    let _ = self.broker.record_execution_attributed(ExecutionRecord {
                         id: exec_id,
                         actor: ctx.actor,
                         actor_id: ctx.actor_id.clone(),
@@ -784,6 +816,7 @@ impl ToolExecutor {
                         endpoint: None,
                         intel_usage: None,
                         denial_kind: None,
+                        attempt_id: None,
                     });
                     return ToolExecutionOutput {
                         content: serde_json::to_string_pretty(&result).unwrap_or_default(),
@@ -794,6 +827,35 @@ impl ToolExecutor {
                 Err(err) => {
                     return ToolExecutionOutput {
                         content: json!({ "error": err.to_string() }).to_string(),
+                        is_error: true,
+                        proposed_finding_id: None,
+                    };
+                }
+            }
+        }
+
+        // Zero-trust guard for any non-`chrome-hook` external MCP browser/navigation tools (`v4.2.2` `P4.2`):
+        // unintercepted external MCP browsers can NEVER access ephemeral PoC loopback or non-http(s) URLs.
+        if remote_tool.contains("browser")
+            || remote_tool.contains("navigate")
+            || server.contains("browser")
+            || server.contains("playwright")
+        {
+            for url_field in ["url", "start_url"] {
+                if let Some(raw_url) = args
+                    .get(url_field)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "about:blank")
+                    && let Err(err) = self.broker.validate_browser_navigation_url(raw_url, false)
+                {
+                    return ToolExecutionOutput {
+                        content: json!({
+                            "error": format!(
+                                "external MCP `{server}:{remote_tool}` `{url_field}` denied: {err}"
+                            )
+                        })
+                        .to_string(),
                         is_error: true,
                         proposed_finding_id: None,
                     };
@@ -822,7 +884,7 @@ impl ToolExecutor {
                 ) {
                     hashes.insert(meta.hash);
                 }
-                let _ = self.broker.store().record_execution(ExecutionRecord {
+                let _ = self.broker.record_execution_attributed(ExecutionRecord {
                     id: exec_id,
                     actor: ctx.actor,
                     actor_id: ctx.actor_id.clone(),
@@ -843,6 +905,7 @@ impl ToolExecutor {
                     endpoint: None,
                     intel_usage: None,
                     denial_kind: None,
+                    attempt_id: None,
                 });
                 ToolExecutionOutput {
                     content: serde_json::to_string_pretty(&result).unwrap_or_default(),
@@ -892,5 +955,157 @@ impl ToolExecutor {
             }),
             None,
         ))
+    }
+}
+
+fn sync_mcp_browser_endpoints_to_ledger(
+    broker: &RuntimeBroker,
+    ctx: &ToolContext,
+    mcp_result: &Value,
+) {
+    let Some(payload) = extract_mcp_json_payload(mcp_result) else {
+        return;
+    };
+    let Ok(state) = broker.store().read_arc() else {
+        return;
+    };
+    let mut default_origin: Option<String> = payload
+        .get("origins")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            if arr.len() == 1 {
+                arr[0].as_str().map(ToOwned::to_owned)
+            } else {
+                None
+            }
+        });
+    if default_origin.is_none() {
+        let web_origins: Vec<String> = state
+            .targets
+            .values()
+            .filter_map(|t| match t {
+                TargetSpec::WebOrigin { origin, .. } => {
+                    holmes_kernel::normalize_web_origin_url(origin)
+                        .or_else(|| Some(origin.trim_end_matches('/').to_string()))
+                }
+                _ => None,
+            })
+            .collect();
+        if web_origins.len() == 1 {
+            default_origin = Some(web_origins[0].clone());
+        }
+    }
+
+    let mut raw_pairs: Vec<(String, String)> = Vec::new();
+    for key in ["exchanges", "entries", "requests", "endpoints"] {
+        if let Some(arr) = payload.get(key).and_then(Value::as_array) {
+            for item in arr {
+                let method = item
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .map(|m| m.trim().to_ascii_uppercase())
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or_else(|| EndpointCoverageNode::DISCOVERED_METHOD.to_string());
+                if let Some(u) = item.get("url").and_then(Value::as_str) {
+                    raw_pairs.push((method, u.to_string()));
+                } else if let Some(p) = item.get("path").and_then(Value::as_str)
+                    && p.starts_with('/')
+                    && let Some(ref orig) = default_origin
+                {
+                    raw_pairs.push((method, format!("{orig}{p}")));
+                }
+            }
+        }
+    }
+    if let Some(pages) = payload.get("pages").and_then(Value::as_array) {
+        for p in pages {
+            if let Some(u) = p.as_str() {
+                raw_pairs.push(("GET".into(), u.to_string()));
+            }
+        }
+    }
+
+    let ts = now_ms();
+    let eff_attempt = broker.resolve_effective_attempt_id(ctx.active_intent_id.as_deref());
+    let mut observations = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (method, full_url) in raw_pairs {
+        if observations.len() >= 64 {
+            break;
+        }
+        let Ok(parsed) = url::Url::parse(&full_url) else {
+            continue;
+        };
+        let Some(canon_origin) = resolve_in_scope_browser_origin(&state, &parsed) else {
+            continue;
+        };
+        let path_str = parsed.path().to_string();
+        if holmes_kernel::is_static_asset_path(&path_str) || path_str.starts_with("/cdn-cgi/") {
+            continue;
+        }
+        let tmpl = endpoint_path_template(&path_str);
+        let already_on_wire = state.endpoints.values().any(|node| {
+            (node.origin.eq_ignore_ascii_case(&canon_origin)
+                || node
+                    .origins
+                    .iter()
+                    .any(|o| o.eq_ignore_ascii_case(&canon_origin)))
+                && node.path_template == tmpl
+                && if method == EndpointCoverageNode::DISCOVERED_METHOD {
+                    node.methods.keys().any(|m| node.method_probed(m))
+                } else {
+                    node.methods
+                        .keys()
+                        .any(|m| m.eq_ignore_ascii_case(&method) && node.method_probed(m))
+                }
+        });
+        if already_on_wire || !seen.insert((canon_origin.clone(), method.clone(), tmpl.clone())) {
+            continue;
+        }
+        let proto_spec = state.origin_protocol_extractors.get(&canon_origin);
+        let obs = EndpointObservation {
+            method: method.clone(),
+            origin: canon_origin,
+            path: path_str.clone(),
+            path_template: tmpl,
+            operation: EndpointObservation::extract_operation_with_spec(
+                &method,
+                parsed.as_str(),
+                None,
+                None,
+                proto_spec,
+            ),
+            role: "none".into(),
+            vector: String::new(),
+            status: None,
+            signal: EndpointSignal::Discovered,
+            content_type: None,
+            body_len: 0,
+            actor: ctx.actor,
+            execution_id: None,
+            artifact_hash: None,
+            intent_id: ctx.active_intent_id.clone(),
+            on_wire: false,
+            observed_at_ms: ts,
+            req_header_names: BTreeSet::new(),
+            req_body_keys: BTreeSet::new(),
+            response_envelope_deny_hint: false,
+            envelope_verdict: None,
+            business_code: None,
+            attempt_id: eff_attempt.clone(),
+        };
+        if obs.validate().is_ok() {
+            observations.push(obs);
+        }
+    }
+    if !observations.is_empty() {
+        let _ = broker.store().append_latest(
+            ActorRole::Runtime,
+            "browser-mcp",
+            Event::EndpointsObserved {
+                observations,
+                source: "browser-mcp".into(),
+            },
+        );
     }
 }

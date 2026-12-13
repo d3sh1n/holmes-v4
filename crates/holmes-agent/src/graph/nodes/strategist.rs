@@ -32,6 +32,9 @@ pub struct StrategistRunOutcome {
     pub post_op_msgs: usize,
     pub post_cog_sig: u64,
     pub post_recon_len: usize,
+    pub compiled_credential_epoch: u64,
+    pub compiled_internal_candidates_count: usize,
+    pub compiled_settled_module_maps: usize,
     pub post_credential_epoch: u64,
     pub post_internal_candidates_count: usize,
     pub post_settled_module_maps: usize,
@@ -44,6 +47,7 @@ struct StrategistTurnHooks {
     ablation: AblationSwitches,
     fallback_state: Arc<CaseState>,
     turn_budget: usize,
+    max_ops_per_intent: usize,
     metacognitive_pivot_streak: Option<usize>,
     milestone: Option<ArchitectMilestone>,
     pivot_directive_pushed: bool,
@@ -83,6 +87,7 @@ impl TurnHooks for StrategistTurnHooks {
                         &self.control_nonce,
                         ms,
                         &self.fallback_state,
+                        self.max_ops_per_intent,
                     ));
                 }
             }
@@ -120,16 +125,7 @@ impl TurnHooks for StrategistTurnHooks {
                 .store()
                 .read_arc()
                 .unwrap_or_else(|_| Arc::clone(&self.fallback_state));
-            let worker_cap = cur_state.policy.max_concurrent_workers.clamp(1, 16) as usize;
-            let open_ready_count = cur_state
-                .intents
-                .values()
-                .filter(|i| cur_state.is_intent_claimable_open(i))
-                .count();
-            let starved_backlog = crate::graph::triggers::has_starved_claimable_intent(
-                &cur_state,
-                holmes_kernel::unix_millis(),
-            );
+            let cap = crate::graph::triggers::compute_planner_capacity_snapshot(&cur_state);
             let zero_addressable_open_surfaces = !cur_state.endpoints.is_empty()
                 && cur_state
                     .effective_endpoint_nodes(None)
@@ -141,28 +137,27 @@ impl TurnHooks for StrategistTurnHooks {
                     .any(|rc| rc.outcome == holmes_kernel::RiskCoverageOutcome::NeedsFollowUp)
                 && !cur_state.deferred_directions.values().any(|d| !d.resolved);
 
-            if is_pivot {
+            if cap.remaining_new_intent_slots == 0 {
                 let content = format!(
-                    "[HOLMES-CTRL:{}] [PLANNING COMMIT TURN — read tools disabled] Emit 1..=2 `escalation_tier=2` (`priority >= 360`) `deep_dive` or `chain` `upsert_intent` calls testing your lateral hypotheses, or return a 1-sentence status with 0 intents if all plausible angles are exhausted.",
+                    "[HOLMES-CTRL:{}] [BACKLOG DRAIN MODE — read tools disabled; 0 new intent slots] Claimable queue is full (`open_ready={}`); ONLY reprioritize/merge/prune existing intents via `govern_existing_intent` or return a 1-sentence status with 0 new intents.",
+                    self.control_nonce, cap.open_ready_count
+                );
+                messages.push(LlmMessage::User { content });
+            } else if is_pivot {
+                let content = format!(
+                    "[HOLMES-CTRL:{}] [PLANNING COMMIT TURN — read tools disabled] Emit 1..=2 `escalation_tier=2` (`priority = 160`) `deep_dive` or `chain` `upsert_intent` calls testing your lateral hypotheses, or return a 1-sentence status with 0 intents if all plausible angles are exhausted.",
                     self.control_nonce
                 );
                 messages.push(LlmMessage::User { content });
-            } else if starved_backlog {
-                let content = format!(
-                    "[HOLMES-CTRL:{}] [BACKLOG DRAIN MODE — read tools disabled] Claimable queue already has starved unattempted work; ONLY prune/merge redundant intents or return a 1-sentence status with 0 new intents.",
-                    self.control_nonce
-                );
-                messages.push(LlmMessage::User { content });
-            } else if open_ready_count < worker_cap.saturating_mul(2)
-                && !zero_addressable_open_surfaces
-            {
-                let cap = if self.milestone == Some(ArchitectMilestone::ReconFanout) {
-                    6
+            } else if !zero_addressable_open_surfaces {
+                let max_emit = if self.milestone == Some(ArchitectMilestone::ReconFanout) {
+                    8
                 } else {
                     3
-                };
+                }
+                .min(cap.remaining_new_intent_slots.max(1));
                 let content = format!(
-                    "[HOLMES-CTRL:{}] [PLANNING COMMIT TURN — read tools disabled] Emit 1..={cap} concise `upsert_intent` / `upsert_gap` / `upsert_goal` tool calls now (description <= 480 chars each), or return a 1-sentence status if no changes are needed.",
+                    "[HOLMES-CTRL:{}] [PLANNING COMMIT TURN — read tools disabled] Emit 1..={max_emit} concise `upsert_intent` / `upsert_gap` / `upsert_goal` tool calls now (description <= 480 chars each), or return a 1-sentence status if no changes are needed.",
                     self.control_nonce
                 );
                 messages.push(LlmMessage::User { content });
@@ -215,7 +210,7 @@ impl TurnHooks for StrategistTurnHooks {
         if !matches!(tc.name.as_str(), "fs_read" | "web_search" | "web_fetch") {
             self.emitted_graph_mutation = true;
         }
-        if tc.name == "upsert_intent" {
+        if matches!(tc.name.as_str(), "upsert_intent" | "govern_existing_intent") {
             self.emitted_intent_commit = true;
         }
         self.executor
@@ -239,7 +234,7 @@ fn build_metacognitive_pivot_directive(nonce: &str, streak: usize) -> String {
          1. **Assumption Audit (`record_cognition_note`)**: Call `record_cognition_note(kind=\"strategy\", ...)` naming the implicit assumptions prior attempts made about protocol framing, reverse-proxy/gateway path normalization, Content-Type/serializer binding, auth/session boundary, or unexplored secondary assets.\n\
          2. **Clean-Room Public Mechanics Lookup (`web_search`, optional)**: If fingerprinted frameworks, gateways, proxies, or error signatures exist, optionally query public parser/routing quirks or advisories via `web_search` / `web_fetch` (RED LINE: public product/framework terms only — never include Case target domains, IPs, org/program names, or credentials).\n\
          3. **Lateral Hypotheses (`upsert_hypothesis`)**: Formulate `1..=2` non-obvious `upsert_hypothesis` entries with concrete falsification criteria — e.g. gateway-vs-backend parser differentials (`;`, `%2f`, hop-by-hop headers, Content-Type switching), async/webhook/export secondary execution contexts, state-machine step inversions, client-side path traversal (CSPT) / cache-key seams, or vertical primitive chains.\n\
-         4. **High-Tier Breakthrough Dispatch (`upsert_intent`)**: Dispatch `1..=2` surgical `deep_dive` or `chain` intents with `escalation_tier = 2` (`strong_model`) and `priority >= 360` carrying a crisp 4-part Handoff Packet (`[Known Facts] | [Single Mandate & Do-Not-Repeat] | [Scope] | [Deliverable]`) — or emit `0` new intents if all plausible technical angles on the authorized scope are exhausted."
+         4. **High-Tier Breakthrough Dispatch (`upsert_intent`)**: Dispatch `1..=2` surgical `deep_dive` or `chain` intents with `escalation_tier = 2` (`strong_model`) and `priority = 160` carrying a crisp 4-part Handoff Packet (`[Known Facts] | [Single Mandate & Do-Not-Repeat] | [Scope] | [Deliverable]`) — or emit `0` new intents if all plausible technical angles on the authorized scope are exhausted."
     )
 }
 
@@ -247,19 +242,22 @@ fn build_architect_milestone_directive(
     nonce: &str,
     milestone: ArchitectMilestone,
     state: &CaseState,
+    max_ops_per_intent: usize,
 ) -> String {
+    let max_ops = max_ops_per_intent.clamp(3, 5);
     match milestone {
         ArchitectMilestone::ReconFanout => {
             let need_goals_note = if state.active_campaign_goals().is_empty() {
-                "1. **Seed Business Campaign Goals (`upsert_goal`)**: No active campaign goals exist yet — create `2..=5` falsifiable Business Campaign `Goals` grounded in discovered product domains (e.g. cross-tenant BOLA boundaries, wallet/checkout/coupon state invariants, internal asset fetch sinks, client-side signing/auth gates).\n"
+                "1. **Seed Domain Campaign Goals (`upsert_goal`)**: No active campaign goals exist yet — create `2..=5` falsifiable Campaign `Goals` grounded in the observed product architecture, trust boundaries, auth/token mechanisms, and resource state transitions.\n"
             } else {
-                "1. **Align Business Campaign Goals (`upsert_goal`)**: Review active campaign goals and add/refine any missing domain goals (`<= 5` active).\n"
+                "1. **Align Domain Campaign Goals (`upsert_goal`)**: Review active campaign goals and add or refine missing domain goals (`<= 5` active).\n"
             };
             format!(
-                "\n\n[HOLMES-CTRL:{nonce}] [MILESTONE 1 — POST-RECON SEMANTIC ARCHITECT FANOUT]\n\
-                 Initial Phase-1 reconnaissance has mapped the initial surface and auth/route contracts.\n\
+                "\n\n[HOLMES-CTRL:{nonce}] [MILESTONE 1 — POST-RECON SURFACE & HYPOTHESIS FANOUT]\n\
+                 Initial reconnaissance has mapped initial routes, credential structures, and baseline contracts.\n\
                  {need_goals_note}\
-                 2. **Stage-1 Cohesive Module Fanout (`upsert_intent`)**: Group discovered routes and operations by cohesive business module into `IntentKind::ModuleMap` (`kind=\"module_map\"`, `6..=10` related operations per module, `surface_profile=\"http_core\"` by default, up to `6` module intents, `description <= 480 chars` each), plus any Phase-1 `CapabilityUnlock` (`surface_profile=\"script_crypto\"` or `\"browser_dom\"`) if login/payload encryption gates downstream routes."
+                 2. **Turn-Budgeted Cohesive Module Fanout (`upsert_intent`)**: Group uncovered operations by cohesive resource boundary into `IntentKind::ModuleMap` (`kind=\"module_map\"`, `<= {max_ops}` related operations per intent, split read mapping vs write/action authorization into separate intents whenever a module has `> 3` write/delete/action routes, `<= 2` orthogonal stages per intent, `surface_profile=\"http_core\"` by default, up to `8` intents, `description <= 480 chars` each).\n\
+                 3. **Dedicated Single-Hypothesis Auth / Token / Lead Intents**: Whenever observed credentials, token/cookie structures, signing gates, or unresolved `anomaly_leads` suggest an authentication, cryptographic, or protocol integrity hypothesis, dispatch a dedicated single-hypothesis intent rather than bundling it into routine route mapping."
             )
         }
         ArchitectMilestone::CapabilityOrInternalAssetUnlock => {
@@ -275,21 +273,56 @@ fn build_architect_milestone_directive(
             } else {
                 internal_preview.join(", ")
             };
-            format!(
-                "\n\n[HOLMES-CTRL:{nonce}] [MILESTONE 2 — CAPABILITY OR INTERNAL ASSET UNLOCK (credential_epoch={}, internal_candidates=[{internal_note}])]\n\
-                 New authentication capabilities or leaked internal host/URL candidates have entered the Case blackboard:\n\
-                 1. **`Read -> Outbound Fetch / Auth Sink` Second-Order Chains (`G7`)**: If internal URLs/hosts/tokens exist in `internal_candidates` or `RECON_STATE.md`, synthesize targeted `IntentKind::DeepStrike` (`kind=\"deep_strike\"`) intents feeding those internal targets into outbound URL/webhook/avatar/import parameters across discovered modules.\n\
-                 2. **Newly Unlocked Authenticated Modules**: Schedule `IntentKind::ModuleMap` (`kind=\"module_map\"`, `surface_profile=\"http_core\"`) intents for previously `OuterGated` authenticated surfaces now reachable at `credential_epoch={}`, and update Business Campaign `Goals` via `upsert_goal`.",
-                state.credential_epoch, state.credential_epoch
-            )
+            let open_leads_count = state.anomaly_leads.values().filter(|l| !l.resolved).count();
+            let mut origin_counts: Vec<(String, usize)> = Vec::new();
+            let mut seen_origs: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            for t in state.targets.values() {
+                if let holmes_kernel::TargetSpec::WebOrigin { origin, .. } = t {
+                    let norm = holmes_kernel::normalize_web_origin_url(origin)
+                        .unwrap_or_else(|| origin.trim_end_matches('/').to_string());
+                    if !state.is_target_str_out_of_focus(&norm) && seen_origs.insert(norm.clone()) {
+                        let cnt = state.origin_substantive_business_op_count(&norm, None);
+                        origin_counts.push((norm, cnt));
+                    }
+                }
+            }
+            let counts_summary = if origin_counts.is_empty() {
+                "none".to_string()
+            } else {
+                origin_counts
+                    .iter()
+                    .map(|(o, c)| format!("{o}={c}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let all_web_origins_starved =
+                !origin_counts.is_empty() && origin_counts.iter().all(|(_, c)| *c < 3);
+            if all_web_origins_starved {
+                format!(
+                    "\n\n[HOLMES-CTRL:{nonce}] [MILESTONE 2 — SURFACE STILL AUTH-GATED / STARVED (credential_epoch={}, substantive_business_ops=[{counts_summary}], open_leads={open_leads_count}, internal_candidates=[{internal_note}])]\n\
+                     Post-unlock reconnaissance completed, yet substantive business handler reach remains `< 3` across active WebOrigins (e.g. edge gate passed into an inner SSO/OIDC login wall):\n\
+                     1. **NO Unverified Business Endpoint Guessing**: Do NOT fabricate speculative BOLA/mass-assignment intents against unverified framework-default paths (such as `/api/{{id}}` or assumed basket/order routes absent from the endpoint ledger).\n\
+                     2. **Auth/SSO Unlock & Grounded Surface Mapping ONLY**: Schedule intents strictly against **already-observed** login/OIDC/auth/public endpoints in the ledger (session fixation, open-redirect/SSRF on OIDC parameters, auth flow flaws), or maintain an open `auth_session` `Gap` requesting authenticated user session credentials.",
+                    state.credential_epoch
+                )
+            } else {
+                format!(
+                    "\n\n[HOLMES-CTRL:{nonce}] [MILESTONE 2 — CAPABILITY & COVERAGE DELTA UNLOCK (credential_epoch={}, substantive_business_ops=[{counts_summary}], open_leads={open_leads_count}, internal_candidates=[{internal_note}])]\n\
+                     New authentication/session primitives or internal asset references have entered the Case blackboard:\n\
+                     1. **Newly Reachable Resource Modules**: Schedule turn-budgeted `IntentKind::ModuleMap` (`kind=\"module_map\"`, `<= {max_ops}` related operations per intent, split read vs write when write routes `> 3`, `<= 2` orthogonal stages) grounded in observed ledger operations at `credential_epoch={}` (on any origin still `< 3` substantive ops, restrict intents strictly to observed routes or `module_map`).\n\
+                     2. **Single-Hypothesis Protocol / Auth / Sink Deep-Dives**: For newly observed credential structures, token issuance provenance, unresolved `anomaly_leads`, or `internal_candidates`, dispatch focused single-hypothesis `deep_dive` / `deep_strike` intents and align Campaign `Goals` via `upsert_goal`.",
+                    state.credential_epoch, state.credential_epoch
+                )
+            }
         }
         ArchitectMilestone::ModuleBatchDrained => {
             format!(
-                "\n\n[HOLMES-CTRL:{nonce}] [MILESTONE 3 — STAGE-1 MODULE BATCH DRAINED: BIDIRECTIONAL 2ND-ORDER & STATE-MACHINE SYNTHESIS]\n\
-                 All Stage-1 `ModuleMap` intents have finished (`0` Open/Claimed `ModuleMap` remaining). Perform cross-module semantic synthesis:\n\
-                 1. **Bidirectional Second-Order Chains (`Write -> Render` & `Read -> Fetch`)**: Synthesize `1..=3` high-signal `IntentKind::DeepStrike` (`kind=\"deep_strike\"`) intents connecting cross-module producer/consumer pairs (stored/second-order sinks and `Read -> Outbound Fetch/Auth` sinks).\n\
-                 2. **Coupled Multi-Step Transaction State Machines (`setup_chain`, `G9`)**: Synthesize `IntentKind::DeepStrike` intents for multi-step financial/order/coupon/refund sequences (e.g. `cart/lock -> coupon/apply -> partial-refund`) populating `setup_chain` with causal prerequisite steps or artifact hashes and verified `DomainFixtureBag` handles.\n\
-                 3. **Campaign Goal Closure (`upsert_goal`)**: Close any Business Campaign `Goals` whose invariants have been proven broken or empirically defended (`status=\"completed\"` or `\"abandoned\"`)."
+                "\n\n[HOLMES-CTRL:{nonce}] [MILESTONE 3 — STAGE-1 MODULE BATCH DRAINED: CROSS-RESOURCE & STATE-TRANSITION SYNTHESIS]\n\
+                 All Stage-1 `ModuleMap` intents have settled (`0` Open/Claimed `ModuleMap` remaining). Synthesize higher-order hypotheses from observed evidence:\n\
+                 1. **Cross-Resource Producer/Consumer & Dataflow Hypotheses**: Synthesize `1..=3` focused `IntentKind::DeepStrike` (`kind=\"deep_strike\"`, `<= 2` orthogonal stages each) intents testing second-order dataflows, cross-surface token/session acceptance, or producer-to-sink interactions grounded in verified primitives and fixtures.\n\
+                 2. **Multi-Step State-Machine Invariants (`setup_chain`)**: Where domain workflows enforce multi-step lifecycle transitions, permissions, quotas, or idempotency invariants, dispatch targeted `IntentKind::DeepStrike` intents populating `setup_chain` with verified prerequisite steps or `DomainFixtureBag` handles.\n\
+                 3. **Campaign Goal Closure (`upsert_goal`)**: Close any Campaign `Goals` whose invariants have been empirically broken or defended (`status=\"completed\"` or `\"abandoned\"`)."
             )
         }
     }
@@ -384,6 +417,9 @@ pub async fn execute_strategist_milestone_invocation(
             post_op_msgs: operator_chat_cursor(&st),
             post_cog_sig: strategist_cognitive_signature(&st),
             post_recon_len: recon_len,
+            compiled_credential_epoch: st.credential_epoch,
+            compiled_internal_candidates_count: st.fixture_bag.internal_target_candidates.len(),
+            compiled_settled_module_maps: settled_module_map_count(&st),
             post_credential_epoch: st.credential_epoch,
             post_internal_candidates_count: st.fixture_bag.internal_target_candidates.len(),
             post_settled_module_maps: settled_module_map_count(&st),
@@ -391,6 +427,10 @@ pub async fn execute_strategist_milestone_invocation(
     }
 
     let state = broker.store().read_arc().unwrap_or_default();
+    let compiled_credential_epoch = state.credential_epoch;
+    let compiled_internal_candidates_count = state.fixture_bag.internal_target_candidates.len();
+    let compiled_settled_module_maps = settled_module_map_count(&state);
+    let max_ops_per_intent = (config.max_worker_turns_per_intent.max(3) / 3).clamp(3, 5);
     let cur_recon_len = std::fs::metadata(&recon_path)
         .map(|m| m.len() as usize)
         .unwrap_or(0);
@@ -456,6 +496,7 @@ pub async fn execute_strategist_milestone_invocation(
         ablation: config.ablation,
         fallback_state: Arc::clone(&state),
         turn_budget,
+        max_ops_per_intent,
         metacognitive_pivot_streak,
         milestone,
         pivot_directive_pushed: false,
@@ -486,6 +527,7 @@ pub async fn execute_strategist_milestone_invocation(
         batch_cancel_error_json: "{\"error\":\"mission stopped before tool execution\"}",
         active_phase: PhaseSpec {
             initial_turn_budget: turn_budget,
+            token_budget: None,
             temperature: Some(0.2),
             token_policy: TokenEscalationPolicy::strategist(),
             rate_limit_retry: None,
@@ -511,6 +553,9 @@ pub async fn execute_strategist_milestone_invocation(
         post_op_msgs: operator_chat_cursor(&post_state),
         post_cog_sig: strategist_cognitive_signature(&post_state),
         post_recon_len,
+        compiled_credential_epoch,
+        compiled_internal_candidates_count,
+        compiled_settled_module_maps,
         post_credential_epoch: post_state.credential_epoch,
         post_internal_candidates_count: post_state.fixture_bag.internal_target_candidates.len(),
         post_settled_module_maps: settled_module_map_count(&post_state),

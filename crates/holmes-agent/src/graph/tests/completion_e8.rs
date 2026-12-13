@@ -968,6 +968,7 @@ async fn v4_1_1_live_combat_regressions_jwt_forgery_sequence_coercion_epoch_and_
                 endpoint: None,
                 intel_usage: None,
                 denial_kind: None,
+                attempt_id: None,
             })
             .unwrap();
     }
@@ -981,6 +982,7 @@ async fn v4_1_1_live_combat_regressions_jwt_forgery_sequence_coercion_epoch_and_
                 "id": "finding-open-signup-hs256",
                 "title": "Open signup mints immediately usable HS256 JWT without email verification",
                 "class": "authentication_bypass",
+                "claim_kind": "read",
                 "severity_candidate": "medium",
                 "granularity": "endpoint_logic",
                 "root_cause_key": "origin://http://127.0.0.1:3333#open-signup-preverified",
@@ -1023,6 +1025,7 @@ async fn v4_1_1_live_combat_regressions_jwt_forgery_sequence_coercion_epoch_and_
                 "id": "finding-jwt-empty-secret-forgery",
                 "title": "Empty HS256 JWT secret allows arbitrary cross-tenant token forgery",
                 "class": "authentication_bypass",
+                "claim_kind": "read",
                 "severity_candidate": "critical",
                 "target": "http://127.0.0.1:3333/v1/users/me",
                 "summary": "Backend verifies HS256 JWTs with empty string secret, enabling arbitrary cross-tenant ATO.",
@@ -1513,6 +1516,7 @@ async fn stage1_orphan_lease_reaper_tier1_clean_context_and_quiescent_needs_oper
                 content: "Non-operator revision tick".into(),
                 artifact_hashes: BTreeSet::new(),
                 calibrated_confirmed: None,
+                taint_carrying: false,
                 recorded_at_revision: 0,
             },
         )

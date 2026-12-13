@@ -151,6 +151,85 @@ pub(super) async fn start_mission(
         .clone()
         .unwrap_or_else(|| prov_cfg.default_model.clone());
 
+    // Check for zero-restart elastic hot-scaling (`v4.4` `A4`) BEFORE stopping any running mission!
+    let pre_policy = broker
+        .store()
+        .read_arc()
+        .map(|s| s.policy.clone())
+        .unwrap_or_else(|_| BoundaryPolicy::authorized_assessment_default());
+    let req_effective_mode = if let Some(m) = req.mission_mode {
+        m
+    } else if req.enable_swarm.is_some() || req.enable_strategist.is_some() {
+        if req.enable_swarm == Some(false) {
+            MissionMode::Solo
+        } else if req.enable_strategist == Some(false) {
+            MissionMode::Directed
+        } else {
+            MissionMode::Autonomous
+        }
+    } else {
+        pre_policy.mission_mode
+    };
+    let req_effective_workers = req
+        .max_concurrent_workers
+        .unwrap_or(pre_policy.max_concurrent_workers)
+        .clamp(1, 16);
+    let req_effective_proxy = req
+        .enable_sandbox_proxy
+        .or(req.enable_proxy)
+        .unwrap_or(pre_policy.enable_sandbox_proxy);
+    let is_case_active = broker
+        .store()
+        .read_arc()
+        .is_ok_and(|s| s.operational_state == holmes_kernel::CaseOperationalState::Active);
+
+    if is_case_active && req_effective_mode != MissionMode::Solo {
+        let hot_scale_handle = {
+            let mut guard = state.live_cases.lock().await;
+            guard.get_mut(&id).and_then(|live| {
+                let handle = live.mission.as_ref()?;
+                let prof = live.active_profile.as_mut()?;
+                if !handle.is_stopped()
+                    && prof.provider_id == prov_cfg.id
+                    && prof.model == prov_cfg.default_model
+                    && prof.mode == req_effective_mode
+                    && prof.sandbox_proxy_enabled == req_effective_proxy
+                {
+                    prof.worker_count = req_effective_workers;
+                    Some(handle.clone())
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(live_handle) = hot_scale_handle {
+            if pre_policy.max_concurrent_workers != req_effective_workers
+                && let Ok(updated_st) = edit_policy_with_retry(&broker, |rev| {
+                    let latest = broker.store().read_arc()?;
+                    let mut next_policy = latest.policy.clone();
+                    next_policy.max_concurrent_workers = req_effective_workers;
+                    broker.store().update_policy(
+                        rev,
+                        next_policy,
+                        "Live scale Worker pool without restart",
+                    )
+                })
+                .await
+            {
+                let _ = broker.events().send(RuntimeEvent::CaseUpdated {
+                    case_id: updated_st.case_id.clone(),
+                    revision: updated_st.revision,
+                });
+            }
+            let _ = live_handle.resize_worker_pool(req_effective_workers as usize);
+            return Ok(Json(json!({
+                "started": true,
+                "hot_scaled": true,
+                "worker_count": req_effective_workers
+            })));
+        }
+    }
+
     // Stop and wait for any previous mission BEFORE mutating policy or launching the new engine (#48.3).
     let prev_handle = {
         let mut guard = state.live_cases.lock().await;
@@ -462,6 +541,82 @@ pub(super) async fn stop_mission(
 }
 
 #[derive(Deserialize)]
+pub(super) struct ScaleMissionReq {
+    max_concurrent_workers: u32,
+}
+
+pub(super) async fn scale_mission(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ScaleMissionReq>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let Some(broker) = state.ensure_live_broker(&id).await else {
+        return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
+    };
+    let target_workers = req.max_concurrent_workers.clamp(1, 16);
+    let live_handle_res = {
+        let mut guard = state.live_cases.lock().await;
+        if let Some(live) = guard.get_mut(&id) {
+            if let Some(ref prof) = live.active_profile
+                && prof.mode == MissionMode::Solo
+                && live.mission.as_ref().is_some_and(|h| !h.is_stopped())
+            {
+                return Err(api_err(
+                    StatusCode::CONFLICT,
+                    "Cannot scale Worker pool while mission is running in Solo mode",
+                ));
+            }
+            if let Some(ref handle) = live.mission
+                && !handle.is_stopped()
+            {
+                if let Some(ref mut prof) = live.active_profile {
+                    prof.worker_count = target_workers;
+                }
+                Some(handle.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    if let Ok(updated_st) = edit_policy_with_retry(&broker, |rev| {
+        let latest = broker.store().read_arc()?;
+        let mut next_policy = latest.policy.clone();
+        next_policy.max_concurrent_workers = target_workers;
+        broker
+            .store()
+            .update_policy(rev, next_policy, "Live scale Worker pool without restart")
+    })
+    .await
+    {
+        let _ = broker.events().send(RuntimeEvent::CaseUpdated {
+            case_id: updated_st.case_id.clone(),
+            revision: updated_st.revision,
+        });
+    }
+
+    if let Some(handle) = live_handle_res {
+        handle
+            .resize_worker_pool(target_workers as usize)
+            .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
+        return Ok(Json(json!({
+            "scaled": true,
+            "live_resized": true,
+            "worker_count": target_workers,
+            "active_worker_slots": handle.active_worker_ids().len(),
+        })));
+    }
+
+    Ok(Json(json!({
+        "scaled": true,
+        "live_resized": false,
+        "worker_count": target_workers,
+    })))
+}
+
+#[derive(Deserialize)]
 pub(super) struct ChatReq {
     content: String,
     #[serde(default)]
@@ -556,6 +711,7 @@ pub(super) async fn post_hint(
         content: req.content,
         artifact_hashes: BTreeSet::new(),
         calibrated_confirmed: None,
+        taint_carrying: false,
         recorded_at_revision: 0,
     };
     let updated = broker

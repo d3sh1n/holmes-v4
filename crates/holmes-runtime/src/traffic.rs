@@ -657,6 +657,57 @@ fn extract_entries_from_ledger_event(
                 }
             }
         }
+        Event::EndpointsObserved {
+            observations,
+            source,
+        } => {
+            let provenance = if source.trim().is_empty() {
+                "browser-cdp"
+            } else {
+                source.trim()
+            };
+            for (idx, obs) in observations.iter().enumerate() {
+                if !obs.on_wire {
+                    continue;
+                }
+                let Some(ref hash) = obs.artifact_hash else {
+                    continue;
+                };
+                let Ok(bytes) = store.read_artifact(hash) else {
+                    continue;
+                };
+                let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+                    continue;
+                };
+                let role = if obs.role.trim().is_empty() {
+                    "browser".to_string()
+                } else {
+                    obs.role.trim().to_string()
+                };
+                let exchange_id = format!("cdp-r{}-{idx}", ledger_entry.revision);
+                if let Some(entry) = build_entry_from_artifact_json(
+                    &val,
+                    exchange_id,
+                    ledger_entry.revision,
+                    obs.actor,
+                    obs.intent_id.clone(),
+                    role,
+                    true,
+                    provenance,
+                    hash.clone(),
+                    Some(obs.method.as_str()),
+                    Some(obs.origin.as_str()),
+                    Some(obs.path.as_str()),
+                    (!obs.path_template.trim().is_empty()).then_some(obs.path_template.as_str()),
+                    Some(obs.vector.as_str()),
+                    obs.status,
+                    obs.content_type.as_deref(),
+                    Some(obs.body_len),
+                ) {
+                    out.push(entry);
+                }
+            }
+        }
         _ => {}
     }
     out

@@ -1871,7 +1871,7 @@ export function CaseWorkbench({
               onClick={() => {
                 if (returnToLabel) {
                   onBack();
-                } else if (snap.program && onOpenProgram) {
+                } else if (snap.program && !snap.program.id.startsWith("solo-") && onOpenProgram) {
                   onOpenProgram(snap.program.id);
                 } else {
                   onBack();
@@ -1881,12 +1881,12 @@ export function CaseWorkbench({
               <IconArrowLeft size={13} />
               {returnToLabel
                 ? returnToLabel
-                : snap.program
+                : snap.program && !snap.program.id.startsWith("solo-")
                   ? snap.program.name
                   : t(lang, "backToCases")}
             </button>
 
-            {programs && programs.length > 1 && (
+            {programs && programs.length > 0 && !snap.state.program_id?.startsWith("solo-") && (
               <>
                 <span className="wb-sep">/</span>
                 <select
@@ -1920,6 +1920,18 @@ export function CaseWorkbench({
 
             <span className="wb-sep">/</span>
             <span className="wb-case-id">{snap.overview.case_id}</span>
+            {snap.state.policy.isolate_case_scope && (
+              <span
+                className="badge b-cyan mono"
+                title={
+                  lang === "zh"
+                    ? "单点独立 Scope：已隔离其他 Case 资产、共享凭证、跨案图谱与经验卡"
+                    : "Isolated Single-Point Scope: isolated from sibling Case assets, shared Vault, EstateGraph, and EpisodicCards"
+                }
+              >
+                {lang === "zh" ? "单点独立 Scope" : "Isolated Scope"}
+              </span>
+            )}
             {snap.state.focus_targets && snap.state.focus_targets.length > 0 && (
               <span
                 className="badge mono"
@@ -1945,6 +1957,7 @@ export function CaseWorkbench({
                 effPhase === "completed" || effPhase === "active"
                   ? "b-green"
                   : effPhase === "blocked_on_prerequisites" ||
+                      effPhase === "waiting_async_oob" ||
                       effPhase === "needs_operator_review" ||
                       effPhase === "paused"
                     ? "b-amber"
@@ -1952,25 +1965,31 @@ export function CaseWorkbench({
               const badgeLabel =
                 effPhase === "completed"
                   ? t(lang, "phaseCompleted")
-                  : effPhase === "needs_operator_review"
-                    ? t(lang, "phaseNeedsReview")
-                    : effPhase === "blocked_on_prerequisites"
-                      ? t(lang, "phaseBlocked")
-                      : effPhase === "stalled"
-                        ? t(lang, "phaseStalled")
-                        : effPhase === "paused"
-                          ? t(lang, "phasePaused")
-                          : effPhase === "stopped"
-                            ? t(lang, "phaseStopped")
-                            : snap.mission_running
-                              ? t(lang, "phaseActive")
-                              : t(lang, "phaseReady");
+                  : effPhase === "waiting_async_oob"
+                    ? t(lang, "phaseWaitingAsyncOob")
+                    : effPhase === "needs_operator_review"
+                      ? t(lang, "phaseNeedsReview")
+                      : effPhase === "blocked_on_prerequisites"
+                        ? t(lang, "phaseBlocked")
+                        : effPhase === "stalled"
+                          ? t(lang, "phaseStalled")
+                          : effPhase === "paused"
+                            ? t(lang, "phasePaused")
+                            : effPhase === "stopped"
+                              ? t(lang, "phaseStopped")
+                              : snap.mission_running
+                                ? t(lang, "phaseActive")
+                                : t(lang, "phaseReady");
               const badgeTitle =
                 effPhase === "completed"
                   ? lang === "zh"
                     ? `完测结项 · 已结项 Intent: ${audit?.settled_intents_count ?? 0} · 漏洞(已验证/总计): ${snap.overview.findings_verified}/${snap.overview.findings_total} · 覆盖门禁: ${audit?.is_coverage_satisfied !== false ? "已满足" : "未满足"}`
                     : `Completed · Settled intents: ${audit?.settled_intents_count ?? 0} · Findings (verified/total): ${snap.overview.findings_verified}/${snap.overview.findings_total} · Coverage gate: ${audit?.is_coverage_satisfied !== false ? "satisfied" : "incomplete"}`
-                  : effPhase === "needs_operator_review"
+                  : effPhase === "waiting_async_oob"
+                    ? lang === "zh"
+                      ? `等待异步 OOB 回调 · 待回调漏洞: ${audit?.pending_async_oob_findings_count ?? 0} · 已结项 Intent: ${audit?.settled_intents_count ?? 0}`
+                      : `Waiting for async OOB callbacks · Pending OOB findings: ${audit?.pending_async_oob_findings_count ?? 0} · Settled intents: ${audit?.settled_intents_count ?? 0}`
+                    : effPhase === "needs_operator_review"
                     ? lang === "zh"
                       ? `阶段性收敛(待人工复核) · 已结项 Intent: ${audit?.settled_intents_count ?? 0} · 不透明受阻面: ${audit?.opaque_surfaces?.length ?? 0} · 前置受阻: ${audit?.gate_blocked_intents?.length ?? 0} · 审计存疑: ${audit?.critic_inconclusive ? "是" : "否"}`
                       : `Needs Operator Review · Settled intents: ${audit?.settled_intents_count ?? 0} · Opaque surfaces: ${audit?.opaque_surfaces?.length ?? 0} · Gate-blocked: ${audit?.gate_blocked_intents?.length ?? 0} · Critic inconclusive: ${audit?.critic_inconclusive ? "yes" : "no"}`
@@ -2620,6 +2639,63 @@ export function CaseWorkbench({
           </button>
         </div>
       )}
+      {!snap.state.policy.isolate_case_scope &&
+        Object.keys(snap.state.targets || {}).length > 1 && (
+          <div className="alert-strip alert-amber" style={{ flexWrap: "wrap", gap: 8 }}>
+            <span className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+              <span className="badge b-amber">
+                {lang === "zh" ? "多目标共享 Scope" : "Shared Multi-Target Scope"}
+              </span>
+              <span style={{ fontSize: 12 }}>
+                {lang === "zh"
+                  ? `此 Case 当前包含 ${Object.keys(snap.state.targets).length} 个共享/继承目标；若本次仅为单点专项测试，可一键收缩为单点独立 Scope 并搁置其他目标工单。`
+                  : `This Case currently includes ${Object.keys(snap.state.targets).length} shared/inherited targets. Retract to an isolated single-point Scope if testing a single target.`}
+              </span>
+            </span>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={snap.mission_running}
+              title={
+                snap.mission_running
+                  ? lang === "zh"
+                    ? "任务运行中请先点击暂停或停止，再执行单点 Scope 收缩"
+                    : "Pause or stop the running Mission before retracting Scope"
+                  : undefined
+              }
+              onClick={async () => {
+                try {
+                  const targetKeys = Object.keys(snap.state.targets || {});
+                  const keep =
+                    snap.state.focus_targets && snap.state.focus_targets.length > 0
+                      ? snap.state.focus_targets
+                      : targetKeys.slice(0, 1);
+                  const res = await api.isolateCaseScope(caseId, {
+                    isolate_case_scope: true,
+                    retract_to_focus_targets: true,
+                    retain_target_keys: keep,
+                  });
+                  setNotice(
+                    lang === "zh"
+                      ? `已收缩为单点独立 Scope（保留 ${res.retained_target_keys.length} 个目标，搁置 ${res.deferred_intent_ids.length} 条失焦工单）`
+                      : `Retracted to isolated Scope (retained ${res.retained_target_keys.length} target(s), deferred ${res.deferred_intent_ids.length} intent(s))`
+                  );
+                  await refresh();
+                } catch (err) {
+                  setError((err as Error).message);
+                }
+              }}
+            >
+              {snap.mission_running
+                ? lang === "zh"
+                  ? "请先暂停任务后再收缩 Scope"
+                  : "Pause Mission to Retract Scope"
+                : lang === "zh"
+                  ? "收缩为单点独立 Scope"
+                  : "Retract to Single-Point Isolated Scope"}
+            </button>
+          </div>
+        )}
       {pendingApprovals.length > 0 &&
         tab !== "approvals" &&
         (() => {
@@ -3605,7 +3681,14 @@ export function CaseWorkbench({
                       </button>
                     </div>
                   </h3>
-                  <p className="panel-subnote">{t(lang, "reconStateHint")}</p>
+                  <p className="panel-subnote">
+                    {t(lang, "reconStateHint")}{" "}
+                    <span className="mono" style={{ opacity: 0.85 }}>
+                      {lang === "zh"
+                        ? `（物化视图 · 操作员置顶区完整保存上限 24 KiB [${new TextEncoder().encode(reconText).length} / 24576 B]，前 3,200 字节展示于视图、前 1,440 字符自动注入 Worker 首轮上下文）`
+                        : `(Materialized view · Operator pinned limit 24 KiB [${new TextEncoder().encode(reconText).length} / 24576 B]; first 1,440 chars auto-injected into Worker context)`}
+                    </span>
+                  </p>
                   <textarea
                     className="textarea mono"
                     rows={8}

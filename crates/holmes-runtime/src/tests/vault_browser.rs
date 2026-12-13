@@ -430,6 +430,9 @@ async fn slice_a1_vault_isolation_legacy_migration_origin_pinning_intel_leak_gua
                     proposed_at_ms: 0,
                     verifications: Vec::new(),
                 }],
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();
@@ -1364,7 +1367,23 @@ async fn issue_93_mock_cdp_multislot_protocol_blocks_origin_headers_hooks_replay
         .sync_slot_to_vault(ActorRole::Worker, "worker-1", &Default::default(), false)
         .await
         .unwrap();
-    assert_eq!(synced_role.as_deref(), Some("browser_worker-1"));
+    let expected_slug: String = {
+        let mut out = String::new();
+        let mut last_us = true;
+        for c in origin_a.chars() {
+            if c.is_ascii_alphanumeric() {
+                out.push(c.to_ascii_lowercase());
+                last_us = false;
+            } else if !last_us {
+                out.push('_');
+                last_us = true;
+            }
+        }
+        out.trim_matches('_').to_string()
+    };
+    let expected_auto_role = format!("browser_auto_{expected_slug}");
+    let expected_auto_prim = format!("prim-browser-session-auto-{expected_slug}");
+    assert_eq!(synced_role.as_deref(), Some(expected_auto_role.as_str()));
     let vault_raw = std::fs::read_to_string(case_dir.join("vault/auth_profiles.json")).unwrap();
     assert!(
         vault_raw.contains("cookie_mock_93_secret") && vault_raw.contains("jwt_mock_93_bearer")
@@ -1380,7 +1399,7 @@ async fn issue_93_mock_cdp_multislot_protocol_blocks_origin_headers_hooks_replay
             .read_arc()
             .unwrap()
             .primitives
-            .get("prim-browser-session-worker-1")
+            .get(&expected_auto_prim)
             .is_some_and(|p| p.verified)
     );
 
@@ -1396,7 +1415,7 @@ async fn issue_93_mock_cdp_multislot_protocol_blocks_origin_headers_hooks_replay
         expect_dom_or_cookie: "DOM_OK_93".into(),
         expect_cookie_contains: Some("sid=cookie_mock_93_secret".into()),
         expect_dialog_contains: Some("XSS_CANARY_93".into()),
-        auth_profile: Some("browser_worker-1".into()),
+        auth_profile: Some(expected_auto_role),
         headers: Default::default(),
         evidence_artifact_hash: None,
     };
@@ -1428,6 +1447,9 @@ async fn issue_93_mock_cdp_multislot_protocol_blocks_origin_headers_hooks_replay
                 appends_to: None,
                 base_severity_candidate: None,
                 instances: Vec::new(),
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
             },
         )
         .unwrap();

@@ -3,8 +3,10 @@
 mod common;
 mod http_and_proxy;
 mod sandbox_operators;
+mod v4_2_2_zero_trust_and_stage1;
 mod vault_browser;
 mod verifier_gates;
+mod wave2_runtime_capabilities;
 mod wire_telemetry;
 
 use std::time::Duration;

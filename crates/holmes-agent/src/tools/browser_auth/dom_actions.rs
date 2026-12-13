@@ -1,13 +1,21 @@
 use super::{
     collect_browser_intel_guard_fields, json_obj_to_header_map, scoped_worker_browser_slot,
 };
-use crate::tools::{
-    CURATED_CHROME_HOOK_TOOLS, ToolContext, ToolExecutor, now_ms, opt_str, req_str,
+use crate::tools::web_surface::{
+    bind_placeholder_url_templates, chunk_security_priority_score, extract_frontend_api_contracts,
+    extract_structural_app_routes, extract_unescaped_html_embedded_configs,
+    is_runtime_shell_script,
 };
-use holmes_kernel::{ActorRole, CaseOperationalState, ExecutionRecord, ExecutionStatus};
+use crate::tools::{
+    CURATED_CHROME_HOOK_TOOLS, ToolContext, ToolExecutor, clip_utf8_bytes, now_ms, opt_str, req_str,
+};
+use holmes_kernel::{
+    ActorRole, CaseOperationalState, CaseState, EndpointCoverageNode, EndpointObservation,
+    EndpointSignal, Event, ExecutionRecord, ExecutionStatus, TargetSpec, endpoint_path_template,
+};
 use holmes_runtime::RuntimeEvent;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 impl ToolExecutor {
@@ -45,7 +53,7 @@ impl ToolExecutor {
                 ctx.active_intent_id.as_deref(),
             )
         {
-            let _ = self.broker.store().record_execution(ExecutionRecord {
+            let _ = self.broker.record_execution_attributed(ExecutionRecord {
                 id: exec_id,
                 actor: ctx.actor,
                 actor_id: ctx.actor_id.clone(),
@@ -62,6 +70,7 @@ impl ToolExecutor {
                 endpoint: None,
                 intel_usage: None,
                 denial_kind: None,
+                attempt_id: None,
             });
             return Err(reason);
         }
@@ -80,7 +89,7 @@ impl ToolExecutor {
                 && let Err(leak_err) = self.broker.intel_guard_dns_check(&state, &field_refs)
             {
                 let msg = format!("IntelGuard blocked `{tool_name}`: {leak_err}");
-                let _ = self.broker.store().record_execution(ExecutionRecord {
+                let _ = self.broker.record_execution_attributed(ExecutionRecord {
                     id: exec_id,
                     actor: ctx.actor,
                     actor_id: ctx.actor_id.clone(),
@@ -101,6 +110,7 @@ impl ToolExecutor {
                     endpoint: None,
                     intel_usage: None,
                     denial_kind: None,
+                    attempt_id: None,
                 });
                 return Err(msg);
             }
@@ -141,7 +151,9 @@ impl ToolExecutor {
 
         let eff_slot = resolve_slot(args.get("slot").and_then(Value::as_str), "a")?;
 
-        // Pre-validate `url` / `start_url` against Case Scope, operator bans, and DNS SSRF BEFORE touching CDP!
+        // Pre-validate `url` / `start_url` against Zero-Trust Navigation (`v4.2.2` `P4.2`), Case Scope,
+        // operator bans, and DNS SSRF BEFORE touching CDP!
+        let allows_native_ephemeral = !matches!(tool_name, "browser_open_real" | "browser_attach");
         for url_field in ["url", "start_url"] {
             if let Some(raw_u) = args
                 .get(url_field)
@@ -149,10 +161,16 @@ impl ToolExecutor {
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && *s != "about:blank")
             {
-                self.broker
-                    .validate_effective_url_target(&state, raw_u)
-                    .await
+                let nav_url = self
+                    .broker
+                    .validate_browser_navigation_url(raw_u, allows_native_ephemeral)
                     .map_err(|e| format!("`{tool_name}` `{url_field}` denied: {e}"))?;
+                if !(allows_native_ephemeral && nav_url.path().starts_with("/__holmes_poc/")) {
+                    self.broker
+                        .validate_effective_url_target(&state, raw_u)
+                        .await
+                        .map_err(|e| format!("`{tool_name}` `{url_field}` denied: {e}"))?;
+                }
             }
         }
 
@@ -163,6 +181,7 @@ impl ToolExecutor {
             .clamp(50, 12_000);
 
         let mut arg_warning: Option<String> = None;
+        let mut pre_close_harvest: Option<(Value, BTreeSet<String>)> = None;
         let result_res: std::result::Result<(Value, bool), String> = match tool_name {
             "browser_launch" => {
                 let egress = self
@@ -521,6 +540,11 @@ impl ToolExecutor {
             }
 
             "browser_close" => {
+                // `v4.3` §4.1: Drain & await in-flight CDP response bodies (bounded <= 800ms)
+                // BEFORE destroying the slot via `close_slot`!
+                pre_close_harvest = self
+                    .sync_browser_slot_to_case_ledger(ctx, &eff_slot, true)
+                    .await;
                 let mut synced_prof: Option<String> = None;
                 if let Some(slot) = self.broker.browser_manager().get_slot(&eff_slot).await {
                     synced_prof = slot
@@ -560,6 +584,31 @@ impl ToolExecutor {
         }
 
         let mut hashes = BTreeSet::new();
+        let harvest_outcome = if tool_name == "browser_close" {
+            pre_close_harvest
+        } else if matches!(
+            tool_name,
+            "browser_launch"
+                | "browser_open_real"
+                | "browser_attach"
+                | "browser_navigate"
+                | "browser_action"
+                | "browser_eval"
+                | "browser_sitemap"
+                | "browser_network_dump"
+        ) {
+            self.sync_browser_slot_to_case_ledger(ctx, &eff_slot, false)
+                .await
+        } else {
+            None
+        };
+        if let Some((harvest_summary, minted_wire_hashes)) = harvest_outcome {
+            hashes.extend(minted_wire_hashes);
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("_holmes_surface_harvest".into(), harvest_summary);
+            }
+        }
+
         if let Ok(bytes) = serde_json::to_vec_pretty(&payload)
             && let Ok(meta) = self.broker.store().store_artifact(
                 ActorRole::Runtime,
@@ -602,7 +651,7 @@ impl ToolExecutor {
             }
         }
 
-        let _ = self.broker.store().record_execution(ExecutionRecord {
+        let _ = self.broker.record_execution_attributed(ExecutionRecord {
             id: exec_id,
             actor: ctx.actor,
             actor_id: ctx.actor_id.clone(),
@@ -623,10 +672,318 @@ impl ToolExecutor {
             endpoint: None,
             intel_usage: None,
             denial_kind: None,
+            attempt_id: None,
         });
 
         Ok(payload)
     }
+
+    /// Dual-watermark Browser CDP -> Case Ledger bridge (`v4.3` §4.1):
+    /// - Path 1 (`wire_cursor`): Ingests ready non-static in-scope HTTP exchanges into
+    ///   `application/vnd.holmes.http+json` content-addressed artifacts + `EndpointsObserved`
+    ///   (`on_wire: true, source: "browser-cdp"`), waiting for async `Network.getResponseBody`
+    ///   within `3.5s` and NEVER minting fake empty-body artifacts on timeout/flush;
+    /// - Path 2 (`body_cursor`): Harvests in-memory `200 OK` `Script`/`Document` source bodies
+    ///   (zero extra outbound requests) into unconfirmed `source: "browser-cdp-js"` candidates.
+    pub(crate) async fn sync_browser_slot_to_case_ledger(
+        &self,
+        ctx: &ToolContext,
+        slot_name: &str,
+        await_inflight_bodies: bool,
+    ) -> Option<(Value, BTreeSet<String>)> {
+        let slot = self.broker.browser_manager().get_slot(slot_name).await?;
+        if await_inflight_bodies {
+            for _ in 0..16 {
+                if !slot.has_inflight_ledger_bodies(now_ms()) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+        let ts = now_ms();
+        let wire_ready = slot.drain_ready_for_wire_ledger(ts, await_inflight_bodies);
+        let body_ready = slot.drain_ready_for_body_harvest(ts, await_inflight_bodies);
+        if wire_ready.is_empty() && body_ready.is_empty() {
+            return None;
+        }
+        let active_prof = slot.active_auth_profile();
+        self.sync_drained_browser_captures_to_case_ledger(
+            ctx,
+            active_prof.as_deref(),
+            wire_ready,
+            body_ready,
+            ts,
+        )
+    }
+
+    pub(crate) fn sync_drained_browser_captures_to_case_ledger(
+        &self,
+        ctx: &ToolContext,
+        active_auth_profile: Option<&str>,
+        wire_ready: Vec<(holmes_runtime::CapturedNetworkExchange, bool)>,
+        body_ready: Vec<holmes_runtime::CapturedNetworkExchange>,
+        ts: u64,
+    ) -> Option<(Value, BTreeSet<String>)> {
+        if wire_ready.is_empty() && body_ready.is_empty() {
+            return None;
+        }
+        let wire_res = self.broker.ingest_attributed_wire_exchanges(
+            &holmes_runtime::AttributedWireIngestContext {
+                actor: ctx.actor,
+                actor_id: ctx.actor_id.clone(),
+                active_intent_id: ctx.active_intent_id.clone(),
+                active_auth_profile: active_auth_profile.map(ToOwned::to_owned),
+                source: "browser-cdp".into(),
+                observed_at_ms: ts,
+            },
+            wire_ready,
+        );
+        let wire_ingested_count = wire_res.ingested_wire_count;
+        let ingested_wire_summaries = wire_res.ingested_wire_summaries;
+        let minted_wire_hashes = wire_res.minted_wire_hashes;
+
+        let state = self.broker.store().read_arc().ok()?;
+        let eff_attempt = self
+            .broker
+            .resolve_effective_attempt_id(ctx.active_intent_id.as_deref());
+
+        // Path 2: Dynamic in-memory `200 OK` Script/Document source contract harvesting (`<= 2 MiB` per origin).
+        const MAX_ORIGIN_JS_HARVEST_BYTES: usize = 2 * 1024 * 1024;
+        let mut per_origin_corpus: BTreeMap<String, String> = BTreeMap::new();
+        let mut ranked_scripts: Vec<(i32, String)> = Vec::new();
+        let mut seen_script_urls = BTreeSet::new();
+        for ex in body_ready {
+            let Some(body) = ex.response_body.as_deref() else {
+                continue;
+            };
+            if body.trim().is_empty() || is_runtime_shell_script(&ex.url) {
+                continue;
+            }
+            let Ok(parsed) = url::Url::parse(&ex.url) else {
+                continue;
+            };
+            let Some(canon_origin) = resolve_in_scope_browser_origin(&state, &parsed) else {
+                continue;
+            };
+            if ex.resource_type.eq_ignore_ascii_case("Script") {
+                let score = chunk_security_priority_score(&ex.url);
+                if score < 0 {
+                    continue;
+                }
+                if seen_script_urls.insert(ex.url.clone()) {
+                    ranked_scripts.push((score, ex.url.clone()));
+                }
+            }
+            let buf = per_origin_corpus.entry(canon_origin).or_default();
+            if buf.len() < MAX_ORIGIN_JS_HARVEST_BYTES {
+                let remain = MAX_ORIGIN_JS_HARVEST_BYTES - buf.len();
+                buf.push('\n');
+                buf.push_str(&clip_utf8_bytes(body, remain));
+                if ex.resource_type.eq_ignore_ascii_case("Document")
+                    && buf.len() < MAX_ORIGIN_JS_HARVEST_BYTES
+                {
+                    let decoded_cfg = extract_unescaped_html_embedded_configs(body, 256 * 1024);
+                    if !decoded_cfg.is_empty() {
+                        let rem2 = MAX_ORIGIN_JS_HARVEST_BYTES - buf.len();
+                        buf.push('\n');
+                        buf.push_str(&clip_utf8_bytes(&decoded_cfg, rem2));
+                    }
+                }
+            }
+        }
+        ranked_scripts.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let top_scripts: Vec<String> = ranked_scripts
+            .into_iter()
+            .take(12)
+            .map(|(_, u)| u)
+            .collect();
+
+        let latest_state = self.broker.store().read_arc().ok().unwrap_or(state);
+        let mut js_observations = Vec::new();
+        let mut discovered_js_routes = Vec::new();
+        let mut all_detected_templates = BTreeSet::new();
+        let mut seen_js: BTreeSet<(String, String, String)> = BTreeSet::new();
+
+        for (canon_origin, corpus) in &per_origin_corpus {
+            if js_observations.len() >= 40 {
+                break;
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+            let contracts = extract_frontend_api_contracts(corpus);
+            let structural = extract_structural_app_routes(corpus, canon_origin, 40, deadline);
+            let (tpls, bound) = bind_placeholder_url_templates(corpus, canon_origin, 24, deadline);
+            for t in tpls {
+                if all_detected_templates.len() < 12 {
+                    all_detected_templates.insert(t);
+                }
+            }
+
+            let mut candidates: Vec<(String, String, String)> = Vec::new();
+            for c in &contracts {
+                let dest_orig = c
+                    .target_origin
+                    .as_deref()
+                    .and_then(|raw_o| url::Url::parse(raw_o).ok())
+                    .and_then(|u| resolve_in_scope_browser_origin(&latest_state, &u))
+                    .unwrap_or_else(|| canon_origin.clone());
+                candidates.push((dest_orig, c.method.clone(), c.path.clone()));
+            }
+            for r in structural.into_iter().chain(bound.into_iter()) {
+                candidates.push((
+                    canon_origin.clone(),
+                    EndpointCoverageNode::DISCOVERED_METHOD.to_string(),
+                    r,
+                ));
+            }
+
+            for (dest_orig, method, path) in candidates {
+                if js_observations.len() >= 40 {
+                    break;
+                }
+                if !path.starts_with('/')
+                    || path.chars().any(char::is_whitespace)
+                    || holmes_kernel::is_static_asset_path(&path)
+                {
+                    continue;
+                }
+                if url::Url::parse(&dest_orig)
+                    .ok()
+                    .and_then(|u| u.host_str().map(ToOwned::to_owned))
+                    .is_some_and(|h| latest_state.policy.denied_by(&h, &path).is_some())
+                {
+                    continue;
+                }
+                let tmpl = endpoint_path_template(&path);
+                let already_on_wire = latest_state.endpoints.values().any(|node| {
+                    (node.origin.eq_ignore_ascii_case(&dest_orig)
+                        || node
+                            .origins
+                            .iter()
+                            .any(|o| o.eq_ignore_ascii_case(&dest_orig)))
+                        && node.path_template == tmpl
+                        && if method == EndpointCoverageNode::DISCOVERED_METHOD {
+                            node.methods.keys().any(|m| node.method_probed(m))
+                        } else {
+                            node.methods
+                                .keys()
+                                .any(|m| m.eq_ignore_ascii_case(&method) && node.method_probed(m))
+                        }
+                });
+                if already_on_wire
+                    || !seen_js.insert((dest_orig.clone(), method.clone(), tmpl.clone()))
+                {
+                    continue;
+                }
+                let obs = EndpointObservation {
+                    method: method.clone(),
+                    origin: dest_orig.clone(),
+                    path: path.clone(),
+                    path_template: tmpl,
+                    operation: EndpointObservation::extract_operation_with_spec(
+                        &method,
+                        &path,
+                        None,
+                        None,
+                        latest_state.origin_protocol_extractors.get(&dest_orig),
+                    ),
+                    role: "none".into(),
+                    vector: String::new(),
+                    status: None,
+                    signal: EndpointSignal::Discovered,
+                    content_type: None,
+                    body_len: 0,
+                    actor: ctx.actor,
+                    execution_id: None,
+                    artifact_hash: None,
+                    intent_id: ctx.active_intent_id.clone(),
+                    on_wire: false,
+                    observed_at_ms: ts,
+                    req_header_names: BTreeSet::new(),
+                    req_body_keys: BTreeSet::new(),
+                    response_envelope_deny_hint: false,
+                    envelope_verdict: None,
+                    business_code: None,
+                    attempt_id: eff_attempt.clone(),
+                };
+                if obs.validate().is_ok() {
+                    if discovered_js_routes.len() < 20 {
+                        discovered_js_routes.push(format!("{method} {dest_orig}{path}"));
+                    }
+                    js_observations.push(obs);
+                }
+            }
+        }
+
+        let js_discovered_count = js_observations.len();
+        if !js_observations.is_empty() {
+            let _ = self.broker.store().append_latest(
+                ActorRole::Runtime,
+                "browser-cdp-js",
+                Event::EndpointsObserved {
+                    observations: js_observations,
+                    source: "browser-cdp-js".into(),
+                },
+            );
+        }
+
+        if wire_ingested_count == 0 && js_discovered_count == 0 && top_scripts.is_empty() {
+            return None;
+        }
+
+        let summary = json!({
+            "ingested_wire_count": wire_ingested_count,
+            "ingested_wire_endpoints": ingested_wire_summaries,
+            "discovered_js_route_count": js_discovered_count,
+            "discovered_js_routes": discovered_js_routes,
+            "high_priority_app_scripts": top_scripts,
+            "detected_url_templates": all_detected_templates,
+        });
+        Some((summary, minted_wire_hashes))
+    }
+}
+
+pub(super) fn resolve_in_scope_browser_origin(
+    state: &CaseState,
+    parsed: &url::Url,
+) -> Option<String> {
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.path().starts_with("/__holmes_poc/") {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let port = parsed.port_or_known_default();
+    if state.policy.denied_by(host, parsed.path()).is_some() {
+        return None;
+    }
+    let cand = holmes_kernel::normalize_web_origin_url(parsed.as_str())
+        .unwrap_or_else(|| parsed.origin().ascii_serialization());
+    let is_loopback = |h: &str| {
+        matches!(
+            h.trim()
+                .trim_matches(['[', ']'])
+                .to_ascii_lowercase()
+                .as_str(),
+            "localhost" | "127.0.0.1" | "::1"
+        )
+    };
+    for t in state.targets.values() {
+        if let TargetSpec::WebOrigin { origin, .. } = t {
+            let norm_t = holmes_kernel::normalize_web_origin_url(origin)
+                .unwrap_or_else(|| origin.trim_end_matches('/').to_string());
+            if norm_t.eq_ignore_ascii_case(&cand) {
+                return Some(norm_t);
+            }
+            if is_loopback(host)
+                && let Ok(tu) = url::Url::parse(&norm_t)
+                && let Some(th) = tu.host_str()
+                && is_loopback(th)
+                && tu.scheme().eq_ignore_ascii_case(parsed.scheme())
+                && tu.port_or_known_default() == port
+            {
+                return Some(norm_t);
+            }
+        }
+    }
+    state.is_network_in_scope(host, port).then_some(cand)
 }
 
 pub fn is_native_browser_tool(name: &str) -> bool {

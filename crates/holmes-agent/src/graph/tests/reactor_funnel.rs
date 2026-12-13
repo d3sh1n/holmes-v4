@@ -193,6 +193,7 @@ async fn issue_101_slice4_worker_propose_to_e3_e4_closed_loop_cursor_restart_and
                                 "id": "f-slice4-reactive",
                                 "title": "Unauthenticated API secret exposure",
                                 "class": "sensitive_data_exposure",
+                                "claim_kind": "read",
                                 "severity_candidate": "high",
                                 "target": format!("{}/api/v1/secret", self.origin),
                                 "summary": "GET /api/v1/secret leaks live secret_token.",
@@ -333,9 +334,9 @@ async fn issue_101_slice4_worker_propose_to_e3_e4_closed_loop_cursor_restart_and
         "expected >= 2 E3 graph_dispatch records for verifier:f-slice4-reactive, got {dispatches:?}"
     );
     assert!(
-        dispatches
-            .iter()
-            .any(|d| d["edge"] == "E4" && d["node"] == "curator-1"),
+        dispatches.iter().any(|d| {
+            d["edge"] == "E4" && matches!(d["node"].as_str(), Some("spec-repair-1" | "curator-1"))
+        }),
         "missing E4 graph_dispatch in {dispatches:?}"
     );
 
@@ -608,6 +609,7 @@ async fn issue_101_slice6_e7_estate_projection_khop_context_and_cross_case_tool_
                             "id": "f-acme-export-leak",
                             "title": "Unauthenticated Debug Export Secret Exposure",
                             "class": "sensitive_data_exposure",
+                            "claim_kind": "read",
                             "severity_candidate": "high",
                             "target": debug_url,
                             "summary": "Debug export endpoint leaks internal export_secret",
@@ -989,6 +991,7 @@ async fn issue_101_slice6_e7_estate_projection_khop_context_and_cross_case_tool_
                 "id": "f-admin-unverified-prior",
                 "title": "Claimed Debug Export Leak from Estate Prior",
                 "class": "sensitive_data_exposure",
+                "claim_kind": "read",
                 "severity_candidate": "high",
                 "target": admin_debug_url,
                 "summary": "Copied from Case A Estate Prior without probing Case B",
@@ -1038,6 +1041,7 @@ async fn issue_101_slice6_e7_estate_projection_khop_context_and_cross_case_tool_
                 "id": "f-admin-falsified-prior",
                 "title": "Claimed Debug Export Leak on Admin",
                 "class": "sensitive_data_exposure",
+                "claim_kind": "read",
                 "severity_candidate": "high",
                 "target": admin_debug_url,
                 "summary": "Speculative copy of Case A prior onto protected admin origin",
@@ -1131,6 +1135,7 @@ async fn wave4_e7_semantic_event_filtering_skips_noise_and_flushes_on_idle() {
             content: "note".into(),
             artifact_hashes: BTreeSet::new(),
             calibrated_confirmed: None,
+            taint_carrying: false,
             recorded_at_revision: 1,
         }
     }));
@@ -1210,6 +1215,7 @@ async fn wave4_e7_semantic_event_filtering_skips_noise_and_flushes_on_idle() {
                     content: format!("Intermediate scratch note #{idx}"),
                     artifact_hashes: BTreeSet::new(),
                     calibrated_confirmed: None,
+                    taint_carrying: false,
                     recorded_at_revision: 0,
                 },
             )

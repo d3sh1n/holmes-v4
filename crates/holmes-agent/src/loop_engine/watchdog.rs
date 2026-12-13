@@ -18,12 +18,13 @@ pub const DEFAULT_PRE_FIRST_DELTA_TTFT_SECS: u64 = 180;
 pub const QUEUE_WAIT_TOTAL_CAP_SECS: u64 = 600;
 pub const BACKOFF_SLEEP_TOTAL_CAP_SECS: u64 = 120;
 pub const CURATOR_MAX_WALL_SECS: u64 = 300;
-pub const CURATOR_FAST_FALLBACK_MAX_WALL_SECS: u64 = 150;
+pub const CURATOR_FAST_FALLBACK_MAX_WALL_SECS: u64 = 240;
 pub const STRATEGIST_MAX_WALL_SECS: u64 = 300;
 pub const WORKER_MAX_WALL_SECS: u64 = 300;
 pub const LEAD_MAX_WALL_SECS: u64 = 300;
 pub const LEAD_SETTLEMENT_MAX_WALL_SECS: u64 = 60;
-pub const BLIND_JUDGE_MAX_WALL_SECS: u64 = 90;
+pub const BLIND_JUDGE_MAX_WALL_SECS: u64 = 240;
+pub const BLIND_JUDGE_OUTER_BUDGET_SECS: u64 = 360;
 pub const LLM_QUEUE_WAIT_TIMEOUT_MARKER: &str = "[HOLMES_LLM_QUEUE_WAIT_TIMEOUT]";
 
 pub fn is_llm_queue_wait_timeout_error(err: &str) -> bool {
@@ -31,19 +32,8 @@ pub fn is_llm_queue_wait_timeout_error(err: &str) -> bool {
 }
 
 #[cfg(test)]
-static TEST_STREAM_IDLE_TIMEOUT_MS: AtomicU64 = AtomicU64::new(0);
-#[cfg(test)]
-static TEST_STREAM_MAX_WALL_MS: AtomicU64 = AtomicU64::new(0);
-
-#[cfg(test)]
 tokio::task_local! {
     static TASK_STREAM_WATCHDOG_OVERRIDE_MS: (u64, u64);
-}
-
-#[cfg(test)]
-pub(crate) fn set_test_stream_watchdog_overrides_ms(idle_ms: u64, max_wall_ms: u64) {
-    TEST_STREAM_IDLE_TIMEOUT_MS.store(idle_ms, Ordering::SeqCst);
-    TEST_STREAM_MAX_WALL_MS.store(max_wall_ms, Ordering::SeqCst);
 }
 
 #[cfg(test)]
@@ -70,10 +60,6 @@ pub fn effective_stream_idle_timeout() -> Duration {
         {
             return Duration::from_millis(idle_ms);
         }
-        let v = TEST_STREAM_IDLE_TIMEOUT_MS.load(Ordering::SeqCst);
-        if v > 0 {
-            return Duration::from_millis(v);
-        }
     }
     Duration::from_secs(IDLE_CHUNK_TIMEOUT_SECS)
 }
@@ -85,10 +71,6 @@ pub fn effective_max_wall(default_secs: u64) -> Duration {
             && max_wall_ms > 0
         {
             return Duration::from_millis(max_wall_ms);
-        }
-        let v = TEST_STREAM_MAX_WALL_MS.load(Ordering::SeqCst);
-        if v > 0 {
-            return Duration::from_millis(v);
         }
     }
     Duration::from_secs(default_secs)
@@ -193,11 +175,6 @@ fn has_test_stream_watchdog_override() -> bool {
     {
         if let Ok((idle_ms, wall_ms)) = TASK_STREAM_WATCHDOG_OVERRIDE_MS.try_with(|v| *v)
             && (idle_ms > 0 || wall_ms > 0)
-        {
-            return true;
-        }
-        if TEST_STREAM_IDLE_TIMEOUT_MS.load(Ordering::SeqCst) > 0
-            || TEST_STREAM_MAX_WALL_MS.load(Ordering::SeqCst) > 0
         {
             return true;
         }

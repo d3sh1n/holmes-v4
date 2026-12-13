@@ -954,6 +954,9 @@ pub(crate) async fn resolve_and_validate_target_addrs_with_proxy(
     proxy_cfg: Option<&holmes_kernel::UpstreamProxyConfig>,
 ) -> Result<Vec<SocketAddr>> {
     let clean_host = host.trim().trim_matches(['[', ']']);
+    // Layer 1 Anti-Self-Ping preflight on `(clean_host, port)` before DNS or upstream proxy delegation.
+    crate::oob_daemon::check_not_self_oob_target(clean_host, port, &[])?;
+
     let active_proxy = proxy_cfg.filter(|c| c.enabled && !c.should_bypass_host(clean_host));
     let has_upstream_proxy = active_proxy.is_some();
     let trust_proxy_dns = active_proxy
@@ -974,6 +977,8 @@ pub(crate) async fn resolve_and_validate_target_addrs_with_proxy(
                 "DNS override for '{clean_host}' resolved to zero addresses"
             )));
         }
+        let resolved: Vec<SocketAddr> = ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect();
+        crate::oob_daemon::check_not_self_oob_target(clean_host, port, &resolved)?;
         for &ip in &ips {
             if is_forbidden_non_public_ip(ip)
                 && !is_non_public_ip_explicitly_authorized(state, clean_host, port, ip)
@@ -983,13 +988,12 @@ pub(crate) async fn resolve_and_validate_target_addrs_with_proxy(
                 )));
             }
         }
-        return Ok(ips
-            .into_iter()
-            .map(|ip| SocketAddr::new(ip, port))
-            .collect());
+        return Ok(resolved);
     }
 
     if let Ok(ip) = clean_host.parse::<IpAddr>() {
+        let addr = SocketAddr::new(ip, port);
+        crate::oob_daemon::check_not_self_oob_target(clean_host, port, &[addr])?;
         if is_forbidden_non_public_ip(ip)
             && !is_non_public_ip_explicitly_authorized(state, clean_host, port, ip)
         {
@@ -997,18 +1001,20 @@ pub(crate) async fn resolve_and_validate_target_addrs_with_proxy(
                 "SSRF guard: non-public IP '{ip}' is not explicitly authorized in Case Scope"
             )));
         }
-        return Ok(vec![SocketAddr::new(ip, port)]);
+        return Ok(vec![addr]);
     }
 
     if clean_host.eq_ignore_ascii_case("localhost") {
         let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let addr = SocketAddr::new(lo, port);
+        crate::oob_daemon::check_not_self_oob_target(clean_host, port, &[addr])?;
         if !is_non_public_ip_explicitly_authorized(state, clean_host, port, lo) {
             return Err(RuntimeError::Denied(
                 "SSRF guard: 'localhost' loopback is not explicitly authorized in Case Scope"
                     .into(),
             ));
         }
-        return Ok(vec![SocketAddr::new(lo, port)]);
+        return Ok(vec![addr]);
     }
 
     let host_lc = clean_host.to_ascii_lowercase();
@@ -1035,6 +1041,7 @@ pub(crate) async fn resolve_and_validate_target_addrs_with_proxy(
         Ok(Ok(iter)) => {
             let addrs: Vec<SocketAddr> = iter.collect();
             if addrs.is_empty() {
+                crate::oob_daemon::check_not_self_oob_target(clean_host, port, &[])?;
                 if allow_proxy_only_dns {
                     return Ok(Vec::new());
                 }
@@ -1043,6 +1050,7 @@ pub(crate) async fn resolve_and_validate_target_addrs_with_proxy(
                     format!("DNS resolution returned no addresses for '{clean_host}'"),
                 )));
             }
+            crate::oob_daemon::check_not_self_oob_target(clean_host, port, &addrs)?;
             let mut has_fake_or_split_private = false;
             for addr in &addrs {
                 let ip = addr.ip();

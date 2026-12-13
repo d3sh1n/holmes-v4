@@ -31,19 +31,43 @@ fn select_sequence_primary_step<'a>(
     steps.get(1).or_else(|| steps.first())
 }
 
+fn primary_url_and_method_from_spec<'a>(
+    target: &str,
+    spec: &'a VerificationSpec,
+) -> (Option<&'a str>, Option<String>) {
+    match spec {
+        VerificationSpec::HttpReplay { method, url, .. } => {
+            (Some(method.as_str()), Some(url.clone()))
+        }
+        VerificationSpec::HttpSequence { steps } => select_sequence_primary_step(target, steps)
+            .map(|s| {
+                (
+                    Some(s.method.as_str()),
+                    Some(holmes_kernel::sanitize_sequence_template_url(&s.url)),
+                )
+            })
+            .unwrap_or((None, None)),
+        VerificationSpec::HttpRace { race_requests, .. } => {
+            select_sequence_primary_step(target, race_requests)
+                .map(|s| {
+                    (
+                        Some(s.method.as_str()),
+                        Some(holmes_kernel::sanitize_sequence_template_url(&s.url)),
+                    )
+                })
+                .unwrap_or((None, None))
+        }
+        VerificationSpec::AsyncOob { trigger_spec, .. } => {
+            primary_url_and_method_from_spec(target, trigger_spec)
+        }
+        VerificationSpec::BrowserCheck { start_url, .. } => (Some("GET"), Some(start_url.clone())),
+        _ => (None, None),
+    }
+}
+
 pub(super) fn instance_location_for_finding(f: &Finding) -> String {
-    let seq_sanitized = match &f.verification {
-        VerificationSpec::HttpSequence { steps } => select_sequence_primary_step(&f.target, steps)
-            .map(|s| holmes_kernel::sanitize_sequence_template_url(&s.url)),
-        _ => None,
-    };
-    let ver_url = match &f.verification {
-        VerificationSpec::HttpReplay { url, .. } => Some(url.as_str()),
-        VerificationSpec::HttpSequence { .. } => seq_sanitized.as_deref(),
-        VerificationSpec::BrowserCheck { start_url, .. } => Some(start_url.as_str()),
-        _ => None,
-    };
-    if let Some(u) = ver_url
+    let (_, spec_url) = primary_url_and_method_from_spec(&f.target, &f.verification);
+    if let Some(ref u) = spec_url
         && let Ok(parsed) = reqwest::Url::parse(u)
     {
         if !parsed.path().trim_matches('/').is_empty() || parsed.query().is_some() {
@@ -138,19 +162,11 @@ pub(super) fn extract_finding_surface_signature(
     f: &Finding,
 ) -> Option<(String, String, String, String)> {
     let origin = holmes_kernel::extract_single_finding_origin(f)?;
-    let seq_step = match &f.verification {
-        VerificationSpec::HttpSequence { steps } => select_sequence_primary_step(&f.target, steps),
-        _ => None,
-    };
-    let seq_sanitized = seq_step.map(|s| holmes_kernel::sanitize_sequence_template_url(&s.url));
-    let (method_raw, raw_url) = match &f.verification {
-        VerificationSpec::HttpReplay { method, url, .. } => (method.as_str(), Some(url.as_str())),
-        VerificationSpec::HttpSequence { .. } => (
-            seq_step.map(|s| s.method.as_str()).unwrap_or("GET"),
-            seq_sanitized.as_deref(),
-        ),
-        VerificationSpec::BrowserCheck { start_url, .. } => ("GET", Some(start_url.as_str())),
-        _ => (
+    let (spec_method, spec_url) = primary_url_and_method_from_spec(&f.target, &f.verification);
+    let (method_raw, raw_url) = match (spec_method, spec_url.as_deref()) {
+        (Some(m), u) => (m, u),
+        (None, Some(u)) => ("GET", Some(u)),
+        (None, None) => (
             "GET",
             (f.target.starts_with("http://") || f.target.starts_with("https://"))
                 .then_some(f.target.as_str()),
@@ -174,12 +190,66 @@ pub(super) fn extract_finding_surface_signature(
                 let exact = trimmed_path.to_string();
                 let tpl = endpoint_path_template(&exact);
                 return Some((origin, method, exact, tpl));
-            } else if parsed.query().is_some() {
+            } else if holmes_kernel::url_has_explicit_non_empty_path(candidate_url).is_some() {
                 return Some((origin, method, "/".to_string(), "/".to_string()));
             }
         }
     }
     None
+}
+
+/// Deterministic semantic CORS equivalence key (`v4.2.3` `P1.7` / `R4`):
+/// Computes `Some("origin://<norm_origin>#cwe-942-cors-reflection")` dynamically for BOTH existing
+/// ledger findings and newly proposed findings whenever `f` targets a single concrete Web Origin and
+/// exhibits `CWE-942`, pure CORS header-reflection verification, or an `origin://<orig>#cors*` key,
+/// completely independent of custom `#slug` wording or `root_cause_key == None` on older entries.
+pub(crate) fn canonical_origin_cors_equivalence_key(f: &Finding) -> Option<String> {
+    let norm_orig = holmes_kernel::extract_single_finding_origin(f)?;
+    let cond_cwe = f
+        .cwe
+        .as_deref()
+        .is_some_and(|c| c.trim().eq_ignore_ascii_case("CWE-942"));
+    let cond_spec = match &f.verification {
+        VerificationSpec::HttpReplay {
+            expect_header_contains: Some(hdr),
+            expect_body_contains,
+            ..
+        } => {
+            let h_lc = hdr.to_ascii_lowercase();
+            (h_lc.contains("access-control-allow-origin")
+                || h_lc.contains("access-control-allow-credentials"))
+                && expect_body_contains
+                    .as_deref()
+                    .is_none_or(|b| b.trim().is_empty())
+        }
+        VerificationSpec::HttpSequence { steps } => {
+            steps.iter().all(|s| {
+                s.expect_body_contains
+                    .as_deref()
+                    .is_none_or(|b| b.trim().is_empty())
+                    && s.expect_json_pointer_equals.is_empty()
+                    && s.expect_json_pointer_ne_var.is_empty()
+            }) && steps.iter().any(|s| {
+                s.expect_header_contains.as_deref().is_some_and(|h| {
+                    let lc = h.to_ascii_lowercase();
+                    lc.contains("access-control-allow-origin")
+                        || lc.contains("access-control-allow-credentials")
+                })
+            })
+        }
+        _ => false,
+    };
+    let cors_prefix = format!("origin://{norm_orig}#cors").to_ascii_lowercase();
+    let cwe_prefix = format!("origin://{norm_orig}#cwe-942").to_ascii_lowercase();
+    let cond_rck = f.root_cause_key.as_deref().is_some_and(|k| {
+        let k_lc = k.trim().to_ascii_lowercase();
+        k_lc.starts_with(&cors_prefix) || k_lc.starts_with(&cwe_prefix)
+    });
+    if cond_cwe || cond_spec || cond_rck {
+        Some(format!("origin://{norm_orig}#cwe-942-cors-reflection"))
+    } else {
+        None
+    }
 }
 
 fn header_value_has_forged_jwt(val: &str, empty_vault: &BTreeSet<String>) -> bool {

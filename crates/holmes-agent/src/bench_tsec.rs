@@ -524,6 +524,10 @@ pub fn benchmark_boundary_policy(max_concurrent_workers: u32) -> BoundaryPolicy 
         mission_mode: holmes_kernel::MissionMode::Autonomous,
         enable_sandbox_proxy: true,
         preferred_provider_id: None,
+        isolate_case_scope: false,
+        origin_session_peers: Default::default(),
+        allow_http_race: false,
+        accept_pending_async_oob_risk: false,
     }
 }
 
@@ -635,6 +639,7 @@ impl ExtraToolHandler for TsecSubmitFlagTool {
                             ),
                             artifact_hashes: BTreeSet::new(),
                             calibrated_confirmed: None,
+                            taint_carrying: false,
                             recorded_at_revision: 0,
                         },
                     ) {
@@ -724,6 +729,7 @@ impl ExtraToolHandler for TsecSubmitFlagTool {
                         ),
                         artifact_hashes: BTreeSet::new(),
                         calibrated_confirmed: None,
+                        taint_carrying: false,
                         recorded_at_revision: 0,
                     },
                 ) {
