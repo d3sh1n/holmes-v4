@@ -1698,6 +1698,7 @@ async fn issue_88_tier1_http_sequence_header_assertions_and_scoped_browser_proxy
         VerificationSpec::HttpSequence {
             steps: vec![
                 holmes_kernel::HttpSequenceStep {
+                    step_id: None,
                     method: "POST".into(),
                     url: format!("{origin_app}/v1/projects"),
                     auth_profile: Some("user_a".into()),
@@ -1712,6 +1713,7 @@ async fn issue_88_tier1_http_sequence_header_assertions_and_scoped_browser_proxy
                     expect_json_pointer_ne_var: Default::default(),
                 },
                 holmes_kernel::HttpSequenceStep {
+                    step_id: None,
                     method: "DELETE".into(),
                     url: format!("{origin_app}/v1/projects/{{{{proj_id}}}}"),
                     auth_profile: Some("user_b".into()),
@@ -1726,6 +1728,7 @@ async fn issue_88_tier1_http_sequence_header_assertions_and_scoped_browser_proxy
                     expect_json_pointer_ne_var: Default::default(),
                 },
                 holmes_kernel::HttpSequenceStep {
+                    step_id: None,
                     method: "GET".into(),
                     url: format!("{origin_app}/v1/projects/{{{{step0.proj_id}}}}"),
                     auth_profile: Some("user_a".into()),
@@ -1764,6 +1767,7 @@ async fn issue_88_tier1_http_sequence_header_assertions_and_scoped_browser_proxy
         VerificationSpec::HttpSequence {
             steps: vec![
                 holmes_kernel::HttpSequenceStep {
+                    step_id: None,
                     method: "GET".into(),
                     url: format!("{origin_app}/v1/orgs/org-victim/settings"),
                     auth_profile: Some("user_a".into()),
@@ -1778,6 +1782,7 @@ async fn issue_88_tier1_http_sequence_header_assertions_and_scoped_browser_proxy
                     expect_json_pointer_ne_var: Default::default(),
                 },
                 holmes_kernel::HttpSequenceStep {
+                    step_id: None,
                     method: "POST".into(),
                     url: format!("{origin_app}/v1/orgs/org-victim/settings"),
                     auth_profile: Some("user_b".into()),
@@ -1792,6 +1797,7 @@ async fn issue_88_tier1_http_sequence_header_assertions_and_scoped_browser_proxy
                     expect_json_pointer_ne_var: Default::default(),
                 },
                 holmes_kernel::HttpSequenceStep {
+                    step_id: None,
                     method: "GET".into(),
                     url: format!("{origin_app}/v1/orgs/org-victim/settings"),
                     auth_profile: Some("user_a".into()),

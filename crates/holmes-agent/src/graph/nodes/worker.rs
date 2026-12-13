@@ -1278,7 +1278,11 @@ pub(crate) fn compute_worker_active_turn_budget(
     } else if intent.id.starts_with("int-seed-recon-") {
         max_worker_turns_per_intent.min(recon_seed_turn_budget.max(1))
     } else if is_fast_oracle_verify {
-        max_worker_turns_per_intent.clamp(1, 4)
+        if intent.tactical_phase == holmes_kernel::TacticalPhase::Phase3PerimeterHygiene {
+            max_worker_turns_per_intent.clamp(1, 3)
+        } else {
+            max_worker_turns_per_intent.clamp(1, 4)
+        }
     } else if intent.kind == IntentKind::ModuleMap {
         max_worker_turns_per_intent.clamp(1, 10)
     } else if intent.kind == IntentKind::DeepStrike {
@@ -2889,6 +2893,7 @@ fn record_worker_attempt_experience_telemetry(
         if matches!(
             f.verification,
             holmes_kernel::VerificationSpec::AsyncOob { .. }
+                | holmes_kernel::VerificationSpec::AsyncStatePoll { .. }
         ) || f
             .verifications
             .last()
@@ -2929,6 +2934,29 @@ fn record_worker_attempt_experience_telemetry(
     );
     if let Some(ref ra) = intent.risk_area {
         target_features.insert("risk_area".into(), ra.clone());
+    }
+    // `WS3`: Record calibrated Bandit treatment/control propensity score whenever Bandit holdout is active.
+    let evo_snap_opt = evo_store.load_snapshot().ok();
+    let bandit_pinned = evo_snap_opt
+        .as_ref()
+        .and_then(|s| s.bandit_snapshot.as_ref())
+        .map(|b| &b.pinned_playbook_ids);
+    let bandit_active = evo_snap_opt
+        .as_ref()
+        .and_then(|s| s.bandit_snapshot.as_ref())
+        .is_some_and(|b| b.mature_attempts > 0);
+    if bandit_active {
+        let prop = if mounted_playbooks.is_empty() {
+            holmes_kernel::BANDIT_EPSILON_HOLDOUT
+        } else if mounted_playbooks
+            .iter()
+            .all(|(pid, _)| bandit_pinned.is_some_and(|set| set.contains(pid)))
+        {
+            1.0
+        } else {
+            1.0 - holmes_kernel::BANDIT_EPSILON_HOLDOUT
+        };
+        target_features.insert("propensity_score".into(), format!("{prop:.4}"));
     }
 
     let mut assets_to_emit: Vec<(String, String)> = mounted_playbooks.to_vec();
@@ -2984,4 +3012,7 @@ fn record_worker_attempt_experience_telemetry(
         };
         let _ = telem_store.record_live(rec, false);
     }
+    // Incrementally refresh SoftQuarantine / Bandit estimates on attempt settlement (`WS3`).
+    let _ = evo_store
+        .refresh_bandit_snapshot(recorded_at_ms, holmes_kernel::DEFAULT_DR_MATURITY_WINDOW_MS);
 }

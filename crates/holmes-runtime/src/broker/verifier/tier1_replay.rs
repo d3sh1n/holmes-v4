@@ -647,6 +647,26 @@ impl RuntimeBroker {
                             "negative control headers unexpectedly contained '{forbidden_hdr}'"
                         ));
                     }
+                    let (pos_env_verdict, pos_bcode) =
+                        holmes_kernel::EndpointObservation::classify_envelope_with_spec(
+                            pos.status,
+                            None,
+                            pos_full_body.as_bytes(),
+                            None,
+                            None,
+                        );
+                    let (neg_env_verdict, neg_bcode) =
+                        holmes_kernel::EndpointObservation::classify_envelope_with_spec(
+                            neg.status,
+                            None,
+                            neg_full_body.as_bytes(),
+                            None,
+                            None,
+                        );
+                    let has_envelope_denial_diff = pos_env_verdict
+                        == holmes_kernel::EnvelopeVerdict::BusinessSuccess
+                        && neg_env_verdict == holmes_kernel::EnvelopeVerdict::BusinessDenied
+                        && (pos_bcode != neg_bcode || neg_bcode.is_some());
                     if ok
                         && is_empty_2xx_with_neg
                         && !has_positive_needle
@@ -656,11 +676,12 @@ impl RuntimeBroker {
                         && negative_control_must_not_contain_header
                             .as_deref()
                             .is_none_or(|s| s.trim().is_empty())
+                        && !has_envelope_denial_diff
                         && (neg.status < 400 || neg.status == pos.status)
                     {
                         ok = false;
                         notes.push(format!(
-                            "falsified: empty-body {} status-differential requires negative_control error status >= 400 != {}, got {}",
+                            "falsified: empty-body {} status-differential requires negative_control error status >= 400 != {} (or BusinessSuccess vs BusinessDenied envelope differential), got {}",
                             pos.status, pos.status, neg.status
                         ));
                     }
@@ -731,7 +752,28 @@ impl RuntimeBroker {
                     let anon_body = self
                         .load_captured_json_str(&anon_resp.artifact_hash, "/response/body")
                         .unwrap_or_else(|| anon_resp.body_preview.clone());
-                    let same_as_pos = if let Some(n) = expect_body_contains
+                    let (pos_env_v, _) =
+                        holmes_kernel::EndpointObservation::classify_envelope_with_spec(
+                            pos.status,
+                            None,
+                            pos_full_body.as_bytes(),
+                            None,
+                            None,
+                        );
+                    let (anon_env_v, _) =
+                        holmes_kernel::EndpointObservation::classify_envelope_with_spec(
+                            anon_resp.status,
+                            None,
+                            anon_body.as_bytes(),
+                            None,
+                            None,
+                        );
+                    let anon_is_envelope_denied = pos_env_v
+                        == holmes_kernel::EnvelopeVerdict::BusinessSuccess
+                        && anon_env_v == holmes_kernel::EnvelopeVerdict::BusinessDenied;
+                    let same_as_pos = if anon_is_envelope_denied {
+                        false
+                    } else if let Some(n) = expect_body_contains
                         .as_deref()
                         .filter(|s| !s.trim().is_empty())
                     {
@@ -1399,7 +1441,9 @@ impl RuntimeBroker {
                     }
                     return Err(err);
                 }
-                let cmd_line = runner_command.replace("{INPUT}", &rel_seed);
+                let cmd_line = runner_command
+                    .replace("{INPUT}", &rel_seed)
+                    .replace("{input}", &rel_seed);
                 let runner_args = vec!["-c".to_string(), cmd_line];
                 let runner_class = verifier_command_action_class(
                     self.store.workspace_dir().as_path(),
@@ -1582,6 +1626,31 @@ impl RuntimeBroker {
                     *sync_wait_secs,
                 )
                 .await?
+            }
+
+            VerificationSpec::AsyncStatePoll {
+                trigger_steps,
+                witness_steps,
+                poll_intervals_secs,
+                negative_control_step,
+            } => {
+                match self
+                    .run_async_state_poll_verification(
+                        verifier_id,
+                        &verifier_model,
+                        finding_id,
+                        &spec_hash,
+                        &finding,
+                        trigger_steps,
+                        witness_steps,
+                        poll_intervals_secs,
+                        negative_control_step.as_deref(),
+                    )
+                    .await?
+                {
+                    std::ops::ControlFlow::Break(receipt) => return Ok(receipt),
+                    std::ops::ControlFlow::Continue(res) => res,
+                }
             }
             },
         };
@@ -2452,45 +2521,6 @@ impl RuntimeBroker {
         }
 
         let mut step_artifacts: Vec<String> = Vec::new();
-        let mut race_vars = seed_run_scoped_random_vars();
-        if !setup_steps.is_empty() {
-            match self
-                .run_http_sequence_verification_with_vars(
-                    verifier_id,
-                    verifier_model,
-                    finding_id,
-                    spec_hash,
-                    finding,
-                    setup_steps,
-                    Some(race_vars.clone()),
-                    false,
-                )
-                .await?
-            {
-                std::ops::ControlFlow::Break(r) => return Ok(std::ops::ControlFlow::Break(r)),
-                std::ops::ControlFlow::Continue((out, sum, rep, updated_vars)) => {
-                    race_vars = updated_vars;
-                    if let Some(arr) = rep.get("step_artifacts").and_then(|v| v.as_array()) {
-                        for h in arr.iter().filter_map(|v| v.as_str()) {
-                            step_artifacts.push(h.to_string());
-                        }
-                    }
-                    if out != VerificationOutcome::Verified {
-                        return Ok(std::ops::ControlFlow::Continue((
-                            VerificationOutcome::Falsified,
-                            format!("http_race setup_steps failed: {sum}"),
-                            serde_json::json!({
-                                "kind": "http_race",
-                                "status": "setup_failed",
-                                "setup_report": rep,
-                                "step_artifacts": step_artifacts,
-                            }),
-                        )));
-                    }
-                }
-            }
-        }
-
         let min_wins = min_winning_responses.max(2) as usize;
         let state_snap = self.store.read_arc()?;
         let recorded_prior_wins = if setup_steps.is_empty() && has_mutating {
@@ -2512,162 +2542,282 @@ impl RuntimeBroker {
             0
         };
 
-        let (winning_count, telemetry_json) =
-            if setup_steps.is_empty() && has_mutating && recorded_prior_wins >= min_wins {
-                for h in &finding.artifact_hashes {
+        if setup_steps.is_empty() && has_mutating && recorded_prior_wins >= min_wins {
+            for h in &finding.artifact_hashes {
+                if step_artifacts.len() < 16 {
+                    step_artifacts.push(h.clone());
+                }
+            }
+            let race_vars = seed_run_scoped_random_vars();
+            let (verify_out, verify_sum, verify_rep, _) = match self
+                .run_http_sequence_verification_with_vars(
+                    verifier_id,
+                    verifier_model,
+                    finding_id,
+                    spec_hash,
+                    finding,
+                    verify_steps,
+                    Some(race_vars),
+                    false,
+                )
+                .await?
+            {
+                std::ops::ControlFlow::Break(r) => return Ok(std::ops::ControlFlow::Break(r)),
+                std::ops::ControlFlow::Continue(res) => res,
+            };
+            if let Some(arr) = verify_rep.get("step_artifacts").and_then(|v| v.as_array()) {
+                for h in arr.iter().filter_map(|v| v.as_str()) {
                     if step_artifacts.len() < 16 {
-                        step_artifacts.push(h.clone());
+                        step_artifacts.push(h.to_string());
                     }
                 }
-                (
-                    recorded_prior_wins,
-                    serde_json::json!({
-                        "mode": "persisted_cohort_readback_only",
-                        "recorded_prior_wins": recorded_prior_wins,
-                    }),
+            }
+            let passed = verify_out == VerificationOutcome::Verified;
+            let outcome = if passed {
+                VerificationOutcome::Verified
+            } else {
+                VerificationOutcome::Falsified
+            };
+            let summary = if passed {
+                format!(
+                    "http_race verified: {recorded_prior_wins}/{min_wins} persisted winning responses + persistent readback confirmed ({verify_sum})"
                 )
             } else {
-                let vars = race_vars.clone();
-                let mut cohort_items = Vec::with_capacity(race_requests.len());
-                for (idx, step) in race_requests.iter().enumerate() {
-                    let url = interpolate_known_vars_lossless(&step.url, &vars);
-                    let body = step
-                        .body
-                        .as_deref()
-                        .map(|b| interpolate_known_vars_lossless(b, &vars));
-                    let mut interpolated_hdrs = BTreeMap::new();
-                    for (k, v) in &step.headers {
-                        interpolated_hdrs
-                            .insert(k.clone(), interpolate_known_vars_lossless(v, &vars));
-                    }
-                    let headers = self
-                        .resolve_verifier_headers(
-                            step.auth_profile.as_deref(),
-                            &url,
-                            &state_snap,
-                            &interpolated_hdrs,
-                        )
-                        .unwrap_or(interpolated_hdrs);
-                    cohort_items.push((
-                        Some(format!("race#{idx}")),
-                        HttpProbeRequest {
-                            method: step.method.clone(),
-                            url,
-                            headers,
-                            body,
-                            timeout_secs: Some(15),
-                            intent_id: None,
-                            session_slot: None,
-                            follow_redirects: false,
-                            auth_role: step.auth_profile.clone(),
-                        },
-                    ));
-                }
-                let cohort_resp = match self
-                    .http_concurrency_cohort(
-                        ActorRole::Verifier,
-                        verifier_id,
-                        cohort_items,
-                        crate::broker::HttpCohortOptions {
-                            mode: race_mode,
-                            repeat: repeat.max(1) as usize,
-                            settle_ms,
-                            fail_warmup_at_index: None,
-                        },
-                    )
-                    .await
-                {
-                    Ok(r) => r,
-                    Err(err) => {
-                        let why = verification_not_executed_reason(&err)
-                            .unwrap_or_else(|| err.to_string());
-                        return Ok(std::ops::ControlFlow::Continue((
-                            VerificationOutcome::Inconclusive,
-                            format!("http_race cohort not executed: {why}"),
-                            serde_json::json!({
-                                "kind": "http_race",
-                                "status": "inconclusive_not_executed",
-                                "reason": why,
-                            }),
-                        )));
-                    }
-                };
+                format!(
+                    "http_race falsified: winning_count={recorded_prior_wins} (required >= {min_wins}), readback={verify_out:?} ({verify_sum})"
+                )
+            };
+            return Ok(std::ops::ControlFlow::Continue((
+                outcome,
+                summary,
+                serde_json::json!({
+                    "kind": "http_race",
+                    "winning_count": recorded_prior_wins,
+                    "required_min_wins": min_wins,
+                    "telemetry": {
+                        "mode": "persisted_cohort_readback_only",
+                        "recorded_prior_wins": recorded_prior_wins,
+                        "client_dispatch_only": true,
+                    },
+                    "readback_report": verify_rep,
+                    "step_artifacts": step_artifacts,
+                }),
+            )));
+        }
 
-                let mut wins = 0usize;
-                for out in &cohort_resp.batch.outcomes {
-                    if let Some(ref ah) = out.artifact_hash
-                        && step_artifacts.len() < 16
-                    {
-                        step_artifacts.push(ah.clone());
-                    }
-                    let tmpl_step = race_requests
-                        .get(out.index)
-                        .or_else(|| race_requests.first());
-                    if let (Some(step), Some(st)) = (tmpl_step, out.status) {
-                        let body_txt = out
-                            .artifact_hash
-                            .as_deref()
-                            .and_then(|h| self.store.read_artifact(h).ok())
-                            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-                            .and_then(|v| {
-                                v.pointer("/response/body")
-                                    .and_then(serde_json::Value::as_str)
-                                    .map(ToOwned::to_owned)
-                            })
-                            .or_else(|| out.body_preview.clone())
-                            .unwrap_or_default();
-                        let synthetic = crate::broker::HttpProbeResponse {
-                            execution_id: out.execution_id.clone().unwrap_or_default(),
-                            status: st,
-                            final_url: None,
-                            redirect_location: out.redirect_location.clone(),
-                            headers: BTreeMap::new(),
-                            set_cookies: Vec::new(),
-                            is_binary: false,
-                            body_preview: body_txt.clone(),
-                            body_len: out.body_len,
-                            artifact_hash: out.artifact_hash.clone().unwrap_or_default(),
-                            waf_warning: None,
-                            soft_404_hint: None,
-                        };
-                        if step_matches_probe_response(step, &synthetic, &body_txt)
-                            && (step.expect_status.is_some() || (200..300).contains(&st))
-                        {
-                            wins += 1;
+        // `R3` Probabilistic Multi-Trial Discipline: when `setup_steps` seed a fresh per-trial
+        // disposable state (`!setup_steps.is_empty()`), execute up to `repeat.clamp(1, 5)` trials
+        // and require BOTH `winning_count >= min_wins` AND `verify_steps == Verified` persistent
+        // state readback so client-side single-packet bursts are never mistaken for server proof.
+        let max_trials = if !setup_steps.is_empty() && race_requests.len() >= 2 {
+            repeat.clamp(1, 5) as usize
+        } else {
+            1usize
+        };
+        let cohort_repeat = if race_requests.len() == 1 {
+            repeat.max(1) as usize
+        } else {
+            1usize
+        };
+
+        let mut last_winning_count = 0usize;
+        let mut last_telemetry_json = serde_json::Value::Null;
+        let mut last_verify_out = VerificationOutcome::Falsified;
+        let mut last_verify_sum = String::new();
+        let mut last_verify_rep = serde_json::Value::Null;
+        let mut trials_executed = 0usize;
+
+        for _trial_idx in 0..max_trials {
+            trials_executed += 1;
+            let mut trial_artifacts: Vec<String> = Vec::new();
+            let mut race_vars = seed_run_scoped_random_vars();
+            if !setup_steps.is_empty() {
+                match self
+                    .run_http_sequence_verification_with_vars(
+                        verifier_id,
+                        verifier_model,
+                        finding_id,
+                        spec_hash,
+                        finding,
+                        setup_steps,
+                        Some(race_vars.clone()),
+                        false,
+                    )
+                    .await?
+                {
+                    std::ops::ControlFlow::Break(r) => return Ok(std::ops::ControlFlow::Break(r)),
+                    std::ops::ControlFlow::Continue((out, sum, rep, updated_vars)) => {
+                        race_vars = updated_vars;
+                        if let Some(arr) = rep.get("step_artifacts").and_then(|v| v.as_array()) {
+                            for h in arr.iter().filter_map(|v| v.as_str()) {
+                                trial_artifacts.push(h.to_string());
+                            }
+                        }
+                        if out != VerificationOutcome::Verified {
+                            return Ok(std::ops::ControlFlow::Continue((
+                                VerificationOutcome::Falsified,
+                                format!("http_race setup_steps failed: {sum}"),
+                                serde_json::json!({
+                                    "kind": "http_race",
+                                    "status": "setup_failed",
+                                    "setup_report": rep,
+                                    "step_artifacts": trial_artifacts,
+                                }),
+                            )));
                         }
                     }
                 }
-                (
-                    wins,
-                    serde_json::to_value(&cohort_resp.telemetry).unwrap_or_default(),
+            }
+
+            let mut cohort_items = Vec::with_capacity(race_requests.len());
+            for (idx, step) in race_requests.iter().enumerate() {
+                let url = interpolate_known_vars_lossless(&step.url, &race_vars);
+                let body = step
+                    .body
+                    .as_deref()
+                    .map(|b| interpolate_known_vars_lossless(b, &race_vars));
+                let mut interpolated_hdrs = BTreeMap::new();
+                for (k, v) in &step.headers {
+                    interpolated_hdrs
+                        .insert(k.clone(), interpolate_known_vars_lossless(v, &race_vars));
+                }
+                let headers = self
+                    .resolve_verifier_headers(
+                        step.auth_profile.as_deref(),
+                        &url,
+                        &state_snap,
+                        &interpolated_hdrs,
+                    )
+                    .unwrap_or(interpolated_hdrs);
+                cohort_items.push((
+                    Some(format!("race#{idx}")),
+                    HttpProbeRequest {
+                        method: step.method.clone(),
+                        url,
+                        headers,
+                        body,
+                        timeout_secs: Some(15),
+                        intent_id: None,
+                        session_slot: None,
+                        follow_redirects: false,
+                        auth_role: step.auth_profile.clone(),
+                    },
+                ));
+            }
+
+            let cohort_resp = match self
+                .http_concurrency_cohort(
+                    ActorRole::Verifier,
+                    verifier_id,
+                    cohort_items,
+                    crate::broker::HttpCohortOptions {
+                        mode: race_mode,
+                        repeat: cohort_repeat,
+                        settle_ms,
+                        fail_warmup_at_index: None,
+                    },
                 )
+                .await
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    let why =
+                        verification_not_executed_reason(&err).unwrap_or_else(|| err.to_string());
+                    return Ok(std::ops::ControlFlow::Continue((
+                        VerificationOutcome::Inconclusive,
+                        format!("http_race cohort not executed: {why}"),
+                        serde_json::json!({
+                            "kind": "http_race",
+                            "status": "inconclusive_not_executed",
+                            "reason": why,
+                        }),
+                    )));
+                }
             };
 
-        let (verify_out, verify_sum, verify_rep, _) = match self
-            .run_http_sequence_verification_with_vars(
-                verifier_id,
-                verifier_model,
-                finding_id,
-                spec_hash,
-                finding,
-                verify_steps,
-                Some(race_vars),
-                false,
-            )
-            .await?
-        {
-            std::ops::ControlFlow::Break(r) => return Ok(std::ops::ControlFlow::Break(r)),
-            std::ops::ControlFlow::Continue(res) => res,
-        };
-        if let Some(arr) = verify_rep.get("step_artifacts").and_then(|v| v.as_array()) {
-            for h in arr.iter().filter_map(|v| v.as_str()) {
-                if step_artifacts.len() < 16 {
-                    step_artifacts.push(h.to_string());
+            let mut wins = 0usize;
+            for out in &cohort_resp.batch.outcomes {
+                if let Some(ref ah) = out.artifact_hash
+                    && trial_artifacts.len() < 16
+                {
+                    trial_artifacts.push(ah.clone());
                 }
+                let tmpl_step = race_requests
+                    .get(out.index)
+                    .or_else(|| race_requests.first());
+                if let (Some(step), Some(st)) = (tmpl_step, out.status) {
+                    let body_txt = out
+                        .artifact_hash
+                        .as_deref()
+                        .and_then(|h| self.store.read_artifact(h).ok())
+                        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                        .and_then(|v| {
+                            v.pointer("/response/body")
+                                .and_then(serde_json::Value::as_str)
+                                .map(ToOwned::to_owned)
+                        })
+                        .or_else(|| out.body_preview.clone())
+                        .unwrap_or_default();
+                    let synthetic = crate::broker::HttpProbeResponse {
+                        execution_id: out.execution_id.clone().unwrap_or_default(),
+                        status: st,
+                        final_url: None,
+                        redirect_location: out.redirect_location.clone(),
+                        headers: BTreeMap::new(),
+                        set_cookies: Vec::new(),
+                        is_binary: false,
+                        body_preview: body_txt.clone(),
+                        body_len: out.body_len,
+                        artifact_hash: out.artifact_hash.clone().unwrap_or_default(),
+                        waf_warning: None,
+                        soft_404_hint: None,
+                    };
+                    if step_matches_probe_response(step, &synthetic, &body_txt)
+                        && (step.expect_status.is_some() || (200..300).contains(&st))
+                    {
+                        wins += 1;
+                    }
+                }
+            }
+
+            let (verify_out, verify_sum, verify_rep, _) = match self
+                .run_http_sequence_verification_with_vars(
+                    verifier_id,
+                    verifier_model,
+                    finding_id,
+                    spec_hash,
+                    finding,
+                    verify_steps,
+                    Some(race_vars),
+                    false,
+                )
+                .await?
+            {
+                std::ops::ControlFlow::Break(r) => return Ok(std::ops::ControlFlow::Break(r)),
+                std::ops::ControlFlow::Continue(res) => res,
+            };
+            if let Some(arr) = verify_rep.get("step_artifacts").and_then(|v| v.as_array()) {
+                for h in arr.iter().filter_map(|v| v.as_str()) {
+                    if trial_artifacts.len() < 16 {
+                        trial_artifacts.push(h.to_string());
+                    }
+                }
+            }
+
+            last_winning_count = wins;
+            last_telemetry_json = serde_json::to_value(&cohort_resp.telemetry).unwrap_or_default();
+            last_verify_out = verify_out;
+            last_verify_sum = verify_sum;
+            last_verify_rep = verify_rep;
+            step_artifacts = trial_artifacts;
+
+            if last_winning_count >= min_wins && last_verify_out == VerificationOutcome::Verified {
+                break;
             }
         }
 
-        let passed = winning_count >= min_wins && verify_out == VerificationOutcome::Verified;
+        let passed =
+            last_winning_count >= min_wins && last_verify_out == VerificationOutcome::Verified;
         let outcome = if passed {
             VerificationOutcome::Verified
         } else {
@@ -2675,11 +2825,11 @@ impl RuntimeBroker {
         };
         let summary = if passed {
             format!(
-                "http_race verified: {winning_count}/{min_wins} concurrent winning responses + persistent readback confirmed ({verify_sum})"
+                "http_race verified (trial {trials_executed}/{max_trials}): {last_winning_count}/{min_wins} concurrent winning responses + persistent readback confirmed ({last_verify_sum})"
             )
         } else {
             format!(
-                "http_race falsified: winning_count={winning_count} (required >= {min_wins}), readback={verify_out:?} ({verify_sum})"
+                "http_race falsified (after {trials_executed}/{max_trials} trials): winning_count={last_winning_count} (required >= {min_wins}), readback={last_verify_out:?} ({last_verify_sum})"
             )
         };
         Ok(std::ops::ControlFlow::Continue((
@@ -2687,10 +2837,12 @@ impl RuntimeBroker {
             summary,
             serde_json::json!({
                 "kind": "http_race",
-                "winning_count": winning_count,
+                "trials_executed": trials_executed,
+                "max_trials": max_trials,
+                "winning_count": last_winning_count,
                 "required_min_wins": min_wins,
-                "telemetry": telemetry_json,
-                "readback_report": verify_rep,
+                "telemetry": last_telemetry_json,
+                "readback_report": last_verify_rep,
                 "step_artifacts": step_artifacts,
             }),
         )))
@@ -2949,5 +3101,320 @@ impl RuntimeBroker {
             sealed += 1;
         }
         Ok(sealed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_async_state_poll_verification(
+        &self,
+        verifier_id: &str,
+        verifier_model: &Option<String>,
+        finding_id: (&str, Option<&str>),
+        spec_hash: &str,
+        finding: &holmes_kernel::Finding,
+        trigger_steps: &[holmes_kernel::HttpSequenceStep],
+        witness_steps: &[holmes_kernel::HttpSequenceStep],
+        poll_intervals_secs: &[u64],
+        negative_control_step: Option<&holmes_kernel::HttpSequenceStep>,
+    ) -> Result<
+        std::ops::ControlFlow<
+            VerificationReceipt,
+            (VerificationOutcome, String, serde_json::Value),
+        >,
+    > {
+        let cur_claim_hash = finding.canonical_claim_hash();
+        let intervals: Vec<u64> = if poll_intervals_secs.is_empty() {
+            vec![15, 45, 120, 300]
+        } else {
+            poll_intervals_secs.to_vec()
+        };
+
+        // Check whether `trigger_steps` already executed once for the current contract (`WS2.2`).
+        type PriorAsyncPollState = (BTreeMap<String, String>, Vec<String>, usize, u64);
+        let mut prior_poll_state: Option<PriorAsyncPollState> = None;
+        for rec in finding.verifications.iter().rev() {
+            if rec.outcome == VerificationOutcome::PendingAsyncOob
+                && finding.receipt_matches_current_contract(rec)
+            {
+                for ah in &rec.artifact_hashes {
+                    if let Ok(bytes) = self.store.read_artifact(ah)
+                        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                        && val.get("kind").and_then(serde_json::Value::as_str)
+                            == Some("async_state_poll")
+                    {
+                        let vars: BTreeMap<String, String> = val
+                            .get("frozen_vars")
+                            .cloned()
+                            .and_then(|v| serde_json::from_value(v).ok())
+                            .unwrap_or_default();
+                        let trig_arts: Vec<String> = val
+                            .get("trigger_artifacts")
+                            .and_then(serde_json::Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(serde_json::Value::as_str)
+                                    .map(ToOwned::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let polls_done = val
+                            .get("polls_completed")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0) as usize;
+                        let deadline = val
+                            .get("deadline_ms")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or_else(|| now_ms().saturating_add(300_000));
+                        prior_poll_state = Some((vars, trig_arts, polls_done, deadline));
+                        break;
+                    }
+                }
+                if prior_poll_state.is_some() {
+                    break;
+                }
+            }
+        }
+
+        let (frozen_vars, trigger_artifacts, polls_completed, deadline_ms) = match prior_poll_state
+        {
+            Some(saved) => saved,
+            None => {
+                // First execution: run `trigger_steps` strictly ONCE and freeze extracted variables!
+                let init_vars = seed_run_scoped_random_vars();
+                let (trig_out, trig_sum, trig_rep, after_trig_vars) = match self
+                    .run_http_sequence_verification_with_vars(
+                        verifier_id,
+                        verifier_model,
+                        finding_id,
+                        spec_hash,
+                        finding,
+                        trigger_steps,
+                        Some(init_vars),
+                        false,
+                    )
+                    .await?
+                {
+                    std::ops::ControlFlow::Break(r) => return Ok(std::ops::ControlFlow::Break(r)),
+                    std::ops::ControlFlow::Continue(res) => res,
+                };
+                let mut trig_arts = Vec::new();
+                if let Some(arr) = trig_rep
+                    .get("step_artifacts")
+                    .and_then(serde_json::Value::as_array)
+                {
+                    for h in arr.iter().filter_map(serde_json::Value::as_str) {
+                        trig_arts.push(h.to_string());
+                    }
+                }
+                if trig_out != VerificationOutcome::Verified {
+                    return Ok(std::ops::ControlFlow::Continue((
+                        VerificationOutcome::Falsified,
+                        format!("async_state_poll trigger_steps failed: {trig_sum}"),
+                        serde_json::json!({
+                            "kind": "async_state_poll",
+                            "status": "trigger_failed",
+                            "trigger_report": trig_rep,
+                            "step_artifacts": trig_arts,
+                        }),
+                    )));
+                }
+                let total_ttl_ms: u64 = intervals
+                    .iter()
+                    .copied()
+                    .sum::<u64>()
+                    .saturating_mul(1_000)
+                    .max(1_000);
+                let deadline = now_ms().saturating_add(total_ttl_ms);
+                (after_trig_vars, trig_arts, 0usize, deadline)
+            }
+        };
+
+        // Execute strictly read-only `witness_steps` using frozen trigger variables (`0` mutating replays!).
+        let (wit_out, wit_sum, wit_rep, after_wit_vars) = match self
+            .run_http_sequence_verification_with_vars(
+                verifier_id,
+                verifier_model,
+                finding_id,
+                spec_hash,
+                finding,
+                witness_steps,
+                Some(frozen_vars.clone()),
+                false,
+            )
+            .await?
+        {
+            std::ops::ControlFlow::Break(r) => return Ok(std::ops::ControlFlow::Break(r)),
+            std::ops::ControlFlow::Continue(res) => res,
+        };
+
+        let mut combined_artifacts = trigger_artifacts.clone();
+        if let Some(arr) = wit_rep
+            .get("step_artifacts")
+            .and_then(serde_json::Value::as_array)
+        {
+            for h in arr.iter().filter_map(serde_json::Value::as_str) {
+                if !combined_artifacts.contains(&h.to_string()) && combined_artifacts.len() < 16 {
+                    combined_artifacts.push(h.to_string());
+                }
+            }
+        }
+
+        if wit_out == VerificationOutcome::Verified {
+            if let Some(nc_step) = negative_control_step {
+                let (nc_out, nc_sum, nc_rep, _) = match self
+                    .run_http_sequence_verification_with_vars(
+                        verifier_id,
+                        verifier_model,
+                        finding_id,
+                        spec_hash,
+                        finding,
+                        std::slice::from_ref(nc_step),
+                        Some(after_wit_vars),
+                        false,
+                    )
+                    .await?
+                {
+                    std::ops::ControlFlow::Break(r) => return Ok(std::ops::ControlFlow::Break(r)),
+                    std::ops::ControlFlow::Continue(res) => res,
+                };
+                if let Some(arr) = nc_rep
+                    .get("step_artifacts")
+                    .and_then(serde_json::Value::as_array)
+                {
+                    for h in arr.iter().filter_map(serde_json::Value::as_str) {
+                        if !combined_artifacts.contains(&h.to_string())
+                            && combined_artifacts.len() < 16
+                        {
+                            combined_artifacts.push(h.to_string());
+                        }
+                    }
+                }
+                if nc_out != VerificationOutcome::Verified {
+                    return Ok(std::ops::ControlFlow::Continue((
+                        VerificationOutcome::Falsified,
+                        format!(
+                            "async_state_poll negative_control_step failed differential check: {nc_sum}"
+                        ),
+                        serde_json::json!({
+                            "kind": "async_state_poll",
+                            "status": "negative_control_failed",
+                            "witness_report": wit_rep,
+                            "negative_control_report": nc_rep,
+                            "step_artifacts": combined_artifacts,
+                        }),
+                    )));
+                }
+            }
+
+            return Ok(std::ops::ControlFlow::Continue((
+                VerificationOutcome::Verified,
+                format!(
+                    "async_state_poll verified on poll #{polls_completed}: delayed state witness confirmed ({wit_sum})"
+                ),
+                serde_json::json!({
+                    "kind": "async_state_poll",
+                    "status": "delayed_witness_verified",
+                    "polls_completed": polls_completed,
+                    "witness_report": wit_rep,
+                    "step_artifacts": combined_artifacts,
+                }),
+            )));
+        }
+
+        // Witness has not materialized yet: schedule next exponential backoff tick or seal expired.
+        let cur_ms = now_ms();
+        let is_expired = polls_completed >= intervals.len() || cur_ms >= deadline_ms;
+        let next_poll_at_ms = if is_expired {
+            None
+        } else {
+            let wait_s = intervals[polls_completed].clamp(1, 1_800);
+            Some(cur_ms.saturating_add(wait_s * 1_000).min(deadline_ms))
+        };
+        let next_polls_completed = polls_completed.saturating_add(1);
+        let summary = if is_expired {
+            format!(
+                "[ASYNC-POLL-EXPIRED] async_state_poll exhausted {} poll window(s) without delayed witness materializing (last: {wit_sum})",
+                intervals.len()
+            )
+        } else {
+            format!(
+                "async_state_poll awaiting delayed application state (poll {next_polls_completed}/{} scheduled; trigger fired once)",
+                intervals.len()
+            )
+        };
+        Ok(std::ops::ControlFlow::Continue((
+            VerificationOutcome::PendingAsyncOob,
+            summary,
+            serde_json::json!({
+                "kind": "async_state_poll",
+                "claim_hash": cur_claim_hash,
+                "status": if is_expired { "expired_unknown" } else { "pending_async_poll" },
+                "expired": is_expired,
+                "polls_completed": next_polls_completed,
+                "max_polls": intervals.len(),
+                "next_poll_at_ms": next_poll_at_ms,
+                "deadline_ms": deadline_ms,
+                "frozen_vars": frozen_vars,
+                "trigger_artifacts": trigger_artifacts,
+                "step_artifacts": combined_artifacts,
+            }),
+        )))
+    }
+
+    /// Return `(finding_id, spec_hash, next_poll_at_ms)` for all active `Candidate`
+    /// `VerificationSpec::AsyncStatePoll` findings currently awaiting their next read-only poll (`WS2.2`).
+    pub fn pending_async_state_poll_schedule(&self) -> Vec<(String, String, u64)> {
+        let Ok(state) = self.store.read_arc() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for f in state.findings.values() {
+            if f.status != FindingStatus::Candidate
+                || !matches!(f.verification, VerificationSpec::AsyncStatePoll { .. })
+            {
+                continue;
+            }
+            let Some(last) = f.verifications.last() else {
+                continue;
+            };
+            if last.outcome != VerificationOutcome::PendingAsyncOob
+                || last.expired
+                || !f.receipt_matches_current_contract(last)
+            {
+                continue;
+            }
+            let mut next_due_opt = None;
+            for ah in &last.artifact_hashes {
+                if let Ok(bytes) = self.store.read_artifact(ah)
+                    && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                    && val.get("kind").and_then(serde_json::Value::as_str)
+                        == Some("async_state_poll")
+                {
+                    next_due_opt = val
+                        .get("next_poll_at_ms")
+                        .and_then(serde_json::Value::as_u64);
+                    break;
+                }
+            }
+            if let Some(due_ms) = next_due_opt {
+                out.push((f.id.clone(), f.verification.canonical_hash(), due_ms));
+            }
+        }
+        out
+    }
+
+    /// Return `(finding_id, spec_hash)` pairs for `AsyncStatePoll` findings whose backoff timer has matured.
+    pub fn due_async_state_poll_finding_ids(&self, now_ms: u64) -> Vec<(String, String)> {
+        self.pending_async_state_poll_schedule()
+            .into_iter()
+            .filter_map(|(fid, sh, due)| (now_ms >= due).then_some((fid, sh)))
+            .collect()
+    }
+
+    /// Earliest upcoming `next_poll_at_ms` across pending `AsyncStatePoll` findings.
+    pub fn next_async_state_poll_due_ms(&self) -> Option<u64> {
+        self.pending_async_state_poll_schedule()
+            .into_iter()
+            .map(|(_, _, due)| due)
+            .min()
     }
 }

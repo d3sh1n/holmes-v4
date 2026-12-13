@@ -295,6 +295,8 @@ pub struct EstateEdgeRecord {
     pub kind: EstateEdgeKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance_case_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provenance_case_ids: Vec<String>,
     pub updated_at_ms: u64,
 }
 
@@ -310,6 +312,7 @@ impl EstateEdgeRecord {
         provenance_case_id: Option<String>,
         updated_at_ms: u64,
     ) -> Self {
+        let provenance_case_ids = provenance_case_id.iter().cloned().collect();
         Self {
             program_id: program_id.into(),
             src_uid: 0,
@@ -320,9 +323,31 @@ impl EstateEdgeRecord {
             dst_key: dst_key.into(),
             kind,
             provenance_case_id,
+            provenance_case_ids,
             updated_at_ms,
         }
     }
+}
+
+/// Read-only audit record inspecting active and revoked source contributions for a vertex (`#111-G`).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct EstateNodeSourceAudit {
+    pub program_id: String,
+    pub kind: EstateNodeKind,
+    pub canonical_key: String,
+    pub source_case_id: String,
+    pub source_object_key: String,
+    pub priority_tier: u8,
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_reason: Option<String>,
+    pub label: String,
+    pub summary: String,
+    #[serde(default = "default_json_object")]
+    pub metadata: Value,
+    pub updated_at_ms: u64,
 }
 
 /// Bounded subgraph neighborhood returned to agents or operators with prior banner attached.

@@ -513,14 +513,15 @@ impl RuntimeBroker {
                     let expr = raw_expr.trim();
                     if let Some(sel) = expr.strip_prefix("html_csrf:") {
                         if let Some(tok) = holmes_kernel::extract_html_csrf_token(&full_body, sel) {
-                            extracted_json_vars
-                                .insert(var_name.clone(), serde_json::Value::String(tok.clone()));
-                            extracted_json_vars.insert(
-                                format!("step{idx}.{var_name}"),
-                                serde_json::Value::String(tok.clone()),
+                            register_extracted_step_var(
+                                &mut vars,
+                                &mut extracted_json_vars,
+                                idx,
+                                step.step_id.as_deref(),
+                                var_name,
+                                tok.clone(),
+                                serde_json::Value::String(tok),
                             );
-                            vars.insert(var_name.clone(), tok.clone());
-                            vars.insert(format!("step{idx}.{var_name}"), tok);
                         } else {
                             ok = false;
                             notes.push(format!(
@@ -532,14 +533,15 @@ impl RuntimeBroker {
                         if let Some(hval) =
                             holmes_kernel::extract_header_value_case_insensitive(&resp.headers, hdr)
                         {
-                            extracted_json_vars
-                                .insert(var_name.clone(), serde_json::Value::String(hval.clone()));
-                            extracted_json_vars.insert(
-                                format!("step{idx}.{var_name}"),
-                                serde_json::Value::String(hval.clone()),
+                            register_extracted_step_var(
+                                &mut vars,
+                                &mut extracted_json_vars,
+                                idx,
+                                step.step_id.as_deref(),
+                                var_name,
+                                hval.clone(),
+                                serde_json::Value::String(hval),
                             );
-                            vars.insert(var_name.clone(), hval.clone());
-                            vars.insert(format!("step{idx}.{var_name}"), hval);
                         } else {
                             ok = false;
                             notes.push(format!("step {idx}: response header '{hdr}' missing"));
@@ -549,14 +551,15 @@ impl RuntimeBroker {
                         if let Some(cval) =
                             holmes_kernel::extract_cookie_from_headers(&resp.headers, ck)
                         {
-                            extracted_json_vars
-                                .insert(var_name.clone(), serde_json::Value::String(cval.clone()));
-                            extracted_json_vars.insert(
-                                format!("step{idx}.{var_name}"),
-                                serde_json::Value::String(cval.clone()),
+                            register_extracted_step_var(
+                                &mut vars,
+                                &mut extracted_json_vars,
+                                idx,
+                                step.step_id.as_deref(),
+                                var_name,
+                                cval.clone(),
+                                serde_json::Value::String(cval),
                             );
-                            vars.insert(var_name.clone(), cval.clone());
-                            vars.insert(format!("step{idx}.{var_name}"), cval);
                         } else {
                             ok = false;
                             notes.push(format!(
@@ -573,27 +576,25 @@ impl RuntimeBroker {
                         Ok(jval) => {
                             for (var_name, raw_ptr) in json_ptrs {
                                 if let Some(raw_val) = lookup_json_by_pointer(&jval, raw_ptr) {
-                                    extracted_json_vars.insert(var_name.clone(), raw_val.clone());
-                                    extracted_json_vars
-                                        .insert(format!("step{idx}.{var_name}"), raw_val.clone());
-                                }
-                                if let Some(extracted) =
-                                    extract_json_scalar_by_pointer(&jval, raw_ptr)
-                                {
-                                    vars.insert(var_name.clone(), extracted.clone());
-                                    vars.insert(format!("step{idx}.{var_name}"), extracted);
-                                } else if lookup_json_by_pointer(&jval, raw_ptr).is_none() {
+                                    let scalar = extract_json_scalar_by_pointer(&jval, raw_ptr)
+                                        .unwrap_or_else(|| {
+                                            serde_json::to_string(raw_val).unwrap_or_default()
+                                        });
+                                    register_extracted_step_var(
+                                        &mut vars,
+                                        &mut extracted_json_vars,
+                                        idx,
+                                        step.step_id.as_deref(),
+                                        var_name,
+                                        scalar,
+                                        raw_val.clone(),
+                                    );
+                                } else {
                                     ok = false;
                                     notes.push(format!(
                                         "step {idx}: JSON pointer '{raw_ptr}' missing in response"
                                     ));
                                     break;
-                                } else if let Some(raw_val) = lookup_json_by_pointer(&jval, raw_ptr)
-                                {
-                                    let compact =
-                                        serde_json::to_string(raw_val).unwrap_or_default();
-                                    vars.insert(var_name.clone(), compact.clone());
-                                    vars.insert(format!("step{idx}.{var_name}"), compact);
                                 }
                             }
                         }
@@ -719,6 +720,33 @@ pub(crate) fn seed_run_scoped_random_vars() -> BTreeMap<String, String> {
     let hex10 = &uuid::Uuid::new_v4().simple().to_string()[..10];
     vars.insert("random_slug".to_string(), format!("hlm{hex10}"));
     vars
+}
+
+/// Register all canonical & alias step-variable bindings (`{var}`, `step{idx}.{var}`, `s{idx}.{var}`,
+/// and optional `{step_id}.{var}`) so `WirePlanSpec` and `HttpSequence` share a single runtime
+/// symbol algebra (`v4.5.1` `C1`).
+pub(crate) fn register_extracted_step_var(
+    vars: &mut BTreeMap<String, String>,
+    extracted_json_vars: &mut BTreeMap<String, serde_json::Value>,
+    idx: usize,
+    step_id: Option<&str>,
+    var_name: &str,
+    scalar: String,
+    json_val: serde_json::Value,
+) {
+    let step_key = format!("step{idx}.{var_name}");
+    let short_key = format!("s{idx}.{var_name}");
+    extracted_json_vars.insert(var_name.to_string(), json_val.clone());
+    extracted_json_vars.insert(step_key.clone(), json_val.clone());
+    extracted_json_vars.insert(short_key.clone(), json_val.clone());
+    vars.insert(var_name.to_string(), scalar.clone());
+    vars.insert(step_key, scalar.clone());
+    vars.insert(short_key, scalar.clone());
+    if let Some(sid) = step_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let sid_key = format!("{sid}.{var_name}");
+        extracted_json_vars.insert(sid_key.clone(), json_val);
+        vars.insert(sid_key, scalar);
+    }
 }
 
 pub(crate) fn interpolate_known_vars_lossless(

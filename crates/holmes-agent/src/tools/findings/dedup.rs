@@ -60,6 +60,19 @@ fn primary_url_and_method_from_spec<'a>(
         VerificationSpec::AsyncOob { trigger_spec, .. } => {
             primary_url_and_method_from_spec(target, trigger_spec)
         }
+        VerificationSpec::AsyncStatePoll {
+            trigger_steps,
+            witness_steps,
+            ..
+        } => select_sequence_primary_step(target, trigger_steps)
+            .or_else(|| select_sequence_primary_step(target, witness_steps))
+            .map(|s| {
+                (
+                    Some(s.method.as_str()),
+                    Some(holmes_kernel::sanitize_sequence_template_url(&s.url)),
+                )
+            })
+            .unwrap_or((None, None)),
         VerificationSpec::BrowserCheck { start_url, .. } => (Some("GET"), Some(start_url.clone())),
         _ => (None, None),
     }

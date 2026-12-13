@@ -64,6 +64,12 @@ pub(crate) fn is_stateful_mutating_spec(spec: &VerificationSpec) -> bool {
                 )
             }),
         VerificationSpec::AsyncOob { trigger_spec, .. } => is_stateful_mutating_spec(trigger_spec),
+        VerificationSpec::AsyncStatePoll { trigger_steps, .. } => trigger_steps.iter().any(|st| {
+            !matches!(
+                st.method.trim().to_ascii_uppercase().as_str(),
+                "GET" | "HEAD" | "OPTIONS"
+            )
+        }),
     }
 }
 

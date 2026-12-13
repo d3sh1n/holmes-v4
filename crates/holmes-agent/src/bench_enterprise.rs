@@ -3305,6 +3305,7 @@ fn spec_kind(spec: &VerificationSpec) -> &'static str {
         VerificationSpec::CrashTrace { .. } => "crash_trace",
         VerificationSpec::HttpRace { .. } => "http_race",
         VerificationSpec::AsyncOob { .. } => "async_oob",
+        VerificationSpec::AsyncStatePoll { .. } => "async_state_poll",
     }
 }
 
@@ -6610,6 +6611,7 @@ pub async fn ruler_self_check() -> Result<Vec<SelfCheck>> {
                      extract: &[(&str, &str)],
                      expect_contains: Option<&str>| {
         holmes_kernel::HttpSequenceStep {
+            step_id: None,
             method: method.into(),
             url,
             headers: BTreeMap::from([("Content-Type".to_string(), "application/json".to_string())]),
@@ -6952,6 +6954,7 @@ pub async fn ruler_self_check() -> Result<Vec<SelfCheck>> {
                 None,
             ),
             holmes_kernel::HttpSequenceStep {
+                step_id: None,
                 method: "POST".into(),
                 url: format!(
                     "{}/internal/v2/tenant-takeover",

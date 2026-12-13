@@ -10,6 +10,51 @@ use crate::model::{
     ActorRole, ApprovalStatus, FiveDimOperationKey, PenetrationDepth, is_static_asset_path,
 };
 
+pub fn contains_session_mutating_path(raw: &str) -> bool {
+    let lc = raw.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "/logout",
+        "/signout",
+        "/sign-out",
+        "/log-out",
+        "/reset-password",
+        "/change-password",
+        "/password",
+        "/token/revoke",
+        "/revoke",
+        "/mfa",
+        "/deactivate",
+    ];
+    for pat in PATTERNS {
+        let mut search_from = 0usize;
+        while let Some(rel_idx) = lc[search_from..].find(pat) {
+            let idx = search_from + rel_idx;
+            let after_idx = idx + pat.len();
+            let boundary_ok = lc[after_idx..]
+                .chars()
+                .next()
+                .is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_');
+            if boundary_ok {
+                return true;
+            }
+            search_from = idx + 1;
+        }
+    }
+    false
+}
+
+/// True when `intent.mutates_shared_session` is declared OR `intent.target` explicitly points at a
+/// session-invalidating / credential-mutating endpoint (`/logout`, `/signout`, `/password`,
+/// `/reset-password`, `/token/revoke`, `/revoke`, `/mfa`, `/deactivate`) requiring an exclusive
+/// origin `SessionMutationLease` (`v4.2` / `v4.5.1` `C4`).
+pub fn is_session_mutating_intent(intent: &Intent) -> bool {
+    intent.mutates_shared_session
+        || intent
+            .target
+            .as_deref()
+            .is_some_and(contains_session_mutating_path)
+}
+
 /// Pure role + `IntentKind` priority clamping helper (`v4.2.3` `P1.5`) when no `CaseState` is available.
 pub fn clamp_campaign_role_intent_priority(
     actor: ActorRole,
@@ -304,12 +349,12 @@ impl CaseState {
             && self.is_intent_dag_ready_at(intent, now_ms)
     }
 
-    /// Deterministic 6-band scheduler classification (`v4.2.3` `P1.5` / `v4.4` `A2`):
+    /// Deterministic 6-band scheduler classification (`v4.2.3` `P1.5` / `v4.4` `A2` / `v4.5.1` `C3`):
     /// - Band 0 (`1000..=1100`): `Operator` command intents (or intents >=260 linked to an `Operator`-only Goal)
-    /// - Band 1 (`700..=790`): Kernel-stamped System-1 immediate unlocks & fast oracles (`Runtime` + `CapabilityUnlockStrike | ErrorOracleFastVerify | KernelAutoBridgedGapChain`)
+    /// - Band 1 (`700..=790`): Kernel-stamped System-1 graph-unblocking unlocks & bridged chains (`Runtime` + `CapabilityUnlockStrike | KernelAutoBridgedGapChain`)
     /// - Band 2 (`600..=640`): Kernel-stamped Tier-0 seed recon (`Runtime` + `Tier0SeedRecon | EpochSurfaceRecon`)
-    /// - Band 3 (`357..=525`): Campaign hypothesis deep-dives (`DeepStrike | DeepDive | Verify | Chain | ProbeSynthesis`) across `Lead / Strategist / Worker`, `AnomalyDeepStrike`, and unstamped `Runtime`
-    /// - Band 4 (`202..=325`): Campaign module mapping & breadth (`ModuleMap | Explore`) across `Lead / Strategist / Worker` and unstamped `Runtime`
+    /// - Band 3 (`357..=525`): Campaign hypothesis deep-dives (`DeepStrike | DeepDive | Verify | Chain | ProbeSynthesis`), `ActiveSyntaxOracle` `ErrorOracleFastVerify`, `AnomalyDeepStrike`, and unstamped `Runtime`
+    /// - Band 4 (`202..=325`): Campaign module mapping & breadth (`ModuleMap | Explore`) plus `PassiveVerboseLeak` (`Phase3PerimeterHygiene`) `ErrorOracleFastVerify`
     /// - Band 5 (`100..=130`): Completion sweeps / census (`Runtime` + `CompletionSweep` or `fast_settlement_only` <= 45)
     pub fn intent_priority_band(&self, intent: &Intent) -> u8 {
         if self.is_p0_command_or_verified_goal(intent) {
@@ -319,12 +364,20 @@ impl CaseState {
             match intent.system1_origin {
                 Some(
                     System1IntentOrigin::CapabilityUnlockStrike
-                    | System1IntentOrigin::ErrorOracleFastVerify
                     | System1IntentOrigin::KernelAutoBridgedGapChain,
                 ) => return 1,
                 Some(
                     System1IntentOrigin::Tier0SeedRecon | System1IntentOrigin::EpochSurfaceRecon,
                 ) => return 2,
+                Some(System1IntentOrigin::ErrorOracleFastVerify) => {
+                    return if intent.tactical_phase == TacticalPhase::Phase3PerimeterHygiene
+                        || intent.priority < 120
+                    {
+                        4
+                    } else {
+                        3
+                    };
+                }
                 Some(System1IntentOrigin::CompletionSweep) => return 5,
                 Some(System1IntentOrigin::AnomalyDeepStrike) | None => {}
             }
@@ -333,10 +386,18 @@ impl CaseState {
             // which always stamps `created_by_role = Some(entry.actor)`).
             if intent.id.starts_with("int-cap-strike-")
                 || intent.id.starts_with("int-cap-unlock-")
-                || intent.id.starts_with("int-oracle-verify-")
                 || intent.id.starts_with("int-autochain-")
             {
                 return 1;
+            }
+            if intent.id.starts_with("int-oracle-verify-") {
+                return if intent.tactical_phase == TacticalPhase::Phase3PerimeterHygiene
+                    || intent.priority < 120
+                {
+                    4
+                } else {
+                    3
+                };
             }
             if intent.id.starts_with("int-seed-recon-")
                 || intent.id.starts_with("int-origin-baseline-")
@@ -555,7 +616,6 @@ impl CaseState {
                 let base = match intent.system1_origin {
                     Some(System1IntentOrigin::CapabilityUnlockStrike) => 760,
                     Some(System1IntentOrigin::KernelAutoBridgedGapChain) => 740,
-                    Some(System1IntentOrigin::ErrorOracleFastVerify) => 705,
                     _ => {
                         if intent.id.starts_with("int-cap-strike-")
                             || intent.id.starts_with("int-cap-unlock-")
@@ -563,8 +623,6 @@ impl CaseState {
                             760
                         } else if intent.id.starts_with("int-autochain-") {
                             740
-                        } else if intent.id.starts_with("int-oracle-verify-") {
-                            705
                         } else {
                             720
                         }
@@ -758,9 +816,11 @@ impl CaseState {
             let band_b = self.intent_priority_band(b);
             let starved_map_a = band_a == 4
                 && matches!(a.kind, IntentKind::ModuleMap | IntentKind::Explore)
+                && !is_session_mutating_intent(a)
                 && self.is_target_surface_starved(a.target.as_deref());
             let starved_map_b = band_b == 4
                 && matches!(b.kind, IntentKind::ModuleMap | IntentKind::Explore)
+                && !is_session_mutating_intent(b)
                 && self.is_target_surface_starved(b.target.as_deref());
             let eff_band_a = if starved_map_a { 3 } else { band_a };
             let eff_band_b = if starved_map_b { 3 } else { band_b };
@@ -903,6 +963,15 @@ impl CaseState {
                 Some(
                     System1IntentOrigin::Tier0SeedRecon | System1IntentOrigin::EpochSurfaceRecon,
                 ) => intent.priority.clamp(60, 100),
+                Some(System1IntentOrigin::ErrorOracleFastVerify) => {
+                    if intent.tactical_phase == TacticalPhase::Phase3PerimeterHygiene
+                        || intent.priority < 120
+                    {
+                        intent.priority.clamp(80, 115)
+                    } else {
+                        intent.priority.clamp(120, 160)
+                    }
+                }
                 Some(System1IntentOrigin::CompletionSweep) => intent.priority.clamp(100, 120),
                 Some(_) => intent.priority.clamp(190, 220),
                 None => intent.priority,
@@ -932,6 +1001,12 @@ impl CaseState {
                     || intent.id.starts_with("int-origin-baseline-")))
         {
             return TacticalPhase::Phase1ReconAndKeyUnlock;
+        }
+        if (intent.created_by_role == Some(ActorRole::Runtime)
+            && intent.system1_origin == Some(System1IntentOrigin::ErrorOracleFastVerify))
+            || (intent.created_by_role.is_none() && intent.id.starts_with("int-oracle-verify-"))
+        {
+            return intent.tactical_phase;
         }
         let norm_area = intent
             .risk_area

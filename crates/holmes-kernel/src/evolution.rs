@@ -5,7 +5,7 @@
 //! - Layer 1: Audited read-only global `operators/` (`LocalAnalysis | NetworkRead` only, single-read
 //!   `O_NOFOLLOW` BLAKE3 verification before `stdin` execution, plain-text-escaped `nominations.jsonl`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -832,6 +832,229 @@ pub fn compute_single_playbook_digest(spec: &TacticalPlaybookSpec) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
+// ---------------------------------------------------------------------------
+// WS3 + R4 + R5: Doubly-Robust LCB Bandit Ranking, Calibrated Holdout & Soft Quarantine
+// ---------------------------------------------------------------------------
+
+/// Calibrated deterministic control-group holdout probability (`12%`) for non-pinned playbooks (`WS3`).
+pub const BANDIT_EPSILON_HOLDOUT: f64 = 0.12;
+/// Canary recovery probe probability (`5%`) for `SoftQuarantined` playbooks so environmental shifts
+/// can rehabilitate previously negative-utility cards (`WS3`).
+pub const BANDIT_RECOVERY_CANARY_PROB: f64 = 0.05;
+/// Intra-Case shared-Blackboard SUTVA interference SE inflation factor (`R5`: controlled approximation
+/// widens cluster-robust confidence intervals by `1.25x` so intra-Case Attempt coupling never
+/// triggers premature exploitation or aggressive quarantine).
+pub const BANDIT_SUTVA_SE_INFLATION: f64 = 1.25;
+pub const BANDIT_MATURE_MIN_CLUSTERS: usize = 3;
+pub const BANDIT_MATURE_MIN_TREATED: usize = 8;
+pub const BANDIT_QUARANTINE_MIN_CLUSTERS: usize = 6;
+pub const BANDIT_QUARANTINE_MIN_TREATED: usize = 20;
+pub const BANDIT_QUARANTINE_MIN_CONTROL: usize = 3;
+pub const BANDIT_MAX_FALSE_NARROWED_DELTA_MILLI: i64 = 150;
+
+/// Quantized (millipoint) empirical bandit estimate for a single playbook (`WS3` & `R5`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct PlaybookBanditEntry {
+    pub asset_id: String,
+    pub content_digest: String,
+    pub cluster_count: usize,
+    pub treated_count: usize,
+    pub control_count: usize,
+    pub dr_gain_milli: i64,
+    /// `R5` SUTVA-inflated (`1.25x` SE) 95% lower confidence bound in millipoints.
+    pub sutva_lcb_milli: i64,
+    /// `R5` SUTVA-inflated (`1.25x` SE) 95% upper confidence bound in millipoints.
+    pub sutva_ucb_milli: i64,
+    pub false_narrowed_delta_milli: i64,
+    pub soft_quarantined: bool,
+    pub sutva_approximation_adjusted: bool,
+}
+
+/// Cached platform-level Doubly-Robust LCB Bandit snapshot (`WS3`, `R4`, `R5`).
+/// Never mutates `playbooks/*.json` on disk; `pinned_playbook_ids` (`R4`) provides an Operator
+/// force-mount override channel immune to statistical holdout and `SoftQuarantine`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct PlaybookBanditSnapshot {
+    pub evaluated_at_ms: u64,
+    pub distinct_case_clusters: usize,
+    pub mature_attempts: usize,
+    /// Explicit disclosure (`R5`) that intra-Case multi-Attempt context sharing violates strict
+    /// SUTVA, so `sutva_lcb_milli` / `sutva_ucb_milli` use `1.25x` cluster-SE inflation as a
+    /// conservative controlled approximation.
+    pub controlled_approximation_notice: String,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub pinned_playbook_ids: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub soft_quarantined_version_keys: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub entries: BTreeMap<String, PlaybookBanditEntry>,
+}
+
+/// Outcome of Bandit-driven playbook selection for a single Worker `Attempt` (`WS3`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PlaybookBanditSelection {
+    /// Selected `(playbook_id, content_digest, content)` tuples in final mount order.
+    pub mounted: Vec<(String, String, String)>,
+    /// Trigger-matched playbooks skipped by the `12%` calibrated $\epsilon$-holdout.
+    pub holdout_skipped_ids: BTreeSet<String>,
+    /// Exact propensity score (`P(mounted)`) recorded per candidate for Doubly-Robust IPW (`WS3`).
+    pub propensity_by_asset: BTreeMap<String, f64>,
+}
+
+fn deterministic_unit_draw(domain: &[u8], case_id: &str, seed_id: &str, asset_id: &str) -> f64 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(domain);
+    hasher.update(b"\0");
+    hasher.update(case_id.trim().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(seed_id.trim().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(asset_id.trim().as_bytes());
+    let digest = hasher.finalize();
+    let mut raw8 = [0u8; 8];
+    raw8.copy_from_slice(&digest.as_bytes()[..8]);
+    (u64::from_le_bytes(raw8) as f64) / (u64::MAX as f64)
+}
+
+fn quantize_milli(v: f64) -> i64 {
+    if !v.is_finite() {
+        return 0;
+    }
+    (v * 1000.0)
+        .round()
+        .clamp(i64::MIN as f64 / 2.0, i64::MAX as f64 / 2.0) as i64
+}
+
+/// Select up to `max_mounted_playbooks` trigger-matched playbooks using the Doubly-Robust LCB
+/// Bandit snapshot (`WS3`), honoring `R4` `pinned_playbook_ids` force-mount overrides, `12%`
+/// calibrated $\epsilon$-holdout, `SoftQuarantine` (`5%` recovery probe), and cold-start fallback.
+pub fn select_playbooks_for_attempt_with_bandit(
+    playbooks: &[TacticalPlaybookSpec],
+    haystack_ascii_lower: &str,
+    max_mounted_playbooks: usize,
+    bandit: Option<&PlaybookBanditSnapshot>,
+    case_id: &str,
+    seed_id: &str,
+) -> PlaybookBanditSelection {
+    let cap = max_mounted_playbooks.clamp(MIN_MOUNTED_PLAYBOOKS, MAX_MOUNTED_PLAYBOOKS);
+    let Some(snap) = bandit.filter(|s| {
+        !s.entries.is_empty()
+            || !s.pinned_playbook_ids.is_empty()
+            || !s.soft_quarantined_version_keys.is_empty()
+    }) else {
+        let mounted = select_playbooks_for_haystack_with_meta(playbooks, haystack_ascii_lower, cap);
+        let mut propensity_by_asset = BTreeMap::new();
+        for (id, _, _) in &mounted {
+            propensity_by_asset.insert(id.clone(), 1.0);
+        }
+        return PlaybookBanditSelection {
+            mounted,
+            holdout_skipped_ids: BTreeSet::new(),
+            propensity_by_asset,
+        };
+    };
+
+    let matched: Vec<&TacticalPlaybookSpec> = playbooks
+        .iter()
+        .filter(|p| p.enabled)
+        .filter(|p| {
+            p.triggers.is_empty()
+                || p.triggers.iter().any(|trig| {
+                    let t = trig.trim().to_ascii_lowercase();
+                    t == "*" || (!t.is_empty() && haystack_ascii_lower.contains(&t))
+                })
+        })
+        .collect();
+
+    let use_random_draws = !case_id.trim().is_empty() && !seed_id.trim().is_empty();
+    let mut pinned_tier: Vec<(&TacticalPlaybookSpec, String)> = Vec::new();
+    let mut active_tier: Vec<(&TacticalPlaybookSpec, String, i64)> = Vec::new();
+    let mut holdout_skipped_ids = BTreeSet::new();
+    let mut propensity_by_asset = BTreeMap::new();
+
+    for p in matched {
+        let digest = compute_single_playbook_digest(p);
+        let version_key = format!("{}@{digest}", p.id);
+
+        // `R4`: Operator-pinned playbooks bypass statistical holdout & SoftQuarantine (`propensity = 1.0`).
+        if snap.pinned_playbook_ids.contains(&p.id) {
+            propensity_by_asset.insert(p.id.clone(), 1.0);
+            pinned_tier.push((p, digest));
+            continue;
+        }
+
+        let entry_opt = snap.entries.get(&p.id);
+        let is_quarantined = snap.soft_quarantined_version_keys.contains(&version_key)
+            || entry_opt.is_some_and(|e| e.soft_quarantined && e.content_digest == digest);
+
+        if is_quarantined {
+            if use_random_draws {
+                let u_rec =
+                    deterministic_unit_draw(b"holmes-bandit-recovery", case_id, seed_id, &p.id);
+                if u_rec < BANDIT_RECOVERY_CANARY_PROB {
+                    propensity_by_asset.insert(p.id.clone(), BANDIT_RECOVERY_CANARY_PROB);
+                } else {
+                    propensity_by_asset.insert(p.id.clone(), 1.0 - BANDIT_RECOVERY_CANARY_PROB);
+                    continue;
+                }
+            } else {
+                continue;
+            }
+        } else if use_random_draws && snap.mature_attempts > 0 {
+            let u_hold = deterministic_unit_draw(b"holmes-bandit-holdout", case_id, seed_id, &p.id);
+            if u_hold < BANDIT_EPSILON_HOLDOUT {
+                holdout_skipped_ids.insert(p.id.clone());
+                propensity_by_asset.insert(p.id.clone(), BANDIT_EPSILON_HOLDOUT);
+                continue;
+            }
+            propensity_by_asset.insert(p.id.clone(), 1.0 - BANDIT_EPSILON_HOLDOUT);
+        } else {
+            propensity_by_asset.insert(p.id.clone(), 1.0);
+        }
+
+        let rank_score_milli = match entry_opt {
+            Some(e)
+                if e.cluster_count >= BANDIT_MATURE_MIN_CLUSTERS
+                    && e.treated_count >= BANDIT_MATURE_MIN_TREATED =>
+            {
+                // Mature regime: rank primarily by conservative SUTVA-adjusted 95% LCB (`WS3` & `R5`).
+                e.sutva_lcb_milli
+                    .saturating_add(i64::from(p.priority) * 100)
+            }
+            Some(e) => {
+                // Cold-start exploration regime: optimistic UCB bonus prevents starving new tactics.
+                i64::from(p.priority)
+                    .saturating_mul(1_000)
+                    .saturating_add((e.sutva_ucb_milli.max(0)) / 4)
+            }
+            None => i64::from(p.priority).saturating_mul(1_000),
+        };
+        active_tier.push((p, digest, rank_score_milli));
+    }
+
+    pinned_tier.sort_by(|(a, _), (b, _)| b.priority.cmp(&a.priority).then_with(|| a.id.cmp(&b.id)));
+    active_tier.sort_by(|(a, _, sa), (b, _, sb)| {
+        sb.cmp(sa)
+            .then_with(|| b.priority.cmp(&a.priority))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut mounted = Vec::with_capacity(cap);
+    for (p, digest) in pinned_tier
+        .into_iter()
+        .chain(active_tier.into_iter().map(|(p, d, _)| (p, d)))
+        .take(cap)
+    {
+        mounted.push((p.id.clone(), digest, p.content.clone()));
+    }
+
+    PlaybookBanditSelection {
+        mounted,
+        holdout_skipped_ids,
+        propensity_by_asset,
+    }
+}
+
 /// Canonical BLAKE3 digests of unmodified historical built-in seed playbooks (`v4.0..v4.2.1`)
 /// eligible for zero-loss atomic hot-upgrade when the operator has not customized them (`v4.2.2` `P1.3`).
 pub fn legacy_builtin_playbook_digests() -> &'static [(String, String)] {
@@ -1256,6 +1479,8 @@ pub struct EvolutionSnapshot {
     pub tuning: EvolutionTuning,
     pub playbooks: Vec<TacticalPlaybookSpec>,
     pub operators: Vec<GlobalOperatorSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bandit_snapshot: Option<PlaybookBanditSnapshot>,
 }
 
 impl EvolutionSnapshot {
@@ -1278,6 +1503,7 @@ impl EvolutionSnapshot {
             tuning,
             playbooks,
             operators,
+            bandit_snapshot: None,
         }
     }
 
@@ -1371,6 +1597,14 @@ impl PlatformEvolutionStore {
 
     pub fn generations_dir(&self) -> PathBuf {
         self.root.join("generations")
+    }
+
+    pub fn pinned_playbooks_path(&self) -> PathBuf {
+        self.root.join("pinned_playbooks.json")
+    }
+
+    pub fn soft_quarantine_path(&self) -> PathBuf {
+        self.root.join("soft_quarantine.json")
     }
 
     /// Idempotently initialize `<platform_root>/platform/evolution/` layout with default `tuning.json`,
@@ -1479,16 +1713,259 @@ impl PlatformEvolutionStore {
             )?;
         }
 
+        let bandit_snapshot = self
+            .compute_bandit_snapshot_unlocked(&playbooks, unix_millis(), 0)
+            .ok()
+            .filter(|b| {
+                !b.entries.is_empty()
+                    || !b.pinned_playbook_ids.is_empty()
+                    || !b.soft_quarantined_version_keys.is_empty()
+            });
+
         Ok(EvolutionSnapshot {
             manifest,
             tuning,
             playbooks,
             operators,
+            bandit_snapshot,
         })
     }
 
     pub fn load_snapshot(&self) -> Result<EvolutionSnapshot> {
         self.ensure_seeded()
+    }
+
+    fn read_pinned_playbooks_unlocked(&self) -> BTreeSet<String> {
+        if !self.pinned_playbooks_path().exists() {
+            return BTreeSet::new();
+        }
+        read_nofollow_bytes(&self.pinned_playbooks_path(), 64 * 1024)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<BTreeSet<String>>(&b).ok())
+            .unwrap_or_default()
+    }
+
+    fn read_soft_quarantine_unlocked(&self) -> BTreeSet<String> {
+        if !self.soft_quarantine_path().exists() {
+            return BTreeSet::new();
+        }
+        read_nofollow_bytes(&self.soft_quarantine_path(), 128 * 1024)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<BTreeSet<String>>(&b).ok())
+            .unwrap_or_default()
+    }
+
+    /// Pin or unpin a playbook (`R4` Operator force-mount override channel).
+    /// Pinned playbooks are always mounted when their triggers match and are immune to
+    /// statistical $\epsilon$-holdout and automatic `SoftQuarantine`, without altering the
+    /// playbook's `content_digest`.
+    pub fn set_playbook_operator_pinned(
+        &self,
+        actor: ActorRole,
+        playbook_id: &str,
+        pinned: bool,
+    ) -> Result<BTreeSet<String>> {
+        ensure(
+            actor == ActorRole::Operator,
+            "only Operator may pin or unpin tactical playbooks",
+        )?;
+        let clean_id = playbook_id.trim();
+        ensure(
+            valid_evolution_slug(clean_id),
+            format!("invalid playbook id '{clean_id}'"),
+        )?;
+        let _lock = self.lock_file()?;
+        let _ = self.ensure_seeded_locked()?;
+        let p_file = self.playbooks_dir().join(format!("{clean_id}.json"));
+        ensure(p_file.exists(), format!("unknown playbook '{clean_id}'"))?;
+        let mut pinned_set = self.read_pinned_playbooks_unlocked();
+        let changed = if pinned {
+            pinned_set.insert(clean_id.to_string())
+        } else {
+            pinned_set.remove(clean_id)
+        };
+        write_nofollow_0600(
+            &self.pinned_playbooks_path(),
+            &serde_json::to_vec_pretty(&pinned_set)?,
+        )?;
+        if changed {
+            self.append_audit_locked(
+                "operator",
+                if pinned {
+                    "playbook_operator_pinned"
+                } else {
+                    "playbook_operator_unpinned"
+                },
+                &format!(
+                    "Set operator_pinned={} for tactical playbook '{clean_id}'",
+                    pinned
+                ),
+            )?;
+        }
+        Ok(pinned_set)
+    }
+
+    pub fn read_pinned_playbooks(&self) -> Result<BTreeSet<String>> {
+        let _lock = self.lock_file()?;
+        Ok(self.read_pinned_playbooks_unlocked())
+    }
+
+    /// Recompute Doubly-Robust LCB Bandit estimates (`WS3`, `R4`, `R5`), persist any newly
+    /// `SoftQuarantined` `playbook_id@content_digest` keys into `soft_quarantine.json` (never
+    /// mutating `playbooks/*.json`), and append an immutable audit log entry for each transition.
+    pub fn refresh_bandit_snapshot(
+        &self,
+        now_ms: u64,
+        min_maturity_window_ms: u64,
+    ) -> Result<PlaybookBanditSnapshot> {
+        let _lock = self.lock_file()?;
+        let _ = self.ensure_seeded_locked()?;
+        let playbooks = self.read_playbooks_unlocked()?;
+        let prev_quarantined = self.read_soft_quarantine_unlocked();
+        let snap =
+            self.compute_bandit_snapshot_unlocked(&playbooks, now_ms, min_maturity_window_ms)?;
+        let newly_quarantined: Vec<String> = snap
+            .soft_quarantined_version_keys
+            .difference(&prev_quarantined)
+            .cloned()
+            .collect();
+        if snap.soft_quarantined_version_keys != prev_quarantined {
+            write_nofollow_0600(
+                &self.soft_quarantine_path(),
+                &serde_json::to_vec_pretty(&snap.soft_quarantined_version_keys)?,
+            )?;
+        }
+        for vkey in newly_quarantined {
+            let pid = vkey.split('@').next().unwrap_or(&vkey);
+            let detail = snap
+                .entries
+                .get(pid)
+                .map(|e| {
+                    format!(
+                        "clusters={}, treated={}, control={}, sutva_ucb_milli={}, fn_delta_milli={}",
+                        e.cluster_count,
+                        e.treated_count,
+                        e.control_count,
+                        e.sutva_ucb_milli,
+                        e.false_narrowed_delta_milli
+                    )
+                })
+                .unwrap_or_default();
+            self.append_audit_locked(
+                "bandit",
+                "playbook_soft_quarantined",
+                &format!("Soft-quarantined low-utility playbook '{vkey}' ({detail})"),
+            )?;
+        }
+        Ok(snap)
+    }
+
+    fn compute_bandit_snapshot_unlocked(
+        &self,
+        playbooks: &[TacticalPlaybookSpec],
+        now_ms: u64,
+        min_maturity_window_ms: u64,
+    ) -> Result<PlaybookBanditSnapshot> {
+        let pinned = self.read_pinned_playbooks_unlocked();
+        let mut soft_quarantined = self.read_soft_quarantine_unlocked();
+        let telem_store = ExperienceTelemetryStore::new(&self.root);
+        let raw_entries = if telem_store.telemetry_path().exists() {
+            telem_store.read_all().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if raw_entries.is_empty() {
+            return Ok(PlaybookBanditSnapshot {
+                evaluated_at_ms: now_ms,
+                distinct_case_clusters: 0,
+                mature_attempts: 0,
+                controlled_approximation_notice:
+                    "Controlled approximation (`R5`): 1.25x cluster-robust SE inflation applied for intra-Case shared-Blackboard interference."
+                        .into(),
+                pinned_playbook_ids: pinned,
+                soft_quarantined_version_keys: soft_quarantined,
+                entries: BTreeMap::new(),
+            });
+        }
+
+        let joined = join_attempt_lifecycle_records(&raw_entries);
+        let mature_attempts = joined
+            .iter()
+            .filter(|r| !r.is_immature_at(now_ms, min_maturity_window_ms))
+            .count();
+        let distinct_clusters: BTreeSet<&str> = joined
+            .iter()
+            .filter(|r| !r.is_immature_at(now_ms, min_maturity_window_ms))
+            .map(|r| r.case_id.as_str())
+            .collect();
+        let dr_map = estimate_doubly_robust_asset_utility(&joined, now_ms, min_maturity_window_ms);
+
+        let mut digest_by_id = BTreeMap::new();
+        for p in playbooks {
+            let d = compute_single_playbook_digest(p);
+            // If Operator pinned a playbook, actively clear any historical soft-quarantine on it (`R4`).
+            if pinned.contains(&p.id) {
+                soft_quarantined.remove(&format!("{}@{d}", p.id));
+            }
+            digest_by_id.insert(p.id.clone(), d);
+        }
+
+        let mut entries = BTreeMap::new();
+        for (aid, est) in dr_map {
+            let Some(cur_digest) = digest_by_id.get(&aid) else {
+                continue;
+            };
+            let sutva_se = BANDIT_SUTVA_SE_INFLATION * est.cluster_robust_se;
+            let sutva_lcb = if est.cluster_count >= 2 {
+                est.dr_utility_gain - 1.96 * sutva_se
+            } else {
+                (est.dr_utility_gain - 1.96 * sutva_se).min(0.0)
+            };
+            let sutva_ucb = est.dr_utility_gain + 1.96 * sutva_se;
+            let fn_milli = quantize_milli(est.false_narrowed_delta);
+            let ucb_milli = quantize_milli(sutva_ucb);
+            let lcb_milli = quantize_milli(sutva_lcb);
+            let version_key = format!("{aid}@{cur_digest}");
+
+            let meets_quarantine_gate = !pinned.contains(&aid)
+                && est.cluster_count >= BANDIT_QUARANTINE_MIN_CLUSTERS
+                && est.treated_count >= BANDIT_QUARANTINE_MIN_TREATED
+                && est.control_count >= BANDIT_QUARANTINE_MIN_CONTROL
+                && (sutva_ucb < 0.0 || fn_milli > BANDIT_MAX_FALSE_NARROWED_DELTA_MILLI);
+            if meets_quarantine_gate {
+                soft_quarantined.insert(version_key.clone());
+            }
+            let is_sq = !pinned.contains(&aid) && soft_quarantined.contains(&version_key);
+
+            entries.insert(
+                aid.clone(),
+                PlaybookBanditEntry {
+                    asset_id: aid,
+                    content_digest: cur_digest.clone(),
+                    cluster_count: est.cluster_count,
+                    treated_count: est.treated_count,
+                    control_count: est.control_count,
+                    dr_gain_milli: quantize_milli(est.dr_utility_gain),
+                    sutva_lcb_milli: lcb_milli,
+                    sutva_ucb_milli: ucb_milli,
+                    false_narrowed_delta_milli: fn_milli,
+                    soft_quarantined: is_sq,
+                    sutva_approximation_adjusted: true,
+                },
+            );
+        }
+
+        Ok(PlaybookBanditSnapshot {
+            evaluated_at_ms: now_ms,
+            distinct_case_clusters: distinct_clusters.len(),
+            mature_attempts,
+            controlled_approximation_notice:
+                "Controlled approximation (`R5`): 1.25x cluster-robust SE inflation applied for intra-Case shared-Blackboard interference."
+                    .into(),
+            pinned_playbook_ids: pinned,
+            soft_quarantined_version_keys: soft_quarantined,
+            entries,
+        })
     }
 
     fn read_tuning_unlocked(&self) -> Result<EvolutionTuning> {

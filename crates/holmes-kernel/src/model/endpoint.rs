@@ -778,7 +778,17 @@ impl EndpointObservation {
         body: &[u8],
         code_pointer: Option<&str>,
     ) -> (EnvelopeVerdict, Option<String>) {
-        const CODE_KEYS: [&str; 5] = ["code", "errcode", "errCode", "error_code", "status_code"];
+        const CODE_KEYS: [&str; 9] = [
+            "code",
+            "errno",
+            "errcode",
+            "errCode",
+            "error_code",
+            "status_code",
+            "ret",
+            "retCode",
+            "return_code",
+        ];
         const POSITIVE_PAYLOAD_KEYS: [&str; 10] = [
             "data",
             "result",
@@ -792,12 +802,16 @@ impl EndpointObservation {
             "payload",
         ];
         const ERROR_KEYS: [&str; 4] = ["error", "err_msg", "errmsg", "errors"];
-        const ENVELOPE_META_KEYS: [&str; 9] = [
+        const ENVELOPE_META_KEYS: [&str; 13] = [
             "code",
+            "errno",
             "errcode",
             "errCode",
             "error_code",
             "status_code",
+            "ret",
+            "retCode",
+            "return_code",
             "status",
             "msg",
             "message",
@@ -845,6 +859,37 @@ impl EndpointObservation {
             }
         }
 
+        if business_code.is_none() {
+            for fallback_ptr in [
+                "/errors/0/extensions/code",
+                "/error/code",
+                "/error/errno",
+                "/status/code",
+            ] {
+                if let Some(val) = root_val.pointer(fallback_ptr)
+                    && let Some((parsed_i64, code_str)) = Self::extract_scalar_business_code(val)
+                {
+                    raw_code_i64 = parsed_i64;
+                    business_code = Some(code_str);
+                    break;
+                }
+            }
+        }
+
+        // 0. Non-zero gRPC-Web / custom JSON trailer `grpc_status` / `grpcStatus`.
+        for grpc_key in ["grpc_status", "grpcStatus"] {
+            if let Some(val) = map.get(grpc_key)
+                && let Some((parsed_i64, code_str)) = Self::extract_scalar_business_code(val)
+                && parsed_i64 != Some(0)
+                && code_str != "0"
+            {
+                return (
+                    EnvelopeVerdict::BusinessDenied,
+                    business_code.or(Some(code_str)),
+                );
+            }
+        }
+
         // 1. Explicit boolean denial.
         for bool_key in ["ok", "success", "authorized", "status"] {
             if map.get(bool_key) == Some(&serde_json::Value::Bool(false)) {
@@ -857,15 +902,27 @@ impl EndpointObservation {
             let lc = s.trim().to_ascii_lowercase();
             if matches!(
                 lc.as_str(),
-                "error" | "fail" | "failed" | "denied" | "forbidden" | "unauthorized"
+                "error"
+                    | "fail"
+                    | "failed"
+                    | "denied"
+                    | "forbidden"
+                    | "unauthorized"
+                    | "unauthenticated"
+                    | "permission_denied"
+                    | "access_denied"
             ) {
                 return (EnvelopeVerdict::BusinessDenied, business_code);
             }
         }
 
-        // 3. Explicit negative or HTTP-error numeric/string code (`< 0`, `400..=599`, `40000..=59999`, or structural deny token).
+        // 3. Explicit negative or HTTP-error numeric/string code (`< 0`, `400..=599`, `4000..=5999`,
+        //    `40000..=59999`, or structural deny token — `WS1.4`).
         if let Some(n) = raw_code_i64
-            && (n < 0 || (400..=599).contains(&n) || (40_000..=59_999).contains(&n))
+            && (n < 0
+                || (400..=599).contains(&n)
+                || (4_000..=5_999).contains(&n)
+                || (40_000..=59_999).contains(&n))
         {
             return (EnvelopeVerdict::BusinessDenied, business_code);
         }
@@ -873,7 +930,16 @@ impl EndpointObservation {
             let lc = code_str.to_ascii_lowercase();
             if matches!(
                 lc.as_str(),
-                "error" | "fail" | "failed" | "denied" | "forbidden" | "unauthorized"
+                "error"
+                    | "fail"
+                    | "failed"
+                    | "denied"
+                    | "forbidden"
+                    | "unauthorized"
+                    | "unauthenticated"
+                    | "permission_denied"
+                    | "access_denied"
+                    | "not_authorized"
             ) {
                 return (EnvelopeVerdict::BusinessDenied, business_code);
             }

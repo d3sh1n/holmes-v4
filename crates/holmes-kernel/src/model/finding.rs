@@ -30,6 +30,9 @@ pub enum FindingClaimKind {
 /// Single HTTP step inside a 2..=4 step stateful `VerificationSpec::HttpSequence` (`#88`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct HttpSequenceStep {
+    /// Optional symbolic step identifier (`"s0"`, `"login"`, etc.) bridging `WirePlanSpec` and `HttpSequence` (`v4.5.1` `C1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
     pub method: String,
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -287,6 +290,21 @@ pub enum VerificationSpec {
         #[serde(default = "default_oob_sync_wait_secs")]
         sync_wait_secs: u64,
     },
+    /// Persistent asynchronous in-application state polling verification without external OOB
+    /// callbacks (`WS2.2`): executes `trigger_steps` strictly once, then polls read-only
+    /// `witness_steps` across bounded exponential backoff intervals while releasing the Worker.
+    AsyncStatePoll {
+        trigger_steps: Vec<HttpSequenceStep>,
+        witness_steps: Vec<HttpSequenceStep>,
+        #[serde(default = "default_async_poll_intervals_secs")]
+        poll_intervals_secs: Vec<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        negative_control_step: Option<Box<HttpSequenceStep>>,
+    },
+}
+
+fn default_async_poll_intervals_secs() -> Vec<u64> {
+    vec![15, 45, 120, 300]
 }
 
 fn default_poc_timeout() -> u64 {
@@ -294,6 +312,17 @@ fn default_poc_timeout() -> u64 {
 }
 
 fn validate_http_sequence_step(step: &HttpSequenceStep, prefix: &str, idx: usize) -> Result<()> {
+    if let Some(ref sid) = step.step_id {
+        let trimmed = sid.trim();
+        ensure(
+            !trimmed.is_empty()
+                && trimmed.len() <= 64
+                && trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+            format!("{prefix} step {idx} step_id '{sid}' must be 1..=64 ASCII [A-Za-z0-9_-] chars"),
+        )?;
+    }
     ensure(
         matches!(
             step.method.as_str(),
@@ -361,6 +390,129 @@ fn validate_http_sequence_step(step: &HttpSequenceStep, prefix: &str, idx: usize
         )?;
     }
     Ok(())
+}
+
+fn validate_template_placeholders_in_str(
+    raw: &str,
+    prefix: &str,
+    idx: usize,
+    field: &str,
+    bound: &BTreeSet<String>,
+) -> Result<()> {
+    let mut rest = raw;
+    while let Some(open) = rest.find("{{") {
+        let after = &rest[open + 2..];
+        let Some(close) = after.find("}}") else {
+            return Err(crate::Error::Denied(format!(
+                "{prefix} step {idx} has unclosed '{{{{' template placeholder in {field}"
+            )));
+        };
+        let key = after[..close].trim();
+        ensure(
+            !key.is_empty(),
+            format!("{prefix} step {idx} has empty '{{{{}}}}' template placeholder in {field}"),
+        )?;
+        if key.starts_with("graph:") {
+            return Err(crate::Error::Denied(format!(
+                "{prefix} step {idx} contains unfrozen graph placeholder '{{{{{key}}}}}' in {field}; freeze concrete entity IDs or compile via `propose_finding(from_wire_plan_execution_id=...)`"
+            )));
+        }
+        if !bound.contains(key) {
+            let available: Vec<&str> = bound.iter().map(String::as_str).collect();
+            return Err(crate::Error::Denied(format!(
+                "{prefix} step {idx} references unbound template variable '{{{{{key}}}}}' in {field} (variables must be extracted in an earlier step 0..{idx}; bound variables: [{}])",
+                available.join(", ")
+            )));
+        }
+        rest = &after[close + 2..];
+    }
+    Ok(())
+}
+
+fn validate_step_lexical_inputs_and_assertions(
+    step: &HttpSequenceStep,
+    prefix: &str,
+    idx: usize,
+    bound: &BTreeSet<String>,
+) -> Result<()> {
+    validate_template_placeholders_in_str(&step.url, prefix, idx, "url", bound)?;
+    for (hk, hv) in &step.headers {
+        validate_template_placeholders_in_str(hv, prefix, idx, &format!("headers['{hk}']"), bound)?;
+    }
+    if let Some(ref b) = step.body {
+        validate_template_placeholders_in_str(b, prefix, idx, "body", bound)?;
+    }
+    if let Some(ref n) = step.expect_body_contains {
+        validate_template_placeholders_in_str(n, prefix, idx, "expect_body_contains", bound)?;
+    }
+    if let Some(ref n) = step.expect_body_not_contains {
+        validate_template_placeholders_in_str(n, prefix, idx, "expect_body_not_contains", bound)?;
+    }
+    if let Some(ref h) = step.expect_header_contains {
+        validate_template_placeholders_in_str(h, prefix, idx, "expect_header_contains", bound)?;
+    }
+    for (ptr, val) in &step.expect_json_pointer_equals {
+        if let Some(s) = val.as_str() {
+            validate_template_placeholders_in_str(
+                s,
+                prefix,
+                idx,
+                &format!("expect_json_pointer_equals['{ptr}']"),
+                bound,
+            )?;
+        }
+    }
+    for (ptr, var_ref) in &step.expect_json_pointer_ne_var {
+        let key = var_ref.trim();
+        if !bound.contains(key) {
+            let available: Vec<&str> = bound.iter().map(String::as_str).collect();
+            return Err(crate::Error::Denied(format!(
+                "{prefix} step {idx} expect_json_pointer_ne_var['{ptr}'] references unbound baseline variable '{key}' (bound variables: [{}])",
+                available.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn register_step_bound_var_names(
+    bound: &mut BTreeSet<String>,
+    idx: usize,
+    step: &HttpSequenceStep,
+) {
+    for var_name in step.extract_json_pointers.keys() {
+        bound.insert(var_name.clone());
+        bound.insert(format!("step{idx}.{var_name}"));
+        bound.insert(format!("s{idx}.{var_name}"));
+        if let Some(sid) = step
+            .step_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            bound.insert(format!("{sid}.{var_name}"));
+        }
+    }
+}
+
+fn validate_sequence_lexical_bindings(
+    steps: &[HttpSequenceStep],
+    prefix: &str,
+    initial_bound: &BTreeSet<String>,
+    allow_race_builtins: bool,
+) -> Result<BTreeSet<String>> {
+    let mut bound = initial_bound.clone();
+    bound.insert("random_uuid".to_string());
+    bound.insert("random_slug".to_string());
+    if allow_race_builtins {
+        bound.insert("race_idx".to_string());
+        bound.insert("race_uuid".to_string());
+    }
+    for (idx, step) in steps.iter().enumerate() {
+        validate_step_lexical_inputs_and_assertions(step, prefix, idx, &bound)?;
+        register_step_bound_var_names(&mut bound, idx, step);
+    }
+    Ok(bound)
 }
 
 fn step_has_observable_assertion(step: &HttpSequenceStep) -> bool {
@@ -440,6 +592,12 @@ impl VerificationSpec {
                 for (idx, step) in steps.iter().enumerate() {
                     validate_http_sequence_step(step, "http_sequence", idx)?;
                 }
+                validate_sequence_lexical_bindings(
+                    steps,
+                    "http_sequence",
+                    &BTreeSet::new(),
+                    false,
+                )?;
                 let last = steps.last().expect("2..=4 steps checked above");
                 ensure(
                     step_has_observable_assertion(last),
@@ -618,6 +776,29 @@ impl VerificationSpec {
                 for (idx, step) in verify_steps.iter().enumerate() {
                     validate_http_sequence_step(step, "http_race verify_steps", idx)?;
                 }
+                let after_setup = validate_sequence_lexical_bindings(
+                    setup_steps,
+                    "http_race setup_steps",
+                    &BTreeSet::new(),
+                    false,
+                )?;
+                let mut race_bound = after_setup.clone();
+                race_bound.insert("race_idx".to_string());
+                race_bound.insert("race_uuid".to_string());
+                for (idx, step) in race_requests.iter().enumerate() {
+                    validate_step_lexical_inputs_and_assertions(
+                        step,
+                        "http_race race_requests",
+                        idx,
+                        &race_bound,
+                    )?;
+                }
+                validate_sequence_lexical_bindings(
+                    verify_steps,
+                    "http_race verify_steps",
+                    &after_setup,
+                    false,
+                )?;
                 let last_verify = verify_steps
                     .last()
                     .expect("1..=4 verify_steps checked above");
@@ -637,8 +818,11 @@ impl VerificationSpec {
                     "async_oob token must be 8..=128 ASCII [A-Za-z0-9_-] chars",
                 )?;
                 ensure(
-                    !matches!(trigger_spec.as_ref(), Self::AsyncOob { .. }),
-                    "async_oob trigger_spec cannot nest another async_oob spec",
+                    !matches!(
+                        trigger_spec.as_ref(),
+                        Self::AsyncOob { .. } | Self::AsyncStatePoll { .. }
+                    ),
+                    "async_oob trigger_spec cannot nest another async spec",
                 )?;
                 trigger_spec.validate()?;
                 ensure(
@@ -649,6 +833,88 @@ impl VerificationSpec {
                     *sync_wait_secs <= 300,
                     "async_oob sync_wait_secs must be <= 300",
                 )?;
+            }
+            Self::AsyncStatePoll {
+                trigger_steps,
+                witness_steps,
+                poll_intervals_secs,
+                negative_control_step,
+            } => {
+                ensure(
+                    (1..=3).contains(&trigger_steps.len()),
+                    "async_state_poll requires between 1 and 3 trigger_steps",
+                )?;
+                for (idx, step) in trigger_steps.iter().enumerate() {
+                    validate_http_sequence_step(step, "async_state_poll trigger_steps", idx)?;
+                }
+                ensure(
+                    (1..=2).contains(&witness_steps.len()),
+                    "async_state_poll requires between 1 and 2 read-only witness_steps",
+                )?;
+                for (idx, step) in witness_steps.iter().enumerate() {
+                    validate_http_sequence_step(step, "async_state_poll witness_steps", idx)?;
+                    ensure(
+                        matches!(
+                            step.method.trim().to_ascii_uppercase().as_str(),
+                            "GET" | "HEAD"
+                        ),
+                        format!(
+                            "async_state_poll witness_steps step {idx} must use read-only GET or HEAD (got '{}')",
+                            step.method
+                        ),
+                    )?;
+                }
+                let has_witness_oracle = witness_steps.iter().any(step_has_observable_assertion);
+                ensure(
+                    has_witness_oracle,
+                    "async_state_poll witness_steps must specify at least one observable body/header/JSON-pointer assertion",
+                )?;
+                ensure(
+                    (1..=8).contains(&poll_intervals_secs.len()),
+                    "async_state_poll poll_intervals_secs must contain 1..=8 intervals",
+                )?;
+                let mut total_ttl_secs = 0u64;
+                for &iv in poll_intervals_secs {
+                    ensure(
+                        (1..=1_800).contains(&iv),
+                        "async_state_poll each poll interval must be in 1..=1800 seconds",
+                    )?;
+                    total_ttl_secs = total_ttl_secs.saturating_add(iv);
+                }
+                ensure(
+                    total_ttl_secs <= 3_600,
+                    "async_state_poll total poll_intervals_secs TTL cannot exceed 3600 seconds",
+                )?;
+                if let Some(nc) = negative_control_step {
+                    validate_http_sequence_step(nc, "async_state_poll negative_control_step", 0)?;
+                    ensure(
+                        matches!(
+                            nc.method.trim().to_ascii_uppercase().as_str(),
+                            "GET" | "HEAD" | "OPTIONS"
+                        ),
+                        "async_state_poll negative_control_step must use read-only GET, HEAD, or OPTIONS",
+                    )?;
+                }
+                let after_trigger = validate_sequence_lexical_bindings(
+                    trigger_steps,
+                    "async_state_poll trigger_steps",
+                    &BTreeSet::new(),
+                    false,
+                )?;
+                let after_witness = validate_sequence_lexical_bindings(
+                    witness_steps,
+                    "async_state_poll witness_steps",
+                    &after_trigger,
+                    false,
+                )?;
+                if let Some(nc) = negative_control_step {
+                    validate_step_lexical_inputs_and_assertions(
+                        nc,
+                        "async_state_poll negative_control_step",
+                        0,
+                        &after_witness,
+                    )?;
+                }
             }
         }
         Ok(())
@@ -697,6 +963,19 @@ impl VerificationSpec {
             Self::AsyncOob { trigger_spec, .. } => {
                 out.extend(trigger_spec.referenced_urls());
             }
+            Self::AsyncStatePoll {
+                trigger_steps,
+                witness_steps,
+                negative_control_step,
+                ..
+            } => {
+                for st in trigger_steps.iter().chain(witness_steps.iter()) {
+                    out.push(sanitize_sequence_template_url(&st.url));
+                }
+                if let Some(nc) = negative_control_step {
+                    out.push(sanitize_sequence_template_url(&nc.url));
+                }
+            }
             Self::BrowserCheck { start_url, .. } => {
                 out.push(start_url.clone());
             }
@@ -720,6 +999,14 @@ impl VerificationSpec {
                 .or_else(|| setup_steps.first())
                 .map(|s| sanitize_sequence_template_url(&s.url)),
             Self::AsyncOob { trigger_spec, .. } => trigger_spec.primary_http_url_sanitized(),
+            Self::AsyncStatePoll {
+                trigger_steps,
+                witness_steps,
+                ..
+            } => trigger_steps
+                .first()
+                .or_else(|| witness_steps.first())
+                .map(|s| sanitize_sequence_template_url(&s.url)),
             Self::BrowserCheck { start_url, .. } => Some(start_url.clone()),
             Self::CommandPoC { .. } | Self::StaticCodeProof { .. } | Self::CrashTrace { .. } => {
                 None
@@ -852,6 +1139,40 @@ impl FindingClass {
             .ok()
             .and_then(|v| v.as_str().map(|s| s == raw_lc || s == norm))
             .unwrap_or(false)
+    }
+
+    /// True when relabeling a `Verified` finding from `from` to `to` during editorial curation
+    /// remains within the same Tier-1 verification-gate equivalence family (`WS1.3` & `R2`).
+    /// Cross-mechanism escalations into stricter unchecked gates (e.g. `SensitiveDataExposure` ->
+    /// `CrossSiteScripting`, `RemoteCodeExecution`, `Injection`, `ServerSideRequestForgery`, or
+    /// `BrokenAccessControl`) return `false` and require re-verification.
+    pub fn editorial_relabel_preserves_verification(from: Self, to: Self) -> bool {
+        if from == to {
+            return true;
+        }
+        let info_or_config_family = |c: Self| {
+            matches!(
+                c,
+                Self::WebApi | Self::SensitiveDataExposure | Self::CloudInfraMisconfig
+            )
+        };
+        if (info_or_config_family(from) || from == Self::Custom) && info_or_config_family(to) {
+            return true;
+        }
+        let authn_crypto_family =
+            |c: Self| matches!(c, Self::AuthenticationBypass | Self::CryptoProtocol);
+        if authn_crypto_family(from) && authn_crypto_family(to) {
+            return true;
+        }
+        if matches!(from, Self::BrokenAccessControl | Self::PrivilegeEscalation)
+            && matches!(
+                to,
+                Self::BrokenAccessControl | Self::PrivilegeEscalation | Self::BusinessLogicFlaw
+            )
+        {
+            return true;
+        }
+        false
     }
 }
 
@@ -1233,8 +1554,25 @@ impl Finding {
         Ok(())
     }
 
-    /// Deterministic BLAKE3 digest of `(class, lowercased_target, claim_kind, claim, verification_hash)` (`WP5`).
+    /// Deterministic BLAKE3 digest of falsifiable claim fields `(lowercased_target, claim_kind, claim, verification_hash)`,
+    /// decoupled from editorial `FindingClass` taxonomy relabeling (`WP5`, `WS1.3` & `R2`).
     pub fn canonical_claim_hash(&self) -> String {
+        let payload = serde_json::to_vec(&(
+            self.target.trim().to_ascii_lowercase(),
+            self.claim_kind,
+            self.claim.as_deref().unwrap_or(""),
+            self.verification.canonical_hash(),
+        ))
+        .unwrap_or_default();
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"holmes-v4.6-finding-claim-hash\0");
+        hasher.update(&payload);
+        hasher.finalize().to_hex().to_string()
+    }
+
+    /// Legacy v4.0..v4.5.1 `claim_hash` formula including `self.class`, retained strictly so
+    /// historical ledger receipts replay without invalidation (`WS1.3`).
+    pub fn legacy_claim_hash_with_class(&self) -> String {
         let payload = serde_json::to_vec(&(
             self.class,
             self.target.trim().to_ascii_lowercase(),
@@ -1250,16 +1588,17 @@ impl Finding {
     }
 
     /// True iff `receipt` matches this finding's current `verification_hash` AND (when `receipt.claim_hash`
-    /// is `Some`) `canonical_claim_hash()` (`WP5` backward-compatible with legacy `claim_hash: None` receipts).
+    /// is `Some`) `canonical_claim_hash()` or historical `legacy_claim_hash_with_class()` (`WP5`, `WS1.3`).
     pub fn receipt_matches_current_contract(&self, receipt: &VerificationReceipt) -> bool {
         let spec_ok = receipt
             .verification_hash
             .as_deref()
             .is_none_or(|vh| vh == self.verification.canonical_hash());
+        let cur_ch = self.canonical_claim_hash();
         let claim_ok = receipt
             .claim_hash
             .as_deref()
-            .is_none_or(|ch| ch == self.canonical_claim_hash());
+            .is_none_or(|ch| ch == cur_ch || ch == self.legacy_claim_hash_with_class());
         spec_ok && claim_ok
     }
 
@@ -1272,20 +1611,16 @@ impl Finding {
             return None;
         }
         let h = self.verification.canonical_hash();
-        let ch = self.canonical_claim_hash();
-        let matches_current = |r: &VerificationReceipt| {
-            r.verification_hash.as_deref() == Some(h.as_str())
-                && r.claim_hash.as_deref().is_none_or(|rc| rc == ch.as_str())
-        };
         match self.verifications.last() {
             None => Some(h),
-            Some(last) if !matches_current(last) => Some(h),
+            Some(last) if !self.receipt_matches_current_contract(last) => Some(h),
             Some(last) if last.outcome == VerificationOutcome::Inconclusive => {
                 let count = self
                     .verifications
                     .iter()
                     .filter(|r| {
-                        matches_current(r) && r.outcome == VerificationOutcome::Inconclusive
+                        self.receipt_matches_current_contract(r)
+                            && r.outcome == VerificationOutcome::Inconclusive
                     })
                     .count();
                 (count < 2).then_some(h)
@@ -1339,24 +1674,22 @@ impl Finding {
         if matches!(self.status, FindingStatus::Rejected | FindingStatus::Signed) {
             return false;
         }
-        if self.status == FindingStatus::Candidate {
-            let h = self.verification.canonical_hash();
-            let ch = self.canonical_claim_hash();
-            let matches_current = |r: &VerificationReceipt| {
-                r.verification_hash.as_deref() == Some(h.as_str())
-                    && r.claim_hash.as_deref().is_none_or(|rc| rc == ch.as_str())
-            };
-            if self.verifications.last().is_some_and(|last| {
-                matches_current(last) && last.outcome == VerificationOutcome::Inconclusive
-            }) && self
+        if self.status == FindingStatus::Candidate
+            && self.verifications.last().is_some_and(|last| {
+                self.receipt_matches_current_contract(last)
+                    && last.outcome == VerificationOutcome::Inconclusive
+            })
+            && self
                 .verifications
                 .iter()
-                .filter(|r| matches_current(r) && r.outcome == VerificationOutcome::Inconclusive)
+                .filter(|r| {
+                    self.receipt_matches_current_contract(r)
+                        && r.outcome == VerificationOutcome::Inconclusive
+                })
                 .count()
                 >= 2
-            {
-                return true;
-            }
+        {
+            return true;
         }
         self.instances.iter().any(|inst| {
             if inst.status == InstanceVerificationStatus::Verified {
@@ -1628,6 +1961,20 @@ fn collect_spec_attack_surfaces(
         }
         VerificationSpec::AsyncOob { trigger_spec, .. } => {
             collect_spec_attack_surfaces(trigger_spec, claim_kind, target_explicit, out);
+        }
+        VerificationSpec::AsyncStatePoll {
+            trigger_steps,
+            witness_steps,
+            ..
+        } => {
+            for st in trigger_steps.iter().chain(witness_steps.iter()) {
+                if let Some((orig, pt)) = url_has_explicit_non_empty_path(&st.url) {
+                    out.insert(format!(
+                        "{} {orig}{pt}",
+                        st.method.trim().to_ascii_uppercase()
+                    ));
+                }
+            }
         }
         VerificationSpec::CommandPoC { .. }
         | VerificationSpec::StaticCodeProof { .. }
@@ -2672,4 +3019,244 @@ pub fn substitute_fallback_random_sentinel_url(
         }
     }
     None
+}
+
+/// Two-tier deterministic error-oracle stratification (`v4.5.1` `C3` & `R4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorOracleTier {
+    /// Active parser/syntax or payload-correlated conversion oracle indicating potential injection (`Band 3`, `Phase2CoreImpact`, strong model).
+    ActiveSyntaxOracle,
+    /// Passive schema/UUID/constraint/config/stack disclosure without injection payload correlation (`Band 4`, `Phase3PerimeterHygiene`, fast model, `(origin, family)` coalesced).
+    PassiveVerboseLeak,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ErrorOracleClassification {
+    pub tier: ErrorOracleTier,
+    pub family_key: &'static str,
+    pub risk_area: &'static str,
+}
+
+fn has_injection_payload_cue(raw: &str) -> bool {
+    let lc = raw.to_ascii_lowercase();
+    [
+        "'",
+        "%27",
+        "%22",
+        "--",
+        "/*",
+        "*/",
+        "union%20",
+        "union+",
+        "union select",
+        "select%20",
+        "cast(",
+        "convert(",
+        "extractvalue",
+        "updatexml",
+        "pg_sleep",
+        "waitfor",
+        "{{",
+        "${",
+        "#{",
+        "<!entity",
+        "$where",
+        "$gt",
+        "$ne",
+    ]
+    .iter()
+    .any(|cue| lc.contains(cue))
+}
+
+/// Classify a backend error oracle signature / summary with optional request URL/payload context (`v4.5.1` `C3` & `R4`).
+///
+/// Safety bias (`R4`): whenever injection payload cues are present, integer/numeric cast conversion
+/// errors occur (`CAST((SELECT ...) AS int)`), or the signature is ambiguous, biases strictly to
+/// `ErrorOracleTier::ActiveSyntaxOracle` so genuine injection oracles are never downgraded to Band 4.
+pub fn classify_error_oracle(
+    signature_or_summary: &str,
+    request_context: Option<&str>,
+) -> ErrorOracleClassification {
+    let sig_lc = signature_or_summary.trim().to_ascii_lowercase();
+    let payload_cued = request_context.is_some_and(has_injection_payload_cue);
+
+    // 1. Explicit template / expression / XML / deserialization syntax & parser errors -> ActiveSyntaxOracle.
+    if [
+        "templatesyntaxerror",
+        "jinja2",
+        "twig_error",
+        "freemarker",
+        "velocity",
+        "spelparseexception",
+        "ognl",
+        "elparser",
+    ]
+    .iter()
+    .any(|k| sig_lc.contains(k))
+    {
+        return ErrorOracleClassification {
+            tier: ErrorOracleTier::ActiveSyntaxOracle,
+            family_key: "template_expr_syntax_oracle",
+            risk_area: "ssti",
+        };
+    }
+    if ["saxparseexception", "xmlexception", "lxml", "xpath"]
+        .iter()
+        .any(|k| sig_lc.contains(k))
+    {
+        return ErrorOracleClassification {
+            tier: ErrorOracleTier::ActiveSyntaxOracle,
+            family_key: "xml_xpath_parser_oracle",
+            risk_area: "xxe",
+        };
+    }
+
+    // 2. Explicit SQL syntax / parser / cast-conversion injection oracles -> ActiveSyntaxOracle.
+    if [
+        "syntax error",
+        "unterminated",
+        "quoted string",
+        "unclosed quotation mark",
+        "you have an error in your sql",
+        "sqlstate[42601]",
+        "sqlstate[42000]",
+        "ora-01756",
+        "ora-00933",
+        "ora-00904",
+        "sqlite_error",
+        "incorrect syntax near",
+    ]
+    .iter()
+    .any(|k| sig_lc.contains(k))
+    {
+        let family_key = if sig_lc.contains("postgres")
+            || sig_lc.contains("pg::")
+            || sig_lc.contains("syntax error at or near")
+            || sig_lc.contains("unterminated quoted string")
+        {
+            "pg_syntax_oracle"
+        } else if sig_lc.contains("mysql") || sig_lc.contains("mariadb") {
+            "mysql_syntax_oracle"
+        } else if sig_lc.contains("ora-") {
+            "oracle_syntax_oracle"
+        } else if sig_lc.contains("sqlite") {
+            "sqlite_syntax_oracle"
+        } else {
+            "sql_syntax_oracle"
+        };
+        return ErrorOracleClassification {
+            tier: ErrorOracleTier::ActiveSyntaxOracle,
+            family_key,
+            risk_area: "sqli",
+        };
+    }
+
+    // R4: Integer / numeric cast conversion errors (`CAST((SELECT ...) AS int)`) or ANY type-cast
+    // error triggered by injection payload metacharacters MUST stay ActiveSyntaxOracle (Band 3).
+    if [
+        "invalid input syntax for type int",
+        "invalid input syntax for type smallint",
+        "invalid input syntax for type bigint",
+        "invalid input syntax for type numeric",
+        "conversion failed when converting",
+        "ora-01722",
+        "operator does not exist",
+    ]
+    .iter()
+    .any(|k| sig_lc.contains(k))
+        || (payload_cued && sig_lc.contains("invalid input syntax"))
+    {
+        return ErrorOracleClassification {
+            tier: ErrorOracleTier::ActiveSyntaxOracle,
+            family_key: "sql_cast_conversion_oracle",
+            risk_area: "sqli",
+        };
+    }
+
+    // 3. Clean passive verbose exception / schema validator / relational constraint / config leaks
+    //    (ONLY when NOT correlated with injection payload cues).
+    if !payload_cued {
+        if [
+            "violates foreign key constraint",
+            "violates not-null constraint",
+            "violates unique constraint",
+            "violates check constraint",
+            "duplicate key value",
+            "null value in column",
+            "foreign key constraint fails",
+        ]
+        .iter()
+        .any(|k| sig_lc.contains(k))
+        {
+            return ErrorOracleClassification {
+                tier: ErrorOracleTier::PassiveVerboseLeak,
+                family_key: "db_constraint_leak",
+                risk_area: "info_leak",
+            };
+        }
+        if [
+            "invalid input syntax for type uuid",
+            "invalid input syntax for type json",
+            "invalid input syntax for type timestamp",
+            "invalid input syntax for type date",
+            "invalid input syntax for type boolean",
+            "malformed array literal",
+        ]
+        .iter()
+        .any(|k| sig_lc.contains(k))
+        {
+            return ErrorOracleClassification {
+                tier: ErrorOracleTier::PassiveVerboseLeak,
+                family_key: "db_type_validator_leak",
+                risk_area: "info_leak",
+            };
+        }
+        if [
+            "stripe",
+            "apikey",
+            "api_key",
+            "missing required env",
+            "econnrefused",
+            "enotfound",
+        ]
+        .iter()
+        .any(|k| sig_lc.contains(k))
+        {
+            return ErrorOracleClassification {
+                tier: ErrorOracleTier::PassiveVerboseLeak,
+                family_key: "sdk_config_error_leak",
+                risk_area: "info_leak",
+            };
+        }
+        if [
+            "at object.",
+            "node_modules/",
+            "traceback (most recent call last)",
+            "passive stack hint",
+            "benign load-balancer",
+            "header variance",
+        ]
+        .iter()
+        .any(|k| sig_lc.contains(k))
+        {
+            return ErrorOracleClassification {
+                tier: ErrorOracleTier::PassiveVerboseLeak,
+                family_key: "runtime_stack_leak",
+                risk_area: "info_leak",
+            };
+        }
+    }
+
+    // 4. Ambiguous / unknown error oracle -> bias conservatively to ActiveSyntaxOracle (`R4`).
+    let risk_area = if sig_lc.contains("stack") || sig_lc.contains("exception") {
+        "business_logic"
+    } else {
+        "sqli"
+    };
+    ErrorOracleClassification {
+        tier: ErrorOracleTier::ActiveSyntaxOracle,
+        family_key: "generic_backend_oracle",
+        risk_area,
+    }
 }

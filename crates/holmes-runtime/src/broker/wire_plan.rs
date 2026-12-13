@@ -17,7 +17,8 @@ use uuid::Uuid;
 use super::browser_slots::build_slot_request_headers;
 use super::verifier::http_sequence::{
     extract_json_scalar_by_pointer, interpolate_sequence_vars, json_values_canonically_equal,
-    lookup_json_by_pointer, response_headers_contain, seed_run_scoped_random_vars,
+    lookup_json_by_pointer, register_extracted_step_var, response_headers_contain,
+    seed_run_scoped_random_vars,
 };
 use super::{
     AttributedWireIngestContext, HttpCohortOptions, HttpProbeRequest, HttpProbeResponse,
@@ -2763,14 +2764,15 @@ impl RuntimeBroker {
                     let expr = raw_expr.trim();
                     if let Some(sel) = expr.strip_prefix("html_csrf:") {
                         if let Some(tok) = extract_html_csrf_token(&full_body, sel) {
-                            extracted_json_vars
-                                .insert(var_name.clone(), serde_json::Value::String(tok.clone()));
-                            extracted_json_vars.insert(
-                                format!("step{idx}.{var_name}"),
-                                serde_json::Value::String(tok.clone()),
+                            register_extracted_step_var(
+                                &mut vars,
+                                &mut extracted_json_vars,
+                                idx,
+                                step.step_id.as_deref(),
+                                var_name,
+                                tok.clone(),
+                                serde_json::Value::String(tok),
                             );
-                            vars.insert(var_name.clone(), tok.clone());
-                            vars.insert(format!("step{idx}.{var_name}"), tok);
                         } else {
                             diffs.push(format!("step {idx}: html_csrf '{sel}' missing"));
                             break;
@@ -2779,28 +2781,30 @@ impl RuntimeBroker {
                         if let Some(hval) =
                             extract_header_value_case_insensitive(&resp.headers, hdr)
                         {
-                            extracted_json_vars
-                                .insert(var_name.clone(), serde_json::Value::String(hval.clone()));
-                            extracted_json_vars.insert(
-                                format!("step{idx}.{var_name}"),
-                                serde_json::Value::String(hval.clone()),
+                            register_extracted_step_var(
+                                &mut vars,
+                                &mut extracted_json_vars,
+                                idx,
+                                step.step_id.as_deref(),
+                                var_name,
+                                hval.clone(),
+                                serde_json::Value::String(hval),
                             );
-                            vars.insert(var_name.clone(), hval.clone());
-                            vars.insert(format!("step{idx}.{var_name}"), hval);
                         } else {
                             diffs.push(format!("step {idx}: response header '{hdr}' missing"));
                             break;
                         }
                     } else if let Some(ck) = expr.strip_prefix("cookie:") {
                         if let Some(cval) = extract_cookie_from_headers(&resp.headers, ck) {
-                            extracted_json_vars
-                                .insert(var_name.clone(), serde_json::Value::String(cval.clone()));
-                            extracted_json_vars.insert(
-                                format!("step{idx}.{var_name}"),
-                                serde_json::Value::String(cval.clone()),
+                            register_extracted_step_var(
+                                &mut vars,
+                                &mut extracted_json_vars,
+                                idx,
+                                step.step_id.as_deref(),
+                                var_name,
+                                cval.clone(),
+                                serde_json::Value::String(cval),
                             );
-                            vars.insert(var_name.clone(), cval.clone());
-                            vars.insert(format!("step{idx}.{var_name}"), cval);
                         } else {
                             diffs.push(format!("step {idx}: Set-Cookie '{ck}' missing"));
                             break;
@@ -2814,15 +2818,19 @@ impl RuntimeBroker {
                         Ok(jval) => {
                             for (var_name, raw_ptr) in json_ptrs {
                                 if let Some(raw_val) = lookup_json_by_pointer(&jval, raw_ptr) {
-                                    extracted_json_vars.insert(var_name.clone(), raw_val.clone());
-                                    extracted_json_vars
-                                        .insert(format!("step{idx}.{var_name}"), raw_val.clone());
                                     let scalar = extract_json_scalar_by_pointer(&jval, raw_ptr)
                                         .unwrap_or_else(|| {
                                             serde_json::to_string(raw_val).unwrap_or_default()
                                         });
-                                    vars.insert(var_name.clone(), scalar.clone());
-                                    vars.insert(format!("step{idx}.{var_name}"), scalar);
+                                    register_extracted_step_var(
+                                        &mut vars,
+                                        &mut extracted_json_vars,
+                                        idx,
+                                        step.step_id.as_deref(),
+                                        var_name,
+                                        scalar,
+                                        raw_val.clone(),
+                                    );
                                 } else {
                                     diffs.push(format!(
                                         "step {idx}: JSON pointer '{raw_ptr}' missing for extractor '{var_name}'"

@@ -461,13 +461,20 @@ pub fn build_worker_tactical_playbook_and_context_with_evolution_meta(
     .to_ascii_lowercase();
 
     let mut mounted_meta = Vec::new();
-    for (card_id, card_digest, card_content) in
-        holmes_kernel::select_playbooks_for_haystack_with_meta(
-            &evo.playbooks,
-            &hay,
-            max_mounted_playbooks,
-        )
-    {
+    let attempt_seq = state
+        .attempts_by_intent
+        .get(&intent.id)
+        .map_or(1, |v| v.len() + 1);
+    let seed_id = format!("{}:{attempt_seq}", intent.id);
+    let bandit_sel = holmes_kernel::select_playbooks_for_attempt_with_bandit(
+        &evo.playbooks,
+        &hay,
+        max_mounted_playbooks,
+        evo.bandit_snapshot.as_ref(),
+        &state.case_id,
+        &seed_id,
+    );
+    for (card_id, card_digest, card_content) in bandit_sel.mounted {
         mounted_meta.push((card_id, card_digest));
         blocks.push(card_content);
     }

@@ -1340,6 +1340,13 @@ impl GraphReactor {
                     consider(now_inst + Duration::from_millis(wait_ms));
                 }
             }
+            if let Some(due_ms) = self.broker.next_async_state_poll_due_ms() {
+                let wait_ms = due_ms
+                    .saturating_sub(now)
+                    .saturating_add(5)
+                    .clamp(25, 60_000);
+                consider(now_inst + Duration::from_millis(wait_ms));
+            }
         }
         earliest
     }

@@ -433,7 +433,16 @@ impl ToolExecutor {
                 match explicit_res {
                     Ok(spec) => Some(spec),
                     Err(explicit_err) => {
-                        if !explicit_err.contains("Rejected by Truth Gate #2")
+                        let is_hard_contract_rejection = explicit_err
+                            .contains("Rejected by Truth Gate #2")
+                            || explicit_err.contains("unbound template variable")
+                            || explicit_err.contains("unbound baseline variable")
+                            || explicit_err.contains("unclosed '{{'")
+                            || explicit_err.contains("empty '{{}}'")
+                            || explicit_err.contains("unfrozen graph placeholder")
+                            || explicit_err.contains("outside authorized Case Scope")
+                            || explicit_err.contains("does not match finding target");
+                        if !is_hard_contract_rejection
                             && let Some(synth) = auto_synthesize_verification_from_artifacts(
                                 store,
                                 &cur_state,

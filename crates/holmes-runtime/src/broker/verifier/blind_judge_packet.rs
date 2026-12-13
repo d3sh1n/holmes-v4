@@ -241,6 +241,7 @@ impl RuntimeBroker {
             VerificationSpec::CrashTrace { .. } => "crash_trace",
             VerificationSpec::HttpRace { .. } => "http_race",
             VerificationSpec::AsyncOob { .. } => "async_oob",
+            VerificationSpec::AsyncStatePoll { .. } => "async_state_poll",
         }
         .to_string();
 
@@ -677,6 +678,21 @@ pub(crate) fn extract_verification_needles(target_spec: &VerificationSpec) -> Ve
             push_clean(Some(token.as_str()));
             for n in extract_verification_needles(trigger_spec) {
                 push_clean(Some(n.as_str()));
+            }
+        }
+        VerificationSpec::AsyncStatePoll {
+            trigger_steps,
+            witness_steps,
+            negative_control_step,
+            ..
+        } => {
+            for step in trigger_steps
+                .iter()
+                .chain(witness_steps.iter())
+                .chain(negative_control_step.iter().map(AsRef::as_ref))
+            {
+                push_clean(step.expect_body_contains.as_deref());
+                push_clean(step.expect_header_contains.as_deref());
             }
         }
     }

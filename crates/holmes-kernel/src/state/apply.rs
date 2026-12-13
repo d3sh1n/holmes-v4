@@ -1542,7 +1542,7 @@ impl CaseState {
                         format!("finding curation cites unregistered artifact '{h}'"),
                     )?;
                 }
-                if let Some(ref spec) = patch.verification {
+                if !is_replay && let Some(ref spec) = patch.verification {
                     spec.validate()?;
                 }
                 let existing = self
@@ -1834,6 +1834,7 @@ impl CaseState {
                         }
                     }
                     if let Some(f) = self.findings.get_mut(&patch.finding_id) {
+                        let prev_class = f.class;
                         let prev_claim_hash = f.canonical_claim_hash();
                         let prev_ver = f.verification.clone();
                         if let Some(ref t) = patch.title {
@@ -1888,7 +1889,12 @@ impl CaseState {
                         {
                             f.verification = new_ver.clone();
                         }
-                        let claim_invalidated = f.canonical_claim_hash() != prev_claim_hash;
+                        let class_gate_invalidated =
+                            !crate::FindingClass::editorial_relabel_preserves_verification(
+                                prev_class, f.class,
+                            );
+                        let claim_invalidated =
+                            f.canonical_claim_hash() != prev_claim_hash || class_gate_invalidated;
                         if claim_invalidated && f.status == FindingStatus::Verified {
                             f.status = FindingStatus::Candidate;
                         }

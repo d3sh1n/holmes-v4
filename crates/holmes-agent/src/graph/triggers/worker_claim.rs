@@ -24,55 +24,7 @@ pub fn has_starved_claimable_intent(state: &CaseState, now_ms: u64) -> bool {
     })
 }
 
-fn contains_session_mutating_path(raw: &str) -> bool {
-    let lc = raw.to_ascii_lowercase();
-    const PATTERNS: &[&str] = &[
-        "/logout",
-        "/signout",
-        "/sign-out",
-        "/log-out",
-        "/reset-password",
-        "/change-password",
-        "/password",
-        "/token/revoke",
-        "/revoke",
-        "/mfa",
-        "/deactivate",
-    ];
-    for pat in PATTERNS {
-        let mut search_from = 0usize;
-        while let Some(rel_idx) = lc[search_from..].find(pat) {
-            let idx = search_from + rel_idx;
-            let after_idx = idx + pat.len();
-            let boundary_ok = lc[after_idx..]
-                .chars()
-                .next()
-                .is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_');
-            if boundary_ok {
-                return true;
-            }
-            search_from = idx + 1;
-        }
-    }
-    false
-}
-
-/// True when `intent.mutates_shared_session` is declared OR `intent.target` explicitly points at a
-/// session-invalidating / credential-mutating endpoint (`/logout`, `/signout`, `/password`,
-/// `/reset-password`, `/token/revoke`, `/revoke`, `/mfa`, `/deactivate`) requiring an exclusive
-/// origin `SessionMutationLease` (`v4.2`).
-///
-/// Note: Intentionally inspects `intent.mutates_shared_session` and `intent.target` (not free-form
-/// prose `title` / `description`) so broad origin-scoped recon or reset-token analysis intents
-/// mentioning `/logout` or `reset-password` in prose checklists do not inadvertently hold a
-/// whole-origin mutex.
-pub fn is_session_mutating_intent(intent: &Intent) -> bool {
-    intent.mutates_shared_session
-        || intent
-            .target
-            .as_deref()
-            .is_some_and(contains_session_mutating_path)
-}
+pub use holmes_kernel::is_session_mutating_intent;
 
 /// Resolve canonical web origin(s) touched by `intent` for `SessionMutationLease` mutual exclusion.
 pub fn extract_intent_lease_origins(state: &CaseState, intent: &Intent) -> BTreeSet<String> {
@@ -183,6 +135,22 @@ pub fn compute_voi_concurrency_caps(
     }
 }
 
+/// Bounded anti-starvation aging threshold (`10m`) after which a waiting session-mutating intent
+/// activates an origin drain barrier against non-emergency (`Band >= 2`) readers (`v4.5.1` `C4`).
+pub const SESSION_LEASE_MAX_STARVATION_MS: u64 = 600_000;
+
+fn shares_lease_origin(
+    state: &CaseState,
+    origins_a: &BTreeSet<String>,
+    origins_b: &BTreeSet<String>,
+) -> bool {
+    if origins_a.is_empty() || origins_b.is_empty() {
+        state.targets.len() <= 1
+    } else {
+        !origins_a.is_disjoint(origins_b)
+    }
+}
+
 fn passes_session_mutation_lease(
     state: &CaseState,
     candidate: &Intent,
@@ -195,21 +163,27 @@ fn passes_session_mutation_lease(
     let cand_mutates_session = is_session_mutating_intent(candidate);
     for other in active_inflight {
         let other_origins = extract_intent_lease_origins(state, other);
-        let shares_origin = if cand_origins.is_empty() || other_origins.is_empty() {
-            state.targets.len() <= 1
-        } else {
-            !cand_origins.is_disjoint(&other_origins)
-        };
-        if shares_origin && (cand_mutates_session || is_session_mutating_intent(other)) {
+        if shares_lease_origin(state, &cand_origins, &other_origins)
+            && (cand_mutates_session || is_session_mutating_intent(other))
+        {
             return false;
         }
     }
     true
 }
 
+struct PendingSessionWriterBarrier {
+    rank_idx: usize,
+    origins: BTreeSet<String>,
+    inflight_blocked: bool,
+    aged_starved: bool,
+}
+
 /// `E2 (WorkerIntentClaim)`: selects best claimable `(Intent, revision)` for an idle worker,
-/// enforcing work-conserving Valve 4 (`DeepStrike <= ceil(max_workers / 2)` when non-`DeepStrike`
-/// work is waiting, else up to full `max_workers`) and `SessionMutationLease`.
+/// enforcing:
+/// - work-conserving Valve 4 (`DeepStrike <= ceil(max_workers / 2)` when Recon is waiting, else `max_workers`),
+/// - `Verify` lane cap (`<= 1` concurrent fast-verify when Band 0..=3 `Recon | ExploitAndChain` is waiting, `v4.5.1` `C3`),
+/// - `SessionMutationLease` with Two-Clause Writer-Preference Origin Drain Barrier (`Rank-Head || Bounded-Aging`, `v4.5.1` `C4`).
 pub fn evaluate_e2_worker_intent_claim(
     state: &CaseState,
     worker_id: &str,
@@ -229,11 +203,55 @@ pub fn evaluate_e2_worker_intent_claim(
                 && i.lease_expires_at_ms.is_none_or(|exp| exp > now_ms)
         })
         .collect();
-    let lease_eligible: Vec<&Intent> = state
-        .next_claimable_intents(worker_id, now_ms, 32)
-        .into_iter()
-        .filter(|c| passes_session_mutation_lease(state, c, &active_inflight))
+    let ranked = state.next_claimable_intents(worker_id, now_ms, 32);
+
+    // Collect session-mutating reservations (`C4`):
+    // - `inflight_blocked`: currently waiting for same-origin `active_inflight` to drain (`Rank-Head` barrier);
+    // - `aged_starved`: waited `>= SESSION_LEASE_MAX_STARVATION_MS` (`Bounded-Aging` barrier, held both
+    //   during drain AND at `active_inflight == 0` handoff so `Band >= 2` readers cannot steal the drained slot).
+    let pending_writers: Vec<PendingSessionWriterBarrier> = ranked
+        .iter()
+        .enumerate()
+        .filter_map(|(rank_idx, cand)| {
+            if !is_session_mutating_intent(cand) {
+                return None;
+            }
+            let inflight_blocked = !passes_session_mutation_lease(state, cand, &active_inflight);
+            let aged_starved = now_ms > 0
+                && cand.attempt_count == 0
+                && state.intent_wait_age_ms(cand, now_ms) >= SESSION_LEASE_MAX_STARVATION_MS;
+            (inflight_blocked || aged_starved).then(|| PendingSessionWriterBarrier {
+                rank_idx,
+                origins: extract_intent_lease_origins(state, cand),
+                inflight_blocked,
+                aged_starved,
+            })
+        })
         .collect();
+
+    let lease_eligible: Vec<&Intent> = ranked
+        .into_iter()
+        .enumerate()
+        .filter_map(|(cand_rank, c)| {
+            if !passes_session_mutation_lease(state, c, &active_inflight) {
+                return None;
+            }
+            if !pending_writers.is_empty() && !is_session_mutating_intent(c) {
+                let cand_origins = extract_intent_lease_origins(state, c);
+                let cand_band = state.intent_priority_band(c);
+                let blocked_by_drain = pending_writers.iter().any(|w| {
+                    shares_lease_origin(state, &cand_origins, &w.origins)
+                        && ((w.inflight_blocked && w.rank_idx < cand_rank)
+                            || (w.aged_starved && cand_band >= 2))
+                });
+                if blocked_by_drain {
+                    return None;
+                }
+            }
+            Some(c)
+        })
+        .collect();
+
     let voi_caps = compute_voi_concurrency_caps(state, &lease_eligible);
     let inflight_strikes = active_inflight
         .iter()
@@ -245,10 +263,19 @@ pub fn evaluate_e2_worker_intent_claim(
             classify_intent_concurrency_lane(i.kind) == TacticalConcurrencyLane::ExploitAndChain
         })
         .count();
+    let inflight_verifies = active_inflight
+        .iter()
+        .filter(|i| classify_intent_concurrency_lane(i.kind) == TacticalConcurrencyLane::Verify)
+        .count();
+    let has_core_work_waiting = lease_eligible.iter().any(|c| {
+        classify_intent_concurrency_lane(c.kind) != TacticalConcurrencyLane::Verify
+            && state.intent_priority_band(c) <= 3
+    });
     let candidates: Vec<&Intent> = lease_eligible
         .into_iter()
         .filter(|c| match classify_intent_concurrency_lane(c.kind) {
-            TacticalConcurrencyLane::Recon | TacticalConcurrencyLane::Verify => true,
+            TacticalConcurrencyLane::Recon => true,
+            TacticalConcurrencyLane::Verify => !has_core_work_waiting || inflight_verifies < 1,
             TacticalConcurrencyLane::ExploitAndChain => {
                 inflight_exploit_and_chain < voi_caps.exploit_and_chain_cap
                     && (c.kind != IntentKind::DeepStrike

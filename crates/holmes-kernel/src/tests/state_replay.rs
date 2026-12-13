@@ -1804,6 +1804,7 @@ fn issue_88_kernel_http_sequence_validation_needs_repair_folding_and_legacy_even
 
     // 1. HttpSequence step bounds (2..=4) + {{var}} template URL handling.
     let step = |method: &str, url: &str| HttpSequenceStep {
+        step_id: None,
         method: method.into(),
         url: url.into(),
         auth_profile: Some("user_a".into()),

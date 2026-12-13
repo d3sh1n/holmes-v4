@@ -157,6 +157,14 @@ impl GuardBuilder {
     }
 
     fn push_credential(&mut self, raw: &str) {
+        self.push_credential_with_category(raw, "credential");
+    }
+
+    fn push_vault_credential(&mut self, raw: &str) {
+        self.push_credential_with_category(raw, "vault_credential");
+    }
+
+    fn push_credential_with_category(&mut self, raw: &str, category: &'static str) {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return;
@@ -213,7 +221,7 @@ impl GuardBuilder {
             {
                 continue;
             }
-            self.terms.push((candidate.to_string(), "credential"));
+            self.terms.push((candidate.to_string(), category));
         }
     }
 
@@ -418,7 +426,7 @@ impl IntelGuard {
                     &parsed_val,
                     INTEL_GUARD_MIN_SECRET_BYTES,
                 ) {
-                    out.push_credential(&lit);
+                    out.push_vault_credential(&lit);
                 }
                 if let Value::Array(profiles) = &parsed_val {
                     for profile in profiles {
@@ -438,7 +446,7 @@ impl IntelGuard {
                                 && !text.contains("<redacted>")
                                 && !text.contains("...")
                             {
-                                out.push_credential(text);
+                                out.push_vault_credential(text);
                             }
                         }
                     }
@@ -476,13 +484,11 @@ impl IntelGuard {
         let names = [folded[0].as_str(), folded[1].as_str()];
         let secrets = [value, decoded.as_str()];
         for (term, category) in &self.terms {
-            let haystacks = if *category == "credential" {
-                &secrets
-            } else {
-                &names
-            };
+            let is_cred = matches!(*category, "credential" | "vault_credential");
+            let haystacks = if is_cred { &secrets } else { &names };
             if haystacks.iter().any(|h| h.contains(term.as_str())) {
-                return Some(refusal(field, category));
+                let label = if is_cred { "credential" } else { *category };
+                return Some(refusal(field, label));
             }
         }
         for text in [&decoded, value] {
@@ -506,13 +512,34 @@ impl IntelGuard {
     /// tokens/cookies), comparing exact, case-insensitive, percent-decoded, and separator-folded
     /// forms so DNS label queries can target in-scope domains while never exfiltrating secrets (`#94` Item 2).
     pub fn credential_violation(&self, field: &str, value: &str) -> Option<String> {
+        self.credential_violation_filtered(field, value, false)
+    }
+
+    /// Scan `value` strictly for opaque Operator Vault credentials (`vault/auth_profiles.json`),
+    /// allowing untainted in-scope browser sessions to test self-harvested target tokens against
+    /// authorized in-scope origins (`WS1.2`).
+    pub fn vault_credential_violation(&self, field: &str, value: &str) -> Option<String> {
+        self.credential_violation_filtered(field, value, true)
+    }
+
+    fn credential_violation_filtered(
+        &self,
+        field: &str,
+        value: &str,
+        vault_only: bool,
+    ) -> Option<String> {
         let decoded = percent_decoded(value);
         let val_lc = value.to_ascii_lowercase();
         let dec_lc = decoded.to_ascii_lowercase();
         let canon_val = canonical_name(value);
         let canon_dec = canonical_name(&decoded);
         for (term, category) in &self.terms {
-            if *category != "credential" {
+            let matches_cat = if vault_only {
+                *category == "vault_credential"
+            } else {
+                matches!(*category, "credential" | "vault_credential")
+            };
+            if !matches_cat {
                 continue;
             }
             let term_lc = term.to_ascii_lowercase();
@@ -524,7 +551,7 @@ impl IntelGuard {
                 || (term_canon.len() >= INTEL_GUARD_MIN_SECRET_BYTES
                     && (canon_val.contains(&term_canon) || canon_dec.contains(&term_canon)))
             {
-                return Some(refusal(field, category));
+                return Some(refusal(field, "credential"));
             }
         }
         None
@@ -1007,6 +1034,22 @@ impl RuntimeBroker {
         let guard = self.intel_guard(state);
         for (field, value) in fields {
             if let Some(reason) = guard.credential_violation(field, value) {
+                return Err(reason);
+            }
+        }
+        Ok(())
+    }
+
+    /// Scan untainted in-scope browser inputs strictly for raw opaque Operator Vault credentials
+    /// (`WS1.2` trust-boundary convergence; `EgressProxy` enforces out-of-scope egress blocking).
+    pub fn intel_guard_vault_only_check(
+        &self,
+        state: &CaseState,
+        fields: &[(&str, &str)],
+    ) -> std::result::Result<(), String> {
+        let guard = self.intel_guard(state);
+        for (field, value) in fields {
+            if let Some(reason) = guard.vault_credential_violation(field, value) {
                 return Err(reason);
             }
         }

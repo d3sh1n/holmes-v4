@@ -710,6 +710,25 @@ impl GraphReactor {
                 self.flush_cursors_async();
             }
         }
+        if state.operational_state == CaseOperationalState::Active && !is_quiescent_operator_review
+        {
+            let due_polls = self.broker.due_async_state_poll_finding_ids(now_ms());
+            if !due_polls.is_empty() {
+                let mut dispatched_poll = false;
+                for (fid, sh) in due_polls {
+                    if self.inflight.active_verifiers.len() >= MAX_CONCURRENT_VERIFIERS {
+                        break;
+                    }
+                    if !self.inflight.active_verifiers.contains(&fid) {
+                        self.spawn_verifier_for_key(fid, Some(sh), "E3:async_poll", state.revision);
+                        dispatched_poll = true;
+                    }
+                }
+                if dispatched_poll {
+                    self.flush_cursors_async();
+                }
+            }
+        }
         if !is_quiescent_operator_review {
             let cur_ms = now_ms();
             let prev_retry_len = self.cursors.verifier_retry_not_before_ms.len();

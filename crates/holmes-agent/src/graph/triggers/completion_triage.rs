@@ -27,29 +27,6 @@ fn stable_hex_hash(input: &str, hex_len: usize) -> String {
     full[..hex_len.min(full.len())].to_string()
 }
 
-fn infer_oracle_risk_area(sig_lc: &str) -> &'static str {
-    if [
-        "sql",
-        "syntax",
-        "mysql",
-        "postgres",
-        "sqlite",
-        "ora-",
-        "odbc",
-        "jdbc",
-        "prisma",
-        "sequelize",
-        "hibernate",
-    ]
-    .iter()
-    .any(|kw| sig_lc.contains(kw))
-    {
-        "sqli"
-    } else {
-        "info_leak"
-    }
-}
-
 fn extract_lead_origin_and_module(surface_key: &str) -> (Option<String>, String) {
     let origin = holmes_kernel::extract_target_web_origins(surface_key)
         .into_iter()
@@ -140,7 +117,9 @@ pub(crate) fn infer_lead_risk_area(lead: &holmes_kernel::AnomalyLead) -> &'stati
         AnomalyLeadKind::StateTransitionAnomaly | AnomalyLeadKind::HypothesisDriven => {
             "business_logic"
         }
-        AnomalyLeadKind::ErrorOracleFastVerify => "sqli",
+        AnomalyLeadKind::ErrorOracleFastVerify => {
+            holmes_kernel::classify_error_oracle(&lead.summary, Some(&lead.surface_key)).risk_area
+        }
     }
 }
 
@@ -169,7 +148,7 @@ pub fn plan_post_worker_anomaly_triage(
         })
         .unwrap_or_default();
 
-    // 1. Error-Oracle 1-Step Fast Verify (`IntentKind::Verify`).
+    // 1. Error-Oracle 1-Step Fast Verify (`IntentKind::Verify`, `v4.5.1` `C3` & `R4` two-tier stratification).
     if let Some(fp) = footprint {
         for eo in &fp.error_oracles {
             let sig_lc = eo.matched_signature.trim().to_ascii_lowercase();
@@ -183,13 +162,40 @@ pub fn plan_post_worker_anomaly_triage(
                         .next()
                 })
                 .unwrap_or_else(|| eo.surface_key.trim().to_string());
+            let oracle_cls =
+                holmes_kernel::classify_error_oracle(&eo.matched_signature, Some(&eo.url));
+            let is_passive_leak =
+                oracle_cls.tier == holmes_kernel::ErrorOracleTier::PassiveVerboseLeak;
             let already_filed = state.findings.values().any(|f| {
-                f.status != FindingStatus::Rejected
-                    && (f.artifact_hashes.contains(&eo.artifact_hash)
-                        || ((holmes_kernel::extract_finding_origins(f).contains(&origin)
-                            || f.target.contains(&origin))
-                            && (f.title.to_ascii_lowercase().contains(&sig_lc)
-                                || f.summary.to_ascii_lowercase().contains(&sig_lc))))
+                if f.status == FindingStatus::Rejected {
+                    return false;
+                }
+                if f.artifact_hashes.contains(&eo.artifact_hash) {
+                    return true;
+                }
+                let shares_origin = holmes_kernel::extract_finding_origins(f).contains(&origin)
+                    || f.target.contains(&origin);
+                if !shares_origin {
+                    return false;
+                }
+                if f.title.to_ascii_lowercase().contains(&sig_lc)
+                    || f.summary.to_ascii_lowercase().contains(&sig_lc)
+                {
+                    return true;
+                }
+                is_passive_leak
+                    && matches!(
+                        f.class,
+                        holmes_kernel::FindingClass::SensitiveDataExposure
+                            | holmes_kernel::FindingClass::CloudInfraMisconfig
+                            | holmes_kernel::FindingClass::WebApi
+                    )
+                    && holmes_kernel::classify_error_oracle(
+                        &format!("{} {}", f.title, f.summary),
+                        None,
+                    )
+                    .family_key
+                        == oracle_cls.family_key
             });
             if already_filed {
                 continue;
@@ -199,12 +205,18 @@ pub fn plan_post_worker_anomaly_triage(
                     && matches!(i.status, IntentStatus::Open | IntentStatus::Claimed)
                     && i.target.as_deref().is_some_and(|t| t.contains(&origin))
                     && (i.title.to_ascii_lowercase().contains(&sig_lc)
-                        || i.description.to_ascii_lowercase().contains(&sig_lc))
+                        || i.description.to_ascii_lowercase().contains(&sig_lc)
+                        || (is_passive_leak && i.description.contains(oracle_cls.family_key)))
             });
             if active_verify_exists {
                 continue;
             }
-            let hash12 = stable_hex_hash(&format!("oracle:{origin}:{sig_lc}"), 12);
+            let hash_seed = if is_passive_leak {
+                format!("oracle-passive:{origin}:{}", oracle_cls.family_key)
+            } else {
+                format!("oracle:{origin}:{sig_lc}")
+            };
+            let hash12 = stable_hex_hash(&hash_seed, 12);
             let verify_id = non_squatted_system1_id(state, format!("int-oracle-verify-{hash12}"));
             if state.intents.contains_key(&verify_id)
                 || !planned_intent_ids.insert(verify_id.clone())
@@ -226,22 +238,33 @@ pub fn plan_post_worker_anomaly_triage(
             );
             let description = clip_utf8_bytes(
                 &format!(
-                    "0-Token WireFootprintExtractor detected backend error oracle `{}` (HTTP {}, role=`{}`, artifact `{}`) on `{} {}`. Confirm deterministic 1-step reproduction (vs baseline control), file via `propose_finding`, and settle via `complete_intent`.",
-                    eo.matched_signature, eo.status, eo.role, eo.artifact_hash, eo.method, eo.url
+                    "0-Token WireFootprintExtractor detected backend error oracle `{}` [family=`{}`] (HTTP {}, role=`{}`, artifact `{}`) on `{} {}`. Confirm deterministic 1-step reproduction (vs baseline control), file via `propose_finding`, and settle via `complete_intent`.",
+                    eo.matched_signature,
+                    oracle_cls.family_key,
+                    eo.status,
+                    eo.role,
+                    eo.artifact_hash,
+                    eo.method,
+                    eo.url
                 ),
                 480,
             );
+            let (prio, esc_tier, tac_phase) = if is_passive_leak {
+                (96, 0, holmes_kernel::TacticalPhase::Phase3PerimeterHygiene)
+            } else {
+                (152, 2, holmes_kernel::TacticalPhase::Phase2CoreImpact)
+            };
             plan.intents_to_upsert.push(Intent {
                 id: verify_id,
                 title,
                 description,
                 kind: IntentKind::Verify,
                 target: Some(clip_utf8_bytes(&eo.url, 250)),
-                priority: 205,
+                priority: prio,
                 status: IntentStatus::Open,
-                escalation_tier: 2,
-                risk_area: Some(infer_oracle_risk_area(&sig_lc).into()),
-                tactical_phase: holmes_kernel::TacticalPhase::Phase2CoreImpact,
+                escalation_tier: esc_tier,
+                risk_area: Some(oracle_cls.risk_area.into()),
+                tactical_phase: tac_phase,
                 surface_profile: holmes_kernel::SurfaceProfile::HttpCore,
                 evidence_artifact_hashes: ev_hashes,
                 setup_chain: fallback_setup_chain.clone(),
@@ -395,7 +418,48 @@ pub fn plan_post_worker_anomaly_triage(
         }
 
         if lead.kind == holmes_kernel::AnomalyLeadKind::ErrorOracleFastVerify {
-            let hash12 = stable_hex_hash(lead.surface_key.trim(), 12);
+            let lead_origin = holmes_kernel::extract_target_web_origins(&lead.surface_key)
+                .into_iter()
+                .next()
+                .or_else(|| holmes_kernel::normalize_web_origin_url(&lead.surface_key))
+                .unwrap_or_else(|| lead.surface_key.trim().to_string());
+            let oracle_cls = holmes_kernel::classify_error_oracle(
+                &format!("{} {}", lead.summary, lead.root_cause_prefix),
+                Some(&lead.surface_key),
+            );
+            let is_passive_leak =
+                oracle_cls.tier == holmes_kernel::ErrorOracleTier::PassiveVerboseLeak;
+            if is_passive_leak {
+                let family_already_covered = state.findings.values().any(|f| {
+                    f.status != FindingStatus::Rejected
+                        && (holmes_kernel::extract_finding_origins(f).contains(&lead_origin)
+                            || f.target.contains(&lead_origin))
+                        && matches!(
+                            f.class,
+                            holmes_kernel::FindingClass::SensitiveDataExposure
+                                | holmes_kernel::FindingClass::CloudInfraMisconfig
+                                | holmes_kernel::FindingClass::WebApi
+                        )
+                        && holmes_kernel::classify_error_oracle(
+                            &format!("{} {}", f.title, f.summary),
+                            None,
+                        )
+                        .family_key
+                            == oracle_cls.family_key
+                });
+                if family_already_covered {
+                    let mut resolved = lead.clone();
+                    resolved.resolved = true;
+                    plan.resolved_leads.push(resolved);
+                    continue;
+                }
+            }
+            let hash_seed = if is_passive_leak {
+                format!("oracle-passive:{lead_origin}:{}", oracle_cls.family_key)
+            } else {
+                lead.surface_key.trim().to_string()
+            };
+            let hash12 = stable_hex_hash(&hash_seed, 12);
             let verify_id = non_squatted_system1_id(state, format!("int-oracle-verify-{hash12}"));
             if let Some(ex_int) = state.intents.get(&verify_id) {
                 match ex_int.status {
@@ -452,6 +516,16 @@ pub fn plan_post_worker_anomaly_triage(
                 } else {
                     fallback_setup_chain.clone()
                 };
+                let (prio, esc_tier, tac_phase) = if is_passive_leak {
+                    (96, 0, holmes_kernel::TacticalPhase::Phase3PerimeterHygiene)
+                } else {
+                    (152, 2, holmes_kernel::TacticalPhase::Phase2CoreImpact)
+                };
+                let risk_area = lead
+                    .risk_area
+                    .clone()
+                    .filter(|r| !r.trim().is_empty())
+                    .unwrap_or_else(|| oracle_cls.risk_area.to_string());
                 plan.intents_to_upsert.push(Intent {
                     id: verify_id.clone(),
                     title: clip_utf8_bytes(
@@ -460,7 +534,8 @@ pub fn plan_post_worker_anomaly_triage(
                     ),
                     description: clip_utf8_bytes(
                         &format!(
-                            "Error-oracle fast verification on `{}`: {}. Confirm 1-step reproduction, file via `propose_finding`, and close via `complete_intent`.",
+                            "Error-oracle fast verification [family=`{}`] on `{}`: {}. Confirm 1-step reproduction, file via `propose_finding`, and close via `complete_intent`.",
+                            oracle_cls.family_key,
                             lead.surface_key,
                             if lead.summary.trim().is_empty() {
                                 "backend error signature observed"
@@ -472,11 +547,11 @@ pub fn plan_post_worker_anomaly_triage(
                     ),
                     kind: IntentKind::Verify,
                     target: extract_concrete_target_from_surface_key(state, &lead.surface_key),
-                    priority: 205,
+                    priority: prio,
                     status: IntentStatus::Open,
-                    escalation_tier: 2,
-                    risk_area: Some("sqli".into()),
-                    tactical_phase: holmes_kernel::TacticalPhase::Phase2CoreImpact,
+                    escalation_tier: esc_tier,
+                    risk_area: Some(risk_area),
+                    tactical_phase: tac_phase,
                     surface_profile: lead.suggested_profile,
                     evidence_artifact_hashes: ev_hashes,
                     setup_chain,

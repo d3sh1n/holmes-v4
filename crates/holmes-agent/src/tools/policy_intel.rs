@@ -308,8 +308,16 @@ impl ToolExecutor {
                     class: None,
                     limit: args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize,
                 };
+                let telem_sum = holmes_kernel::PlatformEvolutionStore::discover_for_case_dir(
+                    self.broker.store().directory(),
+                )
+                .and_then(|evo| {
+                    holmes_kernel::ExperienceTelemetryStore::new(evo.directory())
+                        .summarize_experience_telemetry()
+                        .ok()
+                });
                 let mut res = MindPalaceStore::new(dir)
-                    .search_for_case(&state.case_id, &query)
+                    .search_for_case_with_telemetry(&state.case_id, &query, telem_sum.as_ref())
                     .map_err(|e| e.to_string())?;
                 if state.policy.isolate_case_scope {
                     res.hits.retain(|hit| {

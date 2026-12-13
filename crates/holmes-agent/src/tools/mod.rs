@@ -649,6 +649,38 @@ impl ToolExecutor {
 
             "manage_scope_ban" => self.execute_manage_scope_ban(ctx, args).await,
 
+            "code_graph_query" => {
+                let req: holmes_runtime::CodeGraphQueryRequest =
+                    serde_json::from_value(args)
+                        .map_err(|e| format!("invalid `code_graph_query` arguments: {e}"))?;
+                let val = self
+                    .broker
+                    .query_code_graph(
+                        ctx.actor,
+                        &ctx.actor_id,
+                        ctx.active_intent_id.clone(),
+                        req,
+                    )
+                    .map_err(|e| e.to_string())?;
+                Ok((val, None))
+            }
+
+            "manage_fuzz_campaign" => {
+                let req: holmes_runtime::FuzzCampaignRequest = serde_json::from_value(args)
+                    .map_err(|e| format!("invalid `manage_fuzz_campaign` arguments: {e}"))?;
+                let val = self
+                    .broker
+                    .manage_fuzz_campaign(
+                        ctx.actor,
+                        &ctx.actor_id,
+                        ctx.active_intent_id.clone(),
+                        req,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok((val, None))
+            }
+
             other => Err(format!("unknown tool '{other}'")),
         }
     }
@@ -664,6 +696,7 @@ pub(crate) fn is_exec_gated_tool_name(tool_name: &str) -> bool {
             | "nominate_global_operator"
             | "browser_open_real"
             | "browser_attach"
+            | "manage_fuzz_campaign"
     ) {
         return true;
     }

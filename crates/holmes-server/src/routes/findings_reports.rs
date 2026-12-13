@@ -488,6 +488,19 @@ fn distill_desensitized_verification_hint(
                 distill_desensitized_verification_hint(trigger_spec, case_state, finding_target);
             format!("async_oob (min_hits={min_hits}; trigger={inner}; token omitted)")
         }
+        holmes_kernel::VerificationSpec::AsyncStatePoll {
+            trigger_steps,
+            witness_steps,
+            poll_intervals_secs,
+            ..
+        } => {
+            format!(
+                "async_state_poll (triggers={}, witnesses={}, polls={}; credentials & bodies omitted)",
+                trigger_steps.len(),
+                witness_steps.len(),
+                poll_intervals_secs.len()
+            )
+        }
     }
 }
 

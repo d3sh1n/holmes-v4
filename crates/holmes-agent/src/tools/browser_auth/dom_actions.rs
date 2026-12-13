@@ -75,47 +75,6 @@ impl ToolExecutor {
             return Err(reason);
         }
 
-        // `#90` IntelGuard Synergy: scan EVERY input parameter (`url`, `selector`, `value`/`text`,
-        // `js`/`expression`/`script`, `headers`, `body`, `cookies`, `find`/`replace_with`) for
-        // Case vault secrets / harvested tokens BEFORE touching CDP!
-        if ctx.actor != ActorRole::Operator {
-            let mut pairs_owned = Vec::new();
-            collect_browser_intel_guard_fields(&args, &mut pairs_owned);
-            let field_refs: Vec<(&str, &str)> = pairs_owned
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str()))
-                .collect();
-            if !field_refs.is_empty()
-                && let Err(leak_err) = self.broker.intel_guard_dns_check(&state, &field_refs)
-            {
-                let msg = format!("IntelGuard blocked `{tool_name}`: {leak_err}");
-                let _ = self.broker.record_execution_attributed(ExecutionRecord {
-                    id: exec_id,
-                    actor: ctx.actor,
-                    actor_id: ctx.actor_id.clone(),
-                    tool: tool_name.to_string(),
-                    target: args
-                        .get("url")
-                        .or_else(|| args.get("start_url"))
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned),
-                    args_preview: "[redacted by IntelGuard]".into(),
-                    status: ExecutionStatus::Denied,
-                    exit_code: None,
-                    artifact_hashes: BTreeSet::new(),
-                    started_at_ms: started,
-                    finished_at_ms: Some(now_ms()),
-                    intent_id: ctx.active_intent_id.clone(),
-                    error: Some(msg.clone()),
-                    endpoint: None,
-                    intel_usage: None,
-                    denial_kind: None,
-                    attempt_id: None,
-                });
-                return Err(msg);
-            }
-        }
-
         // Resolve per-actor isolated slot ownership (`worker-N` / `worker-N-b` vs `lead` / `operator`).
         let resolve_slot =
             |raw: Option<&str>, default_alias: &str| -> std::result::Result<String, String> {
@@ -150,6 +109,164 @@ impl ToolExecutor {
             };
 
         let eff_slot = resolve_slot(args.get("slot").and_then(Value::as_str), "a")?;
+
+        // `#90` & `WS1.2` Trust-Boundary IntelGuard:
+        // - When the actor/intent is tainted by external OSINT (`web_intel_exec_gate_active_for`),
+        //   OR the destination/active browser tab is NOT an authorized in-scope network target,
+        //   OR any argument references an out-of-scope URL literal, run full `intel_guard_dns_check`
+        //   (blocking both Vault secrets and wire-harvested tokens BEFORE CDP).
+        // - When an untainted actor interacts strictly with an authorized in-scope target page
+        //   with zero out-of-scope URL literals, check strictly raw opaque Operator Vault secrets
+        //   (`intel_guard_vault_only_check`) so self-harvested target session tokens can be tested
+        //   against the in-scope frontend itself while `EgressProxy` enforces socket-level scope!
+        if ctx.actor != ActorRole::Operator {
+            let mut pairs_owned = Vec::new();
+            collect_browser_intel_guard_fields(&args, &mut pairs_owned);
+            let field_refs: Vec<(&str, &str)> = pairs_owned
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            if !field_refs.is_empty() {
+                let is_intel_tainted = state.web_intel_exec_gate_active_for(
+                    ctx.actor,
+                    &ctx.actor_id,
+                    ctx.active_intent_id.as_deref(),
+                );
+                let url_is_in_authorized_scope = |raw_u: &str| -> bool {
+                    if state.targets.is_empty() {
+                        return false;
+                    }
+                    let Ok(parsed) = url::Url::parse(raw_u.trim()) else {
+                        return false;
+                    };
+                    if !matches!(parsed.scheme(), "http" | "https") {
+                        return false;
+                    }
+                    let Some(h) = parsed.host_str() else {
+                        return false;
+                    };
+                    let h_clean = h.trim_start_matches('[').trim_end_matches(']');
+                    state.is_network_in_scope(h_clean, parsed.port_or_known_default())
+                };
+                let arg_contains_out_of_scope_url = |val: &str| -> bool {
+                    for scheme in ["http://", "https://", "ws://", "wss://"] {
+                        let mut rest = val;
+                        while let Some(pos) = rest.find(scheme) {
+                            let sub = &rest[pos..];
+                            let end = sub
+                                .find(|c: char| {
+                                    c.is_whitespace()
+                                        || matches!(c, '"' | '\'' | '`' | ')' | '>' | ']' | '}')
+                                })
+                                .unwrap_or(sub.len());
+                            let candidate = &sub[..end];
+                            let Ok(parsed) = url::Url::parse(candidate) else {
+                                return true;
+                            };
+                            let Some(h) = parsed.host_str() else {
+                                return true;
+                            };
+                            let h_clean = h.trim_start_matches('[').trim_end_matches(']');
+                            if state.targets.is_empty()
+                                || !state
+                                    .is_network_in_scope(h_clean, parsed.port_or_known_default())
+                            {
+                                return true;
+                            }
+                            rest = &sub[end..];
+                        }
+                    }
+                    for quote_proto in ["\"//", "'//", "`//"] {
+                        let mut rest = val;
+                        while let Some(pos) = rest.find(quote_proto) {
+                            let sub = &rest[pos + 1..];
+                            let end = sub
+                                .find(|c: char| {
+                                    c.is_whitespace()
+                                        || matches!(c, '"' | '\'' | '`' | ')' | '>' | ']' | '}')
+                                })
+                                .unwrap_or(sub.len());
+                            let candidate = format!("https:{}", &sub[..end]);
+                            let Ok(parsed) = url::Url::parse(&candidate) else {
+                                return true;
+                            };
+                            let Some(h) = parsed.host_str() else {
+                                return true;
+                            };
+                            let h_clean = h.trim_start_matches('[').trim_end_matches(']');
+                            if state.targets.is_empty()
+                                || !state
+                                    .is_network_in_scope(h_clean, parsed.port_or_known_default())
+                            {
+                                return true;
+                            }
+                            rest = &sub[end..];
+                        }
+                    }
+                    false
+                };
+
+                let explicit_dest = args
+                    .get("url")
+                    .or_else(|| args.get("start_url"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "about:blank");
+                let dest_is_strictly_in_scope = match explicit_dest {
+                    Some(u) => url_is_in_authorized_scope(u),
+                    None => {
+                        if let Some(slot) = self.broker.browser_manager().get_slot(&eff_slot).await
+                        {
+                            let cur_u = slot.summary().await.url;
+                            url_is_in_authorized_scope(&cur_u)
+                        } else {
+                            false
+                        }
+                    }
+                };
+                let any_out_of_scope_literal = field_refs
+                    .iter()
+                    .any(|(_, v)| arg_contains_out_of_scope_url(v));
+
+                let guard_res = if !is_intel_tainted
+                    && dest_is_strictly_in_scope
+                    && !any_out_of_scope_literal
+                {
+                    self.broker
+                        .intel_guard_vault_only_check(&state, &field_refs)
+                } else {
+                    self.broker.intel_guard_dns_check(&state, &field_refs)
+                };
+
+                if let Err(leak_err) = guard_res {
+                    let msg = format!("IntelGuard blocked `{tool_name}`: {leak_err}");
+                    let _ = self.broker.record_execution_attributed(ExecutionRecord {
+                        id: exec_id,
+                        actor: ctx.actor,
+                        actor_id: ctx.actor_id.clone(),
+                        tool: tool_name.to_string(),
+                        target: args
+                            .get("url")
+                            .or_else(|| args.get("start_url"))
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned),
+                        args_preview: "[redacted by IntelGuard]".into(),
+                        status: ExecutionStatus::Denied,
+                        exit_code: None,
+                        artifact_hashes: BTreeSet::new(),
+                        started_at_ms: started,
+                        finished_at_ms: Some(now_ms()),
+                        intent_id: ctx.active_intent_id.clone(),
+                        error: Some(msg.clone()),
+                        endpoint: None,
+                        intel_usage: None,
+                        denial_kind: None,
+                        attempt_id: None,
+                    });
+                    return Err(msg);
+                }
+            }
+        }
 
         // Pre-validate `url` / `start_url` against Zero-Trust Navigation (`v4.2.2` `P4.2`), Case Scope,
         // operator bans, and DNS SSRF BEFORE touching CDP!

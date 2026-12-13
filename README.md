@@ -1,6 +1,6 @@
 # Holmes v4 — AI-Native 安全研究与资产评估平台
 
-Holmes v4（架构版本 `v4.5`）是一个面向授权 SRC 评估、企业应用安全测试、灰盒/白盒代码审计与靶场消融验证的单二进制安全研究平台。系统由 **Rust 四层确定性内核**、**一等 `Attempt` / `EvidenceLink` 证据图**、**声明式 `WirePlanSpec` 线缆工作流引擎**、**事件驱动 `GraphReactor` 多智能体编排器**、**持久化因果异步 OOB 守护进程**、**内置 Zero-Keyring 原生 Rust CDP 隔离浏览器逆向引擎** 以及 **内嵌 React 19 / TypeScript 三维指挥舱控制台** 组成。
+Holmes v4（架构版本 `v4.6`）是一个面向授权 SRC 评估、企业应用安全测试、灰盒/白盒代码审计与靶场消融验证的单二进制安全研究平台。系统由 **Rust 四层确定性内核**、**一等 `Attempt` / `EvidenceLink` 证据图**、**声明式 `WirePlanSpec` 线缆工作流与原生 RFC 9113 `H2SinglePacket` / `AsyncStatePoll` 引擎**、**事件驱动 `GraphReactor` 多智能体编排器**、**实证双重稳健 LCB Bandit 自演进闭环**、**按需白盒代码图谱切片与异步覆盖率引导 Fuzzing 引擎**、**内置 Zero-Keyring 原生 Rust CDP 隔离浏览器逆向引擎** 以及 **内嵌 React 19 / TypeScript 三维指挥舱控制台** 组成。
 
 ## 工程架构文档导航
 
@@ -11,7 +11,7 @@ Holmes v4（架构版本 `v4.5`）是一个面向授权 SRC 评估、企业应�
 | **[多智能体、浏览器与指挥舱设计](docs/AGENT_AND_BROWSER_DESIGN.md)** | 六类执行主体分权矩阵、两阶段 `TurnRunner`、内容寻址双段前缀 `ContextCompiler`、三层有界 `ReconMemory`、三维指挥舱与原生 Rust CDP 浏览器逆向引擎 |
 | **[认知模型与证据数据面架构设计](docs/COGNITIVE_ARCHITECTURE_OPTIMIZATION.md)** | `Hypothesis / DifferentialExperiment / Intent / Attempt / Coverage` 正交领域模型、`AttemptSettlementCommitted` 原子栅栏事务、七级证据覆盖阶梯、异构协议提取器、因果异步 OOB 与客户端协调并发竞态 |
 | **[声明式工作流、会话总线与价值调度设计](docs/WORKFLOW_ARCHITECTURE_NEXT_GEN.md)** | 图灵不完备 `WirePlanSpec` 与 `crystallize_wire_plan`、对称对照实验与热态 Tier-1 预检、零明文秘密 `ParameterDataflowGraph`、双向 `OriginSessionBus`、二层按需 `WorkflowStateGraph`、可观测 VoI 调度与双重稳健 `Champion/Challenger` 门禁 |
-| **[工程规范与自动化验收矩阵](docs/COLLABORATION_PLAN.md)** | 完成定义（DoD）、靶标脱敏与单一事实源准则、五道全仓质量门禁、全工作区 `333` 项裸并发测试与 `14/14` 标尺自检矩阵 |
+| **[工程规范与自动化验收矩阵](docs/COLLABORATION_PLAN.md)** | 完成定义（DoD）、靶标脱敏与单一事实源准则、五道全仓质量门禁、全工作区 `344` 项裸并发测试与 `14/14` 标尺自检矩阵 |
 
 ---
 
@@ -77,7 +77,7 @@ HOLMES_OPERATOR_TOKEN="your-custom-operator-token-2026" \
 
 ### 第五步：三重确定性门禁与诚实结案交付
 1. **Risk Gate #1（范围、风险与防泄密门禁）**：全部网络出口、浏览器导航/重放、透明代理 `EgressProxy` 与命令预检统一强制执行 Scope、DNS 防重绑、真实手机号防轰炸、操作员硬禁令（`BoundaryPolicy.deny_rules`）与摄入外部情报后的宿主机代码执行机械门禁。
-2. **Truth Gate #2（双层正向验证与主张哈希绑定）**：`propose_finding` 先在热上下文执行无副作用同步 Tier-1 预检（诊断落盘于 `finding_preflight_receipts`），入账后由干净上下文 **Tier 1 确定性重放器**（`HttpReplay` / `HttpSequence` / `HttpRace` / `AsyncOob` / `CommandPoC` / `BrowserCheck` / `StaticCodeProof` / `CrashTrace`）与 **Tier 2 `BlindJudge` 去叙事盲审** 双重核验，且验证回执严格绑定 `canonical_claim_hash`。
+2. **Truth Gate #2（双层正向验证与机制解耦主张哈希绑定）**：`propose_finding` 支持跨端口/跨源前置步骤的全步 Scope 包含校验与效应步目标锚定，先在热上下文执行无副作用同步 Tier-1 预检（诊断落盘于 `finding_preflight_receipts`），入账后由干净上下文 **Tier 1 确定性重放器**（`HttpReplay` / `HttpSequence` / 原生 RFC 9113 单包并发 `HttpRace` / `AsyncOob` / 单次触发长延迟轮询 `AsyncStatePoll` / `CommandPoC` / `BrowserCheck` / `StaticCodeProof` / `CrashTrace`）与 **Tier 2 `BlindJudge` 去叙事盲审** 双重核验；验证回执绑定解耦同机制分类润色的 `canonical_claim_hash`，跨机制跳变强制重验。
 3. **Truth Gate #3（原子栅栏结算、流式微反证与诚实完测门禁）**：Worker 结案通过 `AttemptSettlementCommitted` 单事件 CAS 原子栅栏写入，明确机械结果由内核以 `0` Token 自动预结算；宣称防线有效的 `Narrowed` 裁决受正向对照对称性、二层 `WorkflowStateGraph`“写 A 读 B”状态不变量及流式 `E2.5` 微反证与 `E8 FalsificationCritic` 审计约束。存在未过期异步回连时驻留 **`WaitingAsyncOob`**；存在外部鉴权墙或超时未决项时诚实收敛为 **`NeedsOperatorReview`**。
 4. **VIP 编审与多格式脱敏报告**：独立 VIP 信号量通道保障前台对话与 `Curator` 编审 0ms 响应，按“一处修复准则”归并同根因发现并一键导出默认脱敏的 **Markdown / JSON / SARIF 2.1.0** 报告。
 
@@ -122,12 +122,13 @@ holmes eval-ablation --scripted --runs 2 --out /tmp/holmes-eval-scripted
 | `http_workflow` / `crystallize_wire_plan` | 执行图灵不完备声明式线缆工作流（$\le 12$ 步 DAG，`on_wire: true`，支持跨步提取、`{{graph:...}}` 安全解析、`via_browser_slot` 与幂等断点恢复），或将已探索请求序列结晶为可复用 `WirePlanSpec` |
 | `run_differential_experiment` | 执行构造期对称的对照实验：从 `baseline_arm` 自动克隆非认证头与 JSON 骨架生成单变量扰动臂，并向主假设与竞争假设自动双挂接正反 `EvidenceLink` |
 | `upsert_workflow_state_graph` / `bind_capability_contract` | 按需注册二层业务实体状态迁移图（支撑跨端点“写 A 读 B”状态不变量）及强类型 `CapabilityContract`、`PrerequisiteSet` 与 `CrossOriginTrustEdge` |
-| `http_request` / `http_batch` | 受 Scope 与速率策略保护的单发与受控并发批量探测（支持 WAF/429 自动熔断及策略门控的客户端栅栏协调并发竞态 `race_mode`） |
-| `oob_probe` | 通过独立端口持久化 `PersistentOobDaemon` 签发因果绑定金丝雀令牌，在异步回连命中时经 `GraphReactor` 自动唤醒独立复核 |
+| `http_request` / `http_batch` | 受 Scope 与速率策略保护的单发与受控并发批量探测（支持 WAF/429 自动熔断及原生 RFC 9113 `H2SinglePacket` 单系统调用尾帧齐射 / 多连接 `H1LastByte` 末字节栅栏并发竞态） |
+| `oob_probe` | 通过独立端口持久化 `PersistentOobDaemon` 签发因果绑定金丝雀令牌，并与单次触发异步状态轮询 `AsyncStatePoll` 协同覆盖跨小时二阶异步漏洞 |
+| `code_graph_query` / `manage_fuzz_campaign` | 仅在含 `repo_path` / `binary_file` 授权资产时按需挂载（纯黑盒 Web 案件零 Schema 开销）：提供跨文件调用链、源到汇污点路径与兄弟路由缺失守卫异常切片（$\le 4\text{ KiB}$），以及非阻塞后台覆盖率引导 Fuzzing 与崩溃自动提报 `CrashTrace` |
 | `auth_diff_probe` | 横向比对匿名与多认证角色的响应差异并自动生成 `Anonymous / OwnerBaseline / Attacker` `EvidenceLink` |
 | `browser_*` | 原生 Rust Zero-Keyring CDP 隔离浏览器套件，自动注入主世界 `crypto_log.js` / `xhr_log.js` / `fetch_log.js` 并与 `OriginSessionBus` 双向同步会话 |
 | `web_search` / `web_fetch` | 受出站防泄密守卫、公网 IP 钉扎与摄入后宿主机执行机械门禁保护的漏洞技术情报检索 |
-| `query_estate_graph` | 检索同 `AssetProgram` 跨案资产关系图谱（`EstateGraphStore`），支持全文检索、$k$-hop 邻域展开与最短攻击路径分析 |
+| `query_estate_graph` | 检索同 `AssetProgram` 跨案资产关系图谱（`EstateGraphStore v2`，含技术栈指纹 `TechnologyFingerprint` 与认证机制 `AuthMechanism` 拓扑边），支持全文检索、$k$-hop 邻域展开与最短攻击路径分析 |
 | `crystallize_tool` / `run_global_operator` | 在案件沙箱合成专用辅助脚本，或执行经静态 AST 安全审计与人工审批晋升的平台只读算子 |
 | `complete_intent` | 通过 `AttemptSettlementCommitted` 单次原子栅栏提交五态结构化结案裁决并执行 Truth Gate #3 负向反证核验 |
 | `propose_finding` | 执行热态无副作用 Tier-1 预检并提交绑定 `attempt_id`、`canonical_claim_hash` 与可重放验证规约的候选发现 |

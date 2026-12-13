@@ -52,6 +52,7 @@ pub(super) async fn get_evolution(
         "manifest": snap.manifest,
         "tuning": snap.tuning,
         "playbooks": snap.playbooks,
+        "bandit_snapshot": snap.bandit_snapshot,
         "operators": snap.operators,
         "operator_scripts": operator_scripts,
         "nominations": nominations,
@@ -87,6 +88,8 @@ pub(super) struct PlaybookUpdateReq {
     #[serde(default)]
     triggers: Vec<String>,
     content: String,
+    #[serde(default)]
+    operator_pinned: Option<bool>,
 }
 
 pub(super) async fn put_evolution_playbook(
@@ -96,7 +99,7 @@ pub(super) async fn put_evolution_playbook(
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let evo = state.evolution_store();
     let spec = holmes_kernel::TacticalPlaybookSpec {
-        id,
+        id: id.clone(),
         title: req.title,
         priority: req.priority,
         enabled: req.enabled,
@@ -106,6 +109,10 @@ pub(super) async fn put_evolution_playbook(
     let saved = evo
         .save_playbook(ActorRole::Operator, spec)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    if let Some(pinned) = req.operator_pinned {
+        evo.set_playbook_operator_pinned(ActorRole::Operator, &id, pinned)
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    }
     let snap = evo
         .load_snapshot()
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -113,6 +120,7 @@ pub(super) async fn put_evolution_playbook(
         "ok": true,
         "playbook": saved,
         "manifest": snap.manifest,
+        "bandit_snapshot": snap.bandit_snapshot,
     })))
 }
 

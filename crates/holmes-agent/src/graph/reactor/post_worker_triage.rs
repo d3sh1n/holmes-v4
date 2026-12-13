@@ -1544,7 +1544,12 @@ fn defer_band3_anomaly_strikes_when_queue_full(state: &CaseState, plan: &mut Tri
     }
     let mut deferred_strike_ids = std::collections::BTreeSet::new();
     plan.intents_to_upsert.retain(|intent| {
-        if intent.system1_origin == Some(holmes_kernel::System1IntentOrigin::AnomalyDeepStrike) {
+        let is_deferrable = intent.system1_origin
+            == Some(holmes_kernel::System1IntentOrigin::AnomalyDeepStrike)
+            || (intent.system1_origin
+                == Some(holmes_kernel::System1IntentOrigin::ErrorOracleFastVerify)
+                && intent.tactical_phase == holmes_kernel::TacticalPhase::Phase3PerimeterHygiene);
+        if is_deferrable {
             deferred_strike_ids.insert(intent.id.clone());
             false
         } else {

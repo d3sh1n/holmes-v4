@@ -1,6 +1,6 @@
 # Holmes 声明式线缆工作流、会话总线与价值调度架构设计
 
-> 架构版本：`v4.5`
+> 架构版本：`v4.6`
 > 适用范围：`crates/holmes-kernel` · `crates/holmes-runtime` · `crates/holmes-agent` · `crates/holmes-server`
 > 关联文档：[项目设想与架构蓝图](PROJECT_VISION.md) · [系统架构设计](ARCHITECTURE_DESIGN.md) · [多智能体与浏览器设计](AGENT_AND_BROWSER_DESIGN.md) · [认知模型与证据数据面设计](COGNITIVE_ARCHITECTURE_OPTIMIZATION.md) · [工程规范与验收矩阵](COLLABORATION_PLAN.md)
 
@@ -8,7 +8,7 @@
 
 ## 1. 核心架构目标与控制面流水线拓扑
 
-在不可篡改的事件溯源账本与一等 `Attempt` / `EvidenceLink` 证据数据面之上，Holmes `v4.5` 的工作流与执行控制面（Workflow & Execution Control Plane）围绕四项核心设计目标构建：
+在不可篡改的事件溯源账本与一等 `Attempt` / `EvidenceLink` 证据数据面之上，Holmes `v4.6` 的工作流与执行控制面（Workflow & Execution Control Plane）围绕四项核心设计目标构建：
 
 1. **多步有状态交互单轮化**：将“获取 CSRF/Nonce → 铸造业务实体 → 推进生命周期状态 → 单变量扰动或尾步并发竞态 → 跨端点持久态读回”收敛为单次图灵不完备声明式 `WirePlanSpec` 调用，全程保持 `100% on_wire: true` 真实线缆可归属。
 2. **验证、预结算与微反证热态化**：在 Worker 上下文与私有会话/浏览器槽位保持温热的生命周期内，完成无副作用 Tier-1 预检、明确结果 `0-Token` 机械预结算、`open_seams` 热槽位交接以及门禁折叠前的流式 `E2.5` 微反证。
@@ -253,10 +253,12 @@ sequenceDiagram
 
 ## 8. 聚类双重稳健因果评估、`Champion/Challenger` 门禁与 `enterprise-v3` 标尺
 
-### 8.1 含成熟窗口与案件聚类标准误的双重稳健（Doubly-Robust）评估
+### 8.1 含成熟窗口、SUTVA 膨胀与案件聚类标准误的双重稳健（Doubly-Robust）LCB Bandit
 `AttemptLifecycleJoiner` 将同一 `(case_id, attempt_id, asset_id)` 跨结算、验证、微反证与人工签字阶段的遥测折叠为完整生命周期记录（未挂载卡片记入 `__baseline_unexposed__`），仅对已过归因成熟窗口的稳定样本计算复合效用：
 $$u_j = w_{\text{sign}} |\text{Signed}_j| + w_{\text{ver}} |\text{Verified}_j| + w_{\text{gap}} \text{Gaps}_j + w_{\text{cov}} \Delta\text{Cov}_j - w_{\text{fn}} \mathbb{I}(\text{FalseNarrowed}_j) - c_{\text{tok}} \frac{\text{Tokens}_j}{10^4}$$
-结合挂载倾向得分 $e_a(x_j)$ 与表面难度分层回归基线 $\hat{\mu}_0(s_j)$ 构造双重稳健估计量 $\widehat{\Delta U}_{\text{DR}}(a)$，并按 **`case_id` 簇级聚类方差**计算 $95\%$ 置信下界 $\text{LCB}_{95\%}$，消除同案多 `Attempt` 相关性带来的假显著偏差。
+结合挂载倾向得分 $e_a(x_j)$ 与表面难度分层回归基线 $\hat{\mu}_0(s_j)$ 构造双重稳健估计量 $\widehat{\Delta U}_{\text{DR}}(a)$，并按 **`case_id` 簇级聚类方差**叠加 $1.25\times$ 案内共享黑板溢出（SUTVA）标准误膨胀系数计算保守置信下界 $\text{LCB}_{95\%}$：
+- **实证 Bandit 接管与探索保底**：当战术手册跨越成熟阈值（跨 $\ge 3$ 个案件且 $\ge 8$ 次挂载）时，`select_playbooks_for_attempt_with_bandit` 自动按实证 $\text{LCB}_{95\%}$ 接管静态优先级排序，同时保留操作员 `operator_pinned` 免疫强制挂载位与 $10\%$ 确定性哈希探索抽样；
+- **保守自动 `SoftQuarantine` 与经验衰减**：当非置顶卡片跨 $\ge 6$ 个独立案件、$\ge 20$ 次挂载（且空白对照 $\ge 3$ 次）仍满足置信上界 $\text{UCB}_{95\%} < 0$ 时，自动进入旁路 `SoftQuarantine`（写入 `audit.jsonl`，不修改原始 JSON 内容摘要）；`MindPalaceStore` 同步对跨 $\ge 5$ 案曝光且零有效引用的陈旧卡片施加平滑排序衰减。
 
 ### 8.2 `Champion/Challenger` 影子分流与人工审批三道硬门禁
 `PlatformEvolutionStore` 维护生产基线 `champion_generation` 与候选 `challenger_generation`（按案件哈希确定性影子分流 $\epsilon = 0.15$）。任何候选战法权重或调优参数晋升为新 `Champion`，必须同时通过：

@@ -656,6 +656,66 @@ impl MindPalaceStore {
         })
     }
 
+    /// Search entries visible to `case_id` and rank results using empirical cross-Case
+    /// citation/verification utility (`WS3` item 4): cards with verified citations rank first,
+    /// while zero-yield noisy cards mounted across `>= 5` distinct Cases with `0` citations
+    /// and `0` verified outcomes decay to the tail below fresh cards.
+    pub fn search_for_case_with_telemetry(
+        &self,
+        case_id: &str,
+        query: &MindPalaceSearchQuery,
+        telemetry_summary: Option<&crate::ExperienceTelemetrySummary>,
+    ) -> Result<MindPalaceSearchResult> {
+        let mut unbounded_q = query.clone();
+        let requested_limit = if query.limit == 0 {
+            20
+        } else {
+            query.limit.min(100)
+        };
+        unbounded_q.limit = 100;
+        let mut base = self.search_for_case(case_id, &unbounded_q)?;
+        if let Some(sum) = telemetry_summary
+            && !sum.assets.is_empty()
+        {
+            let card_utility_bucket = |card_id: &str| -> (i32, i64) {
+                let mut cases = 0usize;
+                let mut citations = 0u64;
+                let mut verified = 0u64;
+                let mut falsified = 0u64;
+                for st in sum.assets.values() {
+                    if st.asset_id == card_id {
+                        cases = cases.max(st.distinct_cases_count);
+                        citations = citations.saturating_add(st.explicit_citation_count);
+                        verified = verified.saturating_add(st.verified_or_signed_count);
+                        falsified = falsified.saturating_add(st.falsified_count);
+                    }
+                }
+                if cases >= 5 && citations == 0 && verified == 0 {
+                    // Empirically noisy zero-yield card across >= 5 Cases: decay to tail (`-1`).
+                    (-1, -(cases as i64))
+                } else if verified > 0 {
+                    (
+                        1,
+                        (verified as i64) * 100 + (citations as i64) * 10 - (falsified as i64) * 20,
+                    )
+                } else {
+                    // Cold-start / fresh card (`0`).
+                    (0, citations as i64)
+                }
+            };
+            base.hits.sort_by(|a, b| {
+                let sa = card_utility_bucket(&a.id);
+                let sb = card_utility_bucket(&b.id);
+                sb.cmp(&sa).then_with(|| a.id.cmp(&b.id))
+            });
+        }
+        if base.hits.len() > requested_limit {
+            base.hits.truncate(requested_limit);
+            base.truncated = true;
+        }
+        Ok(base)
+    }
+
     /// Resolve a full `EpisodicCard` for import into `case_id` after verifying ACL/TTL/revocation.
     pub fn resolve_card_for_case(&self, case_id: &str, entry_id: &str) -> Result<EpisodicCard> {
         let lock = self.open_lock()?;

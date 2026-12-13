@@ -1,6 +1,6 @@
 # Holmes 认知模型与证据数据面架构设计（Cognitive Model & Evidence Data-Plane Architecture）
 
-> 架构版本：`v4.5`
+> 架构版本：`v4.6`
 > 适用范围：`crates/holmes-kernel` · `crates/holmes-runtime` · `crates/holmes-agent` · `crates/holmes-server`
 > 关联文档：[项目设想与架构蓝图](PROJECT_VISION.md) · [系统架构设计](ARCHITECTURE_DESIGN.md) · [多智能体与浏览器设计](AGENT_AND_BROWSER_DESIGN.md) · [声明式工作流与价值调度设计](WORKFLOW_ARCHITECTURE_NEXT_GEN.md) · [工程规范与验收矩阵](COLLABORATION_PLAN.md)
 
@@ -127,8 +127,8 @@ pub struct EvidenceLink {
 - `Hypothesis.deep_required` 实施**单调只增不减**保护：一旦某项核心业务假设被标记为深度必测，后续任何更新均不可将其降级为可选以绕过完测审计；
 - 当任何主体试图将 `HypothesisStatus` 推进至 `Supported` 或 `Refuted` 时，内核 `validate_evidence_backing` 强制核验其名下是否存在对应的真实 `Supporting` 或 `Contradicting / NegativeControl` 线缆证据边，杜绝纯文本主观宣称。
 
-### 4.3 `Finding` 主张规范化哈希（`canonical_claim_hash`）
-每条 `Finding` 基于 `(class, target, claim_kind, claim, verification)` 计算确定性 `canonical_claim_hash`，并在独立验证通过时写入 `VerificationReceipt.claim_hash`。后续编审（`FindingCurated`）若仅润色文字排版则保留已验证状态；一旦改动目标端点、漏洞类别、核心主张或复现规约，实时写入路径与账本重放路径一致将漏洞状态退回 `Candidate`，强制重新经过 Truth Gate #2 独立复验。
+### 4.3 机制解耦的 `Finding` 主张规范化哈希（`canonical_claim_hash`）
+每条 `Finding` 基于 `(target, claim_kind, claim, verification)` 计算确定性 `canonical_claim_hash`（并在冷重放中双哈希兼容历史含 `class` 回执），在独立验证通过时写入 `VerificationReceipt.claim_hash`。后续编审（`FindingCurated`）润色标题排版或在同机制兼容类别间精细化重标（`FindingClass::editorial_relabel_preserves_verification`，如 `WebApi <-> SensitiveDataExposure`）均完整保留 `Verified` 状态；一旦改动目标端点、主张性质、跨机制漏洞类别或复现规约，实时写入路径与账本重放路径一致将漏洞状态退回 `Candidate`，强制重新经过 Truth Gate #2 独立复验。
 
 ---
 
@@ -185,7 +185,7 @@ pub struct EvidenceLink {
    - 精确保留 `op:rpc:*`、`op:act:*`、`op:hdr:*`、`op:gql:*` 命名空间；
    - 单方法下的 `op:*` 动作向量享有独立于普通查询参数的 **`256` 槽位配额**，超限动作统一汇入 `"op:__overflow__"` 溢出统计桶保留计数、状态分布与证据哈希，保证零静默丢弃。
 3. **动态业务信封现算与历史软拒绝自动撤回**
-   - `EndpointRoleOutcome` 持久化每次响应的原始 `last_business_code`、`last_content_type`、`last_envelope_deny_hint` 与物理判定；
+   - `EndpointRoleOutcome` 持久化每次响应的原始 `last_business_code`、`last_content_type`、`last_envelope_deny_hint` 与物理判定，原生识别主流统一 `HTTP 200` 业务码信封（`code` / `errno` / `ret` / `retCode` / `4000..=5999` 拒绝段 / GraphQL `/errors/0/extensions/code` / `grpc_status`），并在 Tier-1 负对照回放中直接对比 `BusinessSuccess` 与 `BusinessDenied` 语义差分；
    - 结案校验、穿透深度与完测审计统一调用 `is_role_outcome_business_2xx` 结合最新 `origin_envelope_calibrations` 动态现算：一旦后续标定确认某业务码（如 `"ERR_AUTH_DENIED"`）属于业务层拒绝，早期误计为成功的 HTTP `200` 软拒绝记录立即自动从已认证角色集与覆盖结论中撤回。
 4. **操作员受控的同案跨端口会话互信（`origin_session_peers`）**
    - 仅限操作员显式配置，受凭证保险箱 `allowed_origins`、案件授权 Scope 与聚焦目标三重校验保护；触发单点范围隔离（`/scope/isolate`）或范围收缩时自动裁剪越界互信对，严禁跨案隐式扩权。
@@ -199,17 +199,22 @@ pub struct EvidenceLink {
 - **零线上事实污染与防注入**：灰盒提取项严格标记 `on_wire = false`、`signal = Discovered`、`provenance = greybox_sourcemap | greybox_repo`，跳过穿透深度折叠并在容量上限处优先让位于真实线缆观测；路径、动词、动作名与参数键强制通过闭合原子字符白名单，源码注释与自由字符串绝不进入共享提示词上下文；文件系统遍历强制执行逐级 `symlink_metadata + O_NOFOLLOW` 与文件数/字节数/耗时预算。
 - **报告透明度**：最终报告显式披露 `raw_static_candidates_count`、`verified_static_candidates_count` 与 `unexamined_static_candidates_count`。
 
-### 7.2 持久化因果异步带外引擎（`PersistentOobDaemon`）
-- **四态异步证据语义**：严格区分等待回连（`PendingAsyncOob { expired: false }`）、超时未回连（`PendingAsyncOob { expired: true }` -> `Inconclusive`）、明确证伪（`Falsified`）与收到有效因果回连后唤醒干净验证器复核（晋升 `Verified`）。超时未回连绝不等同于漏洞不存在。
+### 7.2 持久化因果异步带外引擎（`PersistentOobDaemon`）与单次触发状态轮询（`AsyncStatePoll`）
+- **双通道长延迟二阶异步覆盖**：`PersistentOobDaemon` 覆盖带外 DNS/HTTP 回连场景；`VerificationSpec::AsyncStatePoll` 覆盖无外联通道的消息队列消费、后台定时批处理与异步审批生效场景——验证器严格仅执行一次非幂等 `trigger_steps`，将提取变量冻结入 `PendingAsyncOob` 回执产物并立即释放 Worker，再由 `GraphReactor` 按 `poll_intervals_secs` 退避唤醒 `E3` 轮询只读 `GET/HEAD` `witness_steps`。
+- **四态异步证据语义**：严格区分等待回连/轮询（`PendingAsyncOob { expired: false }`）、超时未命中（`PendingAsyncOob { expired: true }` -> `Inconclusive`）、明确证伪（`Falsified`）与收到有效因果回连或状态见证后晋升 `Verified`。超时未命中绝不等同于漏洞不存在。
 - **因果投递证明链与三层 `Anti-Self-Ping` 防自激**：
   1. 出站门禁层在 `RuntimeBroker`、`EgressProxy` 与浏览器通道全面封禁本机 OOB 监听端点；
   2. 对不含回环/容器靶标授权的案件自动过滤本机源 IP 杂讯；
   3. 最终因果锚点核验强制确认：回连 Token 与本案有效 Scope 内真实投递报文的 `oob_token` 完全一致、投递与回连双侧 `Artifact` 均存在且当前 `Finding` 的 `canonical_claim_hash` 未发生变更。
 - **特权能力封锁与反应器托管唤醒**：可信回调入账受不可序列化的 `OobDaemonCapability`（通过可见性、静态 `clippy.toml` `disallowed-methods` 与 `#![forbid]` 三重封锁）保护；回调命中后向 `GraphReactor` 发送 `GraphCommand::WakeOobVerification`，统一经 `E3` 并发槽位与正式验证 `Attempt` 完成复核。当场上仅剩未过期异步回执时，`E8` 稳定驻留静默等待态 **`WaitingAsyncOob`** 并挂载精确到期唤醒定时器。
 
-### 7.3 客户端栅栏协调并发竞态实验（`ConcurrencyCohort`）
-- **诚实的物理语义**：`local_write_spread_us` 仅度量客户端连接池在本地屏障释放后的末字节/单包写入时间窗口，漏洞是否成立严格取决于服务端持久态违例证据。
-- **零默认副作用与安全护栏**：受 `BoundaryPolicy.allow_http_race`（默认 `false`）门控，独立于常规 `HTTP/1.1` 客户端；发包前强制核验全部请求共享已钉扎的目标 `SocketAddr` 或受控 `CONNECT / SOCKS5h` 代理隧道（不满足即零发包 Fail-Closed）；连接预热阶段任一流异常立即整组取消；缺少幂等 `setup_steps` 的写竞态规约禁止自动重复重放，且必须绑定负对照与 `verify_steps` 持久态读回断言方可判定 `Verified`。
+### 7.3 原生 RFC 9113 单包齐射与末字节栅栏并发竞态（`ConcurrencyCohort` & `raw_race_transport`）
+- **原生 RFC 9113 `H2SinglePacket` 与自动 `H1LastByte` 降级**：在单一 ALPN `h2`（或明文 `h2c`）连接上预置全部并发流的 `HEADERS`（RFC 7541 HPACK）与前 `len - 1` 字节 `DATA` 帧，静默等待 `settle_ms` 后在**单块连续缓冲区与单次 `write_all` 系统调用**中一次性释放全部流的末字节 `DATA(END_STREAM=1)` 帧；若目标仅协商 `HTTP/1.1`，自动透明降级至同钉扎 IP 多连接末字节栅栏 `H1LastByte`，并如实记录 `negotiated_protocol`、`coalesced_final_record_bytes` 与 `client_dispatch_only: true` 物理遥测。
+- **零默认副作用与有界多轮持久态核验**：受 `BoundaryPolicy.allow_http_race`（默认 `false`）门控；发包前强制核验目标 `SocketAddr` 钉扎或受控代理隧道（不满足即零发包 Fail-Closed）；连接预热阶段任一流异常立即整组取消；验证重放支持 `1..=5` 轮有界幂等试验（每轮独立重跑 `setup_steps`），且必须通过最终 `verify_steps` 持久态读回断言方可判定 `Verified`。
+
+### 7.4 按需白盒代码图谱切片（`code_graph_query`）与异步覆盖率引导 Fuzzing（`manage_fuzz_campaign`）
+- **有界神经符号代码图谱切片**：针对授权 `RepoPath` 构建带 BLAKE3 文件清单摘要缓存的增量符号索引（并自动融合工作区 `semgrep.sarif` / `codeql.sarif` 数据流边），提供 `call_chain_slice`、`source_to_sink_paths` 与 `sibling_guard_anomaly`（同路由模块兄弟处理器缺失租户/权限守卫异常检测），单次输出硬限 $\le 4\text{ KiB}$ 并包裹 `<untrusted_repo_slice>` 聚光灯防注入。
+- **非阻塞后台 Fuzz 督导闭环**：针对授权 `BinaryFile` 在独立后台任务托管 `libfuzzer` 或独立进程文件/标准输入语料变异，覆盖率平台期自动写入 `CognitionNote` 引导模型注入高语义种子，命中致命信号或 Sanitizer 崩溃时按栈顶帧哈希去重并自动提报可由 `E3 Verifier` 独立重放的 `VerificationSpec::CrashTrace`。
 
 ---
 

@@ -1,6 +1,6 @@
 # 多智能体编排、原生隔离浏览器与三维指挥舱详细设计
 
-> 架构版本：`v4.5`
+> 架构版本：`v4.6`
 > 适用范围：`crates/holmes-agent` · `crates/holmes-runtime/src/{browser/, browser_bundle.rs, web_greybox.rs, oob_daemon.rs, session_bus.rs}` · `crates/holmes-server/src/routes/` · `web/src`
 > 关联文档：[项目设想与架构蓝图](PROJECT_VISION.md) · [系统架构设计](ARCHITECTURE_DESIGN.md) · [认知模型与证据数据面设计](COGNITIVE_ARCHITECTURE_OPTIMIZATION.md) · [声明式工作流与价值调度设计](WORKFLOW_ARCHITECTURE_NEXT_GEN.md) · [工程规范与验收矩阵](COLLABORATION_PLAN.md)
 
@@ -19,6 +19,7 @@ Holmes v4 在 `crates/holmes-agent/src/tools/` 与 `graph/` 中实施工具 Sche
 | **单发/批量探测与协议标定**：`web_surface_probe` / `calibrate_origin_baseline` / `http_request` / `http_batch` / `auth_diff_probe` / `oob_probe` | ❌ **硬禁用** | ✅ | ❌ | ✅ | ✅ (仅 Tier 1 按规约重放) | ❌ | ❌ (零工具纯报文审计) |
 | **覆盖、流量与跨案图谱检索**：`read_endpoint_coverage` / `search_traffic` / `query_estate_graph` / `search_mind_palace` | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ |
 | **受控漏洞技术情报**：`web_search` / `web_fetch`（受策略热开关与防泄密守卫控制） | ✅ (洁净室检索) | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ |
+| **按需白盒代码图谱与异步 Fuzzing**（仅含 `RepoPath` / `BinaryFile` 时挂载）：`code_graph_query` / `manage_fuzz_campaign` | ❌ **硬禁用** | ✅ | 仅 `code_graph_query` | ✅ (纯黑盒 Web 案件零 Schema 开销) | ❌ | ❌ | ❌ |
 | **沙箱命令与结晶脚本**：`shell_exec` / `crystallize_tool` / `run_global_operator` | ❌ **硬禁用** | ✅ (受情报门禁约束) | ❌ | ✅ (受情报门禁约束) | ✅ (仅按规约重放) | ❌ | ❌ |
 | **原生隔离浏览器**：`browser_*`（兼容 `mcp__chrome-hook__*`） | ❌ **硬禁用** | ✅ | ❌ | ✅ (每 Worker 私有槽位) | ✅ (同源限定凭证注入) | ❌ | ❌ |
 | **受控工作区读写**：`fs_read` / `fs_write` / `fs_list` / `fs_search` | 受限 `fs_read` (禁大体积源码考古) | ✅ | 受限 `fs_read` (`<=4KB`) | ✅ (写限 `intents/<id>/`) | 仅读证据脚本 | 仅 `fs_read` | ❌ |
@@ -29,7 +30,7 @@ Holmes v4 在 `crates/holmes-agent/src/tools/` 与 `graph/` 中实施工具 Sche
 ### 核心分权设计原理
 1. **并发模式下剥离 `Lead` 重执行工具的监督隔离原理**：当后台 Worker 池激活（`Autonomous` 或 `Directed`）时，`Lead` 持有前台 VIP 礼让锁（`lead_inflight`）。物理移除发包、命令行与浏览器工具后，`Lead` 专注于审阅结构化黑板快照、下发 `priority >= 400` 抢占意图、同步操作员硬禁令并在数步内直接响应人类研究员，杜绝主控陷入长耗时单线程扫描阻塞全局吞吐。
 2. **禁止 `Worker` 自建意图的单一规划权原理**：防止并发 Worker 自行裂变子任务造成队列风暴与重复探测。Worker 发现额外攻击缝隙时，通过 `Narrowed` 裁决中的结构化 `open_seams`（$\le 8$ 条，支持热浏览器槽位无缝移交）或向有界侦察记忆提交 `[LEAD-FOR-PLANNER]` 线索，由掌握全局覆盖账本的内核与 `Strategist` 统一去重排期。
-3. **Zone A 精益常驻与 Zone B 按需领域挂载原理**：Worker 常驻核心工具集（Zone A，包含 `http_workflow`、`crystallize_wire_plan`、`run_differential_experiment`、`http_request`、`http_batch`、`propose_finding`、`complete_intent` 等）保持紧凑稳定；高阶浏览器逆向、加签脚本与二层 `WorkflowStateGraph` / `CapabilityContract` 建模工具（Zone B）按目标 `SurfaceProfile` 确定性激活，兼顾普通探测的低认知负担与复杂有状态目标的建模表达力。
+3. **Zone A 精益常驻与 Zone B 按需领域挂载原理**：Worker 常驻核心工具集（Zone A，包含 `http_workflow`、`crystallize_wire_plan`、`run_differential_experiment`、`http_request`、`http_batch`、`propose_finding`、`complete_intent` 等）保持紧凑稳定；高阶浏览器逆向、加签脚本与二层 `WorkflowStateGraph` / `CapabilityContract` 建模工具（Zone B）按目标 `SurfaceProfile` 确定性激活；白盒代码图谱切片 `code_graph_query` 与后台异步覆盖率引导 `manage_fuzz_campaign` 严格仅在案件 Scope 包含 `RepoPath` 或 `BinaryFile` 资产时挂载，确保纯 Web 黑盒案件承受零额外 Schema Token 开销并维持前缀缓存不变性。
 
 ---
 

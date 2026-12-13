@@ -17,7 +17,9 @@ pub mod approval;
 pub mod broker;
 pub mod browser;
 pub mod browser_bundle;
+pub mod code_graph;
 pub mod dns;
+pub mod fuzz_runner;
 pub mod oob_daemon;
 pub mod proxy;
 pub mod redaction;
@@ -73,6 +75,10 @@ pub use browser_bundle::{
     BundledBrowserRuntime, discover_driver_python, ensure_bundled_browser_runtime,
     locate_best_browser_binary, seed_workspace_browser_tools,
 };
+pub use code_graph::{
+    CachedCodeGraph, CodeGraphQueryRequest, CodeSymbolNode, ExternalSarifFlow,
+    MAX_CODE_GRAPH_FILES, MAX_CODE_GRAPH_OUTPUT_BYTES, SinkClass, SinkOccurrence,
+};
 pub use dns::{
     DEFAULT_OSINT_CIRCUIT_COOLDOWN_MS, DanglingCnameHint, DnsLookupRequest, DnsLookupResponse,
     DnsNameResolution, DnsRecord, MAX_DNS_LOOKUP_NAMES, OSINT_CIRCUIT_FAILURE_THRESHOLD,
@@ -81,6 +87,10 @@ pub use dns::{
 pub use footprint::{
     DetectedErrorOracle, ExercisedWireAxis, SessionWireFootprint, VerifiedCoverageCandidate,
     detect_error_oracle_signature,
+};
+pub use fuzz_runner::{
+    FuzzCampaignRequest, FuzzCampaignStatus, MAX_FUZZ_CAMPAIGN_DURATION_SECS, MAX_FUZZ_SEED_BYTES,
+    MAX_FUZZ_SEEDS_PER_CALL,
 };
 pub use oob_daemon::{
     AsyncOobWakeupHook, MintOobCanaryRequest, OOB_DEFAULT_TTL_SECS, OOB_MAX_HITS_PER_TOKEN,

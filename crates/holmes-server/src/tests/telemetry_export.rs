@@ -771,6 +771,7 @@ fn issue_88_report_export_scrubs_http_sequence_secrets_and_repair_hint() {
     let seq_spec = VerificationSpec::HttpSequence {
         steps: vec![
             holmes_kernel::HttpSequenceStep {
+                step_id: None,
                 method: "POST".into(),
                 url: "http://127.0.0.1:18088/v1/items?access_token=inline_tok_7788".into(),
                 auth_profile: Some("user_a".into()),
@@ -785,6 +786,7 @@ fn issue_88_report_export_scrubs_http_sequence_secrets_and_repair_hint() {
                 expect_json_pointer_ne_var: Default::default(),
             },
             holmes_kernel::HttpSequenceStep {
+                step_id: None,
                 method: "DELETE".into(),
                 url: "http://127.0.0.1:18088/v1/items/{{item_id}}".into(),
                 auth_profile: Some("user_b".into()),

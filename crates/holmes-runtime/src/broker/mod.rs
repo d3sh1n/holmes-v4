@@ -10,6 +10,7 @@ pub mod ephemeral_poc;
 pub mod http_client;
 pub mod operators;
 pub mod passive_harvest;
+pub mod raw_race_transport;
 pub mod recon_archive;
 pub mod risk_gate;
 pub mod upstream_proxy;

@@ -163,6 +163,8 @@ pub fn serialize_verification_for_export(spec: &VerificationSpec, include_secret
             "setup_steps",
             "race_requests",
             "verify_steps",
+            "trigger_steps",
+            "witness_steps",
         ] {
             if let Some(arr) = obj.get_mut(arr_field).and_then(Value::as_array_mut) {
                 for elem in arr.iter_mut() {
@@ -213,6 +215,43 @@ pub fn serialize_verification_for_export(spec: &VerificationSpec, include_secret
                 "trigger_spec".into(),
                 serialize_verification_for_export(trigger_spec, false),
             );
+        }
+        if let Some(step_obj) = obj
+            .get_mut("negative_control_step")
+            .and_then(Value::as_object_mut)
+        {
+            if let Some(hmap) = step_obj.get_mut("headers").and_then(Value::as_object_mut) {
+                let keys: Vec<String> = hmap.keys().cloned().collect();
+                for k in keys {
+                    if let Some(raw_v) = hmap.get(&k).and_then(Value::as_str).map(ToOwned::to_owned)
+                    {
+                        let next_v = if is_sensitive_header_name(&k) {
+                            mask_header_value(&k, &raw_v)
+                        } else {
+                            redact_inline_credentials_in_text(&raw_v)
+                        };
+                        hmap.insert(k, Value::String(next_v));
+                    }
+                }
+            }
+            for step_txt in [
+                "url",
+                "body",
+                "expect_body_contains",
+                "expect_body_not_contains",
+                "expect_header_contains",
+            ] {
+                if let Some(raw_s) = step_obj
+                    .get(step_txt)
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                {
+                    step_obj.insert(
+                        step_txt.into(),
+                        Value::String(redact_inline_credentials_in_text(&raw_s)),
+                    );
+                }
+            }
         }
     }
     val

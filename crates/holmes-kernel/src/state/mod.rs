@@ -52,7 +52,7 @@ use crate::workflow_state::{
 };
 
 pub use clock::{MAX_SUSPENDED_INTERVALS, RuntimeActiveClock};
-pub use scheduler::clamp_campaign_role_intent_priority;
+pub use scheduler::{clamp_campaign_role_intent_priority, is_session_mutating_intent};
 pub use settlement::dead_end_matches_intent;
 
 /// Program display names kept on one Case. A program renamed more often than this keeps only

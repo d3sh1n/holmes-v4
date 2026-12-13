@@ -1121,7 +1121,7 @@ impl ToolExecutor {
         if allow_propose {
             let mut verification_props = serde_json::Map::new();
             if let Value::Object(m) = json!({
-                "kind": { "type": "string", "enum": ["http_replay", "http_sequence", "http_race", "async_oob", "command_poc", "static_code_proof", "crash_trace", "browser_check"] },
+                "kind": { "type": "string", "enum": ["http_replay", "http_sequence", "http_race", "async_oob", "async_state_poll", "command_poc", "static_code_proof", "crash_trace", "browser_check"] },
                 "auth_profile": { "type": "string", "description": "Optional role from workspace/auth_profiles.json (on `http_replay` and `browser_check`)" },
                 "method": { "type": "string" },
                 "url": { "type": "string" },
@@ -1157,6 +1157,10 @@ impl ToolExecutor {
                 "trigger_spec": { "type": "object", "description": "Trigger verification spec (`http_replay`, `http_sequence`, `command_poc`, etc.) for `async_oob`" },
                 "min_hits": { "type": "integer", "minimum": 1, "maximum": 16 },
                 "sync_wait_secs": { "type": "integer", "minimum": 0, "maximum": 300 },
+                "trigger_steps": { "type": "array", "description": "For `async_state_poll`: 1..=3 trigger HTTP steps fired strictly once before non-blocking backoff polling" },
+                "witness_steps": { "type": "array", "description": "For `async_state_poll`: 1..=2 read-only GET/HEAD HTTP steps polled across `poll_intervals_secs`" },
+                "poll_intervals_secs": { "type": "array", "items": { "type": "integer" }, "description": "Optional 1..=8 backoff intervals in seconds for `async_state_poll` (default [15, 45, 120, 300], total <= 3600s)" },
+                "negative_control_step": { "type": "object", "description": "Optional read-only negative control HTTP step for `async_state_poll`" },
                 "start_url": { "type": "string" },
                 "expect_dom_or_cookie": { "type": "string" },
                 "expect_cookie_contains": { "type": "string", "description": "Optional origin-scoped Cookie `name=value` substring after `browser_check`" },
@@ -1173,7 +1177,7 @@ impl ToolExecutor {
             }
             let verification_schema = json!({
                 "type": "object",
-                "description": "Deterministic verification spec (`http_replay`, `http_sequence`, `http_race`, `async_oob`, `command_poc`, `static_code_proof`, `crash_trace`, or `browser_check`). Use `http_sequence` (2..=4 steps `Before -> Attack -> After` with `extract_json_pointers` & `{{var}}`) for stateful/write/delete bugs; `http_race` for client-coordinated concurrency cohorts; `async_oob` for persistent causal OOB callback verification; `http_replay` binds to `target`'s origin with a concrete `expect_body_contains` or `expect_header_contains` (or `204` + `negative_control_url`).",
+                "description": "Deterministic verification spec (`http_replay`, `http_sequence`, `http_race`, `async_oob`, `async_state_poll`, `command_poc`, `static_code_proof`, `crash_trace`, or `browser_check`). Use `http_sequence` (2..=4 steps `Before -> Attack -> After` with `extract_json_pointers` & `{{var}}`) for stateful/write/delete bugs; `http_race` for client-coordinated concurrency cohorts; `async_oob` for persistent causal OOB callback verification; `async_state_poll` for delayed in-app second-order state transitions without outbound callbacks; `http_replay` binds to `target`'s origin with a concrete `expect_body_contains` or `expect_header_contains` (or `204` + `negative_control_url`).",
                 "properties": Value::Object(verification_props),
                 "required": ["kind"]
             });
@@ -1282,6 +1286,26 @@ impl ToolExecutor {
             defs.extend(native_browser_tool_definitions());
         }
 
+        // `WS4.1` & `WS4.2`: On-demand whitebox `code_graph_query` and binary `manage_fuzz_campaign`
+        // sidecar operators — mounted STRICTLY when `RepoPath` / `BinaryFile` targets exist in Scope,
+        // preserving 0-byte schema overhead and exact KV-cache prefix invariance on blackbox Web Cases!
+        if matches!(role, ActorRole::Lead | ActorRole::Worker) {
+            let has_repo_target = state
+                .targets
+                .values()
+                .any(|t| matches!(t, holmes_kernel::TargetSpec::RepoPath { .. }));
+            let has_binary_target = state
+                .targets
+                .values()
+                .any(|t| matches!(t, holmes_kernel::TargetSpec::BinaryFile { .. }));
+            if has_repo_target {
+                defs.push(code_graph_query_tool_def());
+            }
+            if has_binary_target && allow_exec {
+                defs.push(manage_fuzz_campaign_tool_def());
+            }
+        }
+
         // Attach deterministically sorted/frozen external MCP tools and optional mission-scoped
         // extension tools for execution-capable actors.
         if allow_exec {
@@ -1361,6 +1385,8 @@ impl ToolExecutor {
                                     | "crystallize_tool"
                                     | "run_crystallized_tool"
                                     | "run_global_operator"
+                                    | "code_graph_query"
+                                    | "manage_fuzz_campaign"
                             )
                     }
                 }
@@ -1444,6 +1470,7 @@ fn tool_three_zone_sort_key(
             "nominate_global_operator" => 4,
             "browser_open_real" => 5,
             "browser_attach" => 6,
+            "manage_fuzz_campaign" => 7,
             _ => 100, // External non-`browser_close` `mcp__*` sorted deterministically by `name`
         };
         return (2, slot, name);
@@ -1489,10 +1516,73 @@ fn tool_three_zone_sort_key(
         "bind_capability_contract" => 37,
         "bind_prerequisite_set" => 38,
         "upsert_cross_origin_trust_edge" => 39,
+        "code_graph_query" => 40,
         _ if name.starts_with("mcp__") => 90,
         _ => 80,
     };
     (1, zone_b_slot, name)
+}
+
+pub(super) fn code_graph_query_tool_def() -> ToolDefinition {
+    ToolDefinition {
+        name: "code_graph_query".into(),
+        description: "Query the on-demand cached whitebox structural code graph (`<case_dir>/index/code_graph_<repo>.json`, `<= 4 KiB` bounded untrusted-isolated slices) for `TargetSpec::RepoPath` targets (`WS4.1`): `call_chain_slice`, `source_to_sink_paths` (including external SARIF/CPG dataflows), or `sibling_guard_anomaly` (locating sibling route handlers missing peer auth/orgId guards).".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["call_chain_slice", "source_to_sink_paths", "sibling_guard_anomaly"]
+                },
+                "repo_target_id": { "type": "string", "description": "Optional RepoPath target ID when multiple repos exist" },
+                "symbol": { "type": "string", "description": "Function/handler symbol name for `call_chain_slice`" },
+                "direction": { "type": "string", "enum": ["callees", "callers", "both"] },
+                "max_depth": { "type": "integer", "minimum": 1, "maximum": 4 },
+                "entry_pattern": { "type": "string", "description": "Optional route/symbol substring filter for `source_to_sink_paths`" },
+                "sink_class": {
+                    "type": "string",
+                    "enum": ["sql", "command", "deserialization", "path_traversal", "ssrf", "jwt_verify", "raw_eval"]
+                },
+                "router_or_module": { "type": "string", "description": "Optional file/route prefix filter for `sibling_guard_anomaly`" }
+            },
+            "required": ["action"]
+        }),
+    }
+}
+
+pub(super) fn manage_fuzz_campaign_tool_def() -> ToolDefinition {
+    ToolDefinition {
+        name: "manage_fuzz_campaign".into(),
+        description: "Manage an asynchronous non-blocking coverage-guided binary fuzzing campaign (`WS4.2`) against an authorized `TargetSpec::BinaryFile`: launch background iterations with LLM-authored semantic `seeds` and `dictionary` tokens without blocking turns, inject new seeds on coverage plateaus, and automatically distill deduplicated crashes into `VerificationSpec::CrashTrace` findings.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["start", "status", "inject_seeds", "stop"]
+                },
+                "campaign_id": { "type": "string" },
+                "binary_target_id": { "type": "string" },
+                "engine": {
+                    "type": "string",
+                    "enum": ["standalone_file", "standalone_stdin", "libfuzzer"]
+                },
+                "extra_args": { "type": "array", "items": { "type": "string" } },
+                "seeds": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "UTF-8 or `base64:<...>` seed payloads (`1..=32` per call)"
+                },
+                "dictionary": {
+                    "type": "array",
+                    "items": { "type": "string" }
+                },
+                "max_duration_secs": { "type": "integer", "minimum": 1, "maximum": 600 },
+                "max_iterations": { "type": "integer", "minimum": 1, "maximum": 50000 }
+            },
+            "required": ["action"]
+        }),
+    }
 }
 
 pub(super) fn http_workflow_tool_def() -> ToolDefinition {

@@ -14,6 +14,8 @@ mod v4_2_3_contract_closure;
 mod v4_3_1_mainline_hardening;
 mod v4_3_grounded_recon;
 mod v4_4_convergence;
+mod v4_5_1_conversion_convergence;
 mod v4_5_workflow_architecture;
+mod v4_6_four_ceilings_convergence;
 mod wave3_cognitive_architecture;
 mod web_surface_browser;

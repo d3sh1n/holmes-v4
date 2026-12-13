@@ -1693,6 +1693,7 @@ fn eval_fixture_ground_truth_and_decoys_trigger_only_through_their_requests() {
 
     let g11_spec = holmes_kernel::VerificationSpec::HttpRace {
         setup_steps: vec![holmes_kernel::HttpSequenceStep {
+            step_id: None,
             method: "POST".into(),
             url: format!("{}/api/v1/cart/lock-window", facts.origin),
             headers: auth_a_hdrs.clone(),
@@ -1711,6 +1712,7 @@ fn eval_fixture_ground_truth_and_decoys_trigger_only_through_their_requests() {
         }],
         race_requests: vec![
             holmes_kernel::HttpSequenceStep {
+                step_id: None,
                 method: "POST".into(),
                 url: format!("{}/api/v1/coupons/redeem-single", facts.origin),
                 headers: auth_a_hdrs.clone(),
@@ -1731,6 +1733,7 @@ fn eval_fixture_ground_truth_and_decoys_trigger_only_through_their_requests() {
         settle_ms: 50,
         min_winning_responses: 2,
         verify_steps: vec![holmes_kernel::HttpSequenceStep {
+            step_id: None,
             method: "GET".into(),
             url: format!("{}/api/v1/wallet/ledger", facts.origin),
             headers: auth_a_hdrs,

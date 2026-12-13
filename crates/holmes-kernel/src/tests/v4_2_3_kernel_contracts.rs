@@ -145,6 +145,7 @@ fn v423_p01_mutate_sequence_attack_step_only_reported_and_active_finding_no_issu
     let seq = VerificationSpec::HttpSequence {
         steps: vec![
             HttpSequenceStep {
+                step_id: None,
                 method: "PATCH".into(),
                 url: format!("{origin}/v1/projects/11111111-1111-4111-8111-111111111111"),
                 auth_profile: Some("user_a".into()),
@@ -159,6 +160,7 @@ fn v423_p01_mutate_sequence_attack_step_only_reported_and_active_finding_no_issu
                 expect_json_pointer_ne_var: BTreeMap::new(),
             },
             HttpSequenceStep {
+                step_id: None,
                 method: "GET".into(),
                 url: format!("{origin}/v1/projects"),
                 auth_profile: Some("user_b".into()),
@@ -173,6 +175,7 @@ fn v423_p01_mutate_sequence_attack_step_only_reported_and_active_finding_no_issu
                 expect_json_pointer_ne_var: BTreeMap::new(),
             },
             HttpSequenceStep {
+                step_id: None,
                 method: "PATCH".into(),
                 url: format!("{origin}/v1/projects/11111111-1111-4111-8111-111111111111"),
                 auth_profile: Some("user_b".into()),

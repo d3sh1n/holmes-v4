@@ -1,8 +1,10 @@
 use crate::tools::browser_auth::apply_auth_profile_for_url;
-use holmes_kernel::{CaseState, FindingClaimKind, FindingClass, TargetSpec, VerificationSpec};
+use holmes_kernel::{
+    CaseState, FindingClaimKind, FindingClass, HttpSequenceStep, TargetSpec, VerificationSpec,
+};
 use holmes_runtime::RuntimeBroker;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn coerce_json_string_map(raw: &Value) -> Option<serde_json::Map<String, Value>> {
     match raw {
@@ -354,12 +356,31 @@ pub(super) fn normalize_verification_spec_json(
                 .ok_or("async_oob verification spec requires `trigger_spec`")?;
             let norm_trigger =
                 normalize_verification_spec_json(broker, cur_state, raw_trigger, target_raw)?;
-            if matches!(norm_trigger, VerificationSpec::AsyncOob { .. }) {
-                return Err("async_oob `trigger_spec` cannot nest another `async_oob` spec".into());
+            if matches!(
+                norm_trigger,
+                VerificationSpec::AsyncOob { .. } | VerificationSpec::AsyncStatePoll { .. }
+            ) {
+                return Err("async_oob `trigger_spec` cannot nest another async spec".into());
             }
             let trigger_val = serde_json::to_value(norm_trigger)
                 .map_err(|e| format!("invalid async_oob trigger_spec: {e}"))?;
             obj.insert("trigger_spec".into(), trigger_val);
+        }
+        "async_state_poll" => {
+            for arr_key in ["trigger_steps", "witness_steps"] {
+                if let Some(arr) = obj.get_mut(arr_key).and_then(Value::as_array_mut) {
+                    normalize_http_sequence_steps_array(broker, arr, target_raw)?;
+                }
+            }
+            if let Some(nc_val) = obj.remove("negative_control_step")
+                && !nc_val.is_null()
+            {
+                let mut one = vec![nc_val];
+                normalize_http_sequence_steps_array(broker, &mut one, target_raw)?;
+                if let Some(norm_nc) = one.into_iter().next() {
+                    obj.insert("negative_control_step".into(), norm_nc);
+                }
+            }
         }
         "browser_check" => {
             if !obj.contains_key("start_url") {
@@ -438,16 +459,310 @@ pub(super) fn normalize_verification_spec_json(
         }
         _ => {}
     }
-    let spec: VerificationSpec =
+    let mut spec: VerificationSpec =
         serde_json::from_value(v).map_err(|e| format!("invalid verification spec: {e}"))?;
-    if matches!(
-        spec,
-        VerificationSpec::HttpRace { .. } | VerificationSpec::AsyncOob { .. }
-    ) {
-        spec.validate()
-            .map_err(|e| format!("invalid verification spec: {e}"))?;
-    }
+    canonicalize_verification_spec_bindings(&mut spec);
+    spec.validate()
+        .map_err(|e| format!("invalid verification spec: {e}"))?;
     Ok(spec)
+}
+
+#[derive(Clone, Debug)]
+struct StepBindingRecord {
+    canonical_prefix: String,
+    step_idx: usize,
+    step_id: Option<String>,
+    vars: BTreeSet<String>,
+    pointer_to_var: BTreeMap<String, String>,
+}
+
+fn normalize_declared_json_pointer(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty()
+        || t.starts_with("html_csrf:")
+        || t.starts_with("header:")
+        || t.starts_with("cookie:")
+    {
+        return None;
+    }
+    if t.starts_with('/') {
+        Some(t.to_string())
+    } else {
+        Some(format!("/{t}"))
+    }
+}
+
+fn dot_or_bracket_path_to_json_pointer(raw_path: &str) -> Option<String> {
+    let trimmed = raw_path.trim().trim_start_matches(['.', '/']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut segments: Vec<String> = Vec::new();
+    for part in trimmed.split(['.', '/']) {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let mut rest = p;
+        while let Some(b_open) = rest.find('[') {
+            let head = rest[..b_open].trim();
+            if !head.is_empty() {
+                segments.push(head.to_string());
+            }
+            let after = &rest[b_open + 1..];
+            let b_close = after.find(']')?;
+            let idx_tok = after[..b_close].trim().trim_matches(['\'', '"']);
+            if !idx_tok.is_empty() {
+                segments.push(idx_tok.to_string());
+            }
+            rest = &after[b_close + 1..];
+        }
+        let tail = rest.trim();
+        if !tail.is_empty() {
+            segments.push(tail.to_string());
+        }
+    }
+    (!segments.is_empty()).then(|| format!("/{}", segments.join("/")))
+}
+
+fn match_step_ref_index(step_ref: &str, rec: &StepBindingRecord) -> bool {
+    let sr = step_ref.trim();
+    if sr.is_empty() {
+        return false;
+    }
+    if rec.step_id.as_deref() == Some(sr) {
+        return true;
+    }
+    let idx_s = rec.step_idx.to_string();
+    sr == format!("s{idx_s}")
+        || sr == format!("step{idx_s}")
+        || sr == format!("step_{idx_s}")
+        || sr == format!("steps.{idx_s}")
+        || sr == format!("steps[{idx_s}]")
+}
+
+fn split_step_ref_and_tail(raw_key: &str) -> Option<(&str, &str)> {
+    let t = raw_key.trim();
+    if let Some(after_steps) = t.strip_prefix("steps.") {
+        let (idx_part, tail) = after_steps.split_once('.')?;
+        if !idx_part.is_empty() && idx_part.bytes().all(|b| b.is_ascii_digit()) {
+            let prefix_len = "steps.".len() + idx_part.len();
+            return Some((&t[..prefix_len], tail));
+        }
+    }
+    t.split_once('.')
+}
+
+/// Conservatively canonicalize step-qualified aliases (`{{s0.var}}`, `{{step_0.var}}`,
+/// `{{steps.0.var}}`, `{{steps[0].var}}`, `{{<step_id>.var}}`, and `{{steps.0.response.body.<ptr>}}`
+/// ONLY when `/<ptr>` is already explicitly declared in step `0`'s `extract_json_pointers`, `v4.5.1` `C1` & `R1`).
+fn resolve_canonical_step_var_key(
+    raw_key: &str,
+    available: &[StepBindingRecord],
+) -> Option<String> {
+    let trimmed = raw_key.trim();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed,
+            "random_uuid" | "random_slug" | "race_idx" | "race_uuid"
+        )
+        || trimmed.starts_with("graph:")
+    {
+        return None;
+    }
+    let (step_ref, tail) = split_step_ref_and_tail(trimmed)?;
+    let rec = available
+        .iter()
+        .rev()
+        .find(|r| match_step_ref_index(step_ref, r))?;
+
+    // 1. Direct variable match (`{{s0.token}}`, `{{steps[0].token}}`, `{{login.token}}` -> `step0.token` or `token`).
+    if rec.vars.contains(tail) {
+        return Some(if rec.canonical_prefix.is_empty() {
+            tail.to_string()
+        } else {
+            format!("{}.{tail}", rec.canonical_prefix)
+        });
+    }
+
+    // 2. Conservative response-body JSON path match (`R1`: ONLY resolves if `/<path>` is ALREADY
+    //    declared in `rec.pointer_to_var`; NEVER silently injects undeclared extractors).
+    let body_tail = tail
+        .strip_prefix("response.body.")
+        .or_else(|| tail.strip_prefix("response.body/"))
+        .or_else(|| tail.strip_prefix("response.json."))
+        .or_else(|| tail.strip_prefix("response.json/"))
+        .or_else(|| tail.strip_prefix("body."))
+        .or_else(|| tail.strip_prefix("body/"))
+        .or_else(|| tail.strip_prefix("json."))
+        .or_else(|| tail.strip_prefix("json/"))?;
+    let norm_ptr = dot_or_bracket_path_to_json_pointer(body_tail)?;
+    let declared_var = rec.pointer_to_var.get(&norm_ptr)?;
+    Some(if rec.canonical_prefix.is_empty() {
+        declared_var.clone()
+    } else {
+        format!("{}.{declared_var}", rec.canonical_prefix)
+    })
+}
+
+fn rewrite_template_str_bindings(raw: &str, available: &[StepBindingRecord]) -> String {
+    if !raw.contains("{{") {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 2..];
+        let Some(close) = after.find("}}") else {
+            out.push_str("{{");
+            rest = after;
+            break;
+        };
+        let key = after[..close].trim();
+        if let Some(canon) = resolve_canonical_step_var_key(key, available) {
+            out.push_str("{{");
+            out.push_str(&canon);
+            out.push_str("}}");
+        } else {
+            out.push_str("{{");
+            out.push_str(&after[..close]);
+            out.push_str("}}");
+        }
+        rest = &after[close + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn rewrite_single_step_bindings(step: &mut HttpSequenceStep, available: &[StepBindingRecord]) {
+    step.url = rewrite_template_str_bindings(&step.url, available);
+    for hv in step.headers.values_mut() {
+        *hv = rewrite_template_str_bindings(hv, available);
+    }
+    if let Some(ref mut b) = step.body {
+        *b = rewrite_template_str_bindings(b, available);
+    }
+    if let Some(ref mut n) = step.expect_body_contains {
+        *n = rewrite_template_str_bindings(n, available);
+    }
+    if let Some(ref mut n) = step.expect_body_not_contains {
+        *n = rewrite_template_str_bindings(n, available);
+    }
+    if let Some(ref mut h) = step.expect_header_contains {
+        *h = rewrite_template_str_bindings(h, available);
+    }
+    for val in step.expect_json_pointer_equals.values_mut() {
+        if let Some(s) = val.as_str() {
+            *val = Value::String(rewrite_template_str_bindings(s, available));
+        }
+    }
+    for var_ref in step.expect_json_pointer_ne_var.values_mut() {
+        if let Some(canon) = resolve_canonical_step_var_key(var_ref, available) {
+            *var_ref = canon;
+        }
+    }
+}
+
+fn build_step_binding_record(
+    idx: usize,
+    step: &HttpSequenceStep,
+    use_unqualified_prefix: bool,
+) -> StepBindingRecord {
+    let mut vars = BTreeSet::new();
+    let mut pointer_to_var = BTreeMap::new();
+    for (var_name, raw_expr) in &step.extract_json_pointers {
+        vars.insert(var_name.clone());
+        if let Some(norm_ptr) = normalize_declared_json_pointer(raw_expr) {
+            pointer_to_var
+                .entry(norm_ptr)
+                .or_insert_with(|| var_name.clone());
+        }
+    }
+    StepBindingRecord {
+        canonical_prefix: if use_unqualified_prefix {
+            String::new()
+        } else {
+            format!("step{idx}")
+        },
+        step_idx: idx,
+        step_id: step
+            .step_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        vars,
+        pointer_to_var,
+    }
+}
+
+fn canonicalize_verification_spec_bindings(spec: &mut VerificationSpec) {
+    match spec {
+        VerificationSpec::HttpSequence { steps } => {
+            let mut available = Vec::with_capacity(steps.len());
+            for (idx, step) in steps.iter_mut().enumerate() {
+                rewrite_single_step_bindings(step, &available);
+                available.push(build_step_binding_record(idx, step, false));
+            }
+        }
+        VerificationSpec::HttpRace {
+            setup_steps,
+            race_requests,
+            verify_steps,
+            ..
+        } => {
+            let mut setup_local = Vec::with_capacity(setup_steps.len());
+            for (idx, step) in setup_steps.iter_mut().enumerate() {
+                rewrite_single_step_bindings(step, &setup_local);
+                setup_local.push(build_step_binding_record(idx, step, false));
+            }
+            // Across phase boundaries (`setup_steps -> race_requests / verify_steps`), rewrite to
+            // unqualified `{{var}}` so `verify_steps`'s own `step0.*` index namespace never collides.
+            let setup_cross_phase: Vec<StepBindingRecord> = setup_steps
+                .iter()
+                .enumerate()
+                .map(|(idx, s)| build_step_binding_record(idx, s, true))
+                .collect();
+            for step in race_requests.iter_mut() {
+                rewrite_single_step_bindings(step, &setup_cross_phase);
+            }
+            let mut verify_available = setup_cross_phase;
+            for (idx, step) in verify_steps.iter_mut().enumerate() {
+                rewrite_single_step_bindings(step, &verify_available);
+                verify_available.push(build_step_binding_record(idx, step, false));
+            }
+        }
+        VerificationSpec::AsyncOob { trigger_spec, .. } => {
+            canonicalize_verification_spec_bindings(trigger_spec);
+        }
+        VerificationSpec::AsyncStatePoll {
+            trigger_steps,
+            witness_steps,
+            negative_control_step,
+            ..
+        } => {
+            let mut trig_local = Vec::with_capacity(trigger_steps.len());
+            for (idx, step) in trigger_steps.iter_mut().enumerate() {
+                rewrite_single_step_bindings(step, &trig_local);
+                trig_local.push(build_step_binding_record(idx, step, false));
+            }
+            let trig_cross_phase: Vec<StepBindingRecord> = trigger_steps
+                .iter()
+                .enumerate()
+                .map(|(idx, s)| build_step_binding_record(idx, s, true))
+                .collect();
+            let mut wit_available = trig_cross_phase;
+            for (idx, step) in witness_steps.iter_mut().enumerate() {
+                rewrite_single_step_bindings(step, &wit_available);
+                wit_available.push(build_step_binding_record(idx, step, false));
+            }
+            if let Some(nc) = negative_control_step.as_deref_mut() {
+                rewrite_single_step_bindings(nc, &wit_available);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Verify that `HttpReplay` / `BrowserCheck` URLs belong to Case Scope and match the host/origin
@@ -488,6 +803,59 @@ pub(super) fn sanitize_finding_target_input(raw: &str) -> String {
     s.to_string()
 }
 
+/// True when an initial step URL looks like an authentication/session bootstrap endpoint
+/// (`/login`, `/signin`, `/token`, `/oauth`, `/session`, `/csrf`) rather than a business resource (`R1`).
+fn is_auth_bootstrap_step_url(raw_u: &str) -> bool {
+    let sanitized = holmes_kernel::sanitize_sequence_template_url(raw_u);
+    let Ok(parsed) = url::Url::parse(sanitized.trim()) else {
+        return false;
+    };
+    let path_lc = parsed.path().to_ascii_lowercase();
+    path_lc.split('/').filter(|seg| !seg.is_empty()).any(|seg| {
+        matches!(
+            seg,
+            "login"
+                | "signin"
+                | "sign-in"
+                | "token"
+                | "oauth"
+                | "oidc"
+                | "sso"
+                | "session"
+                | "sessions"
+                | "csrf"
+                | "refresh"
+        )
+    })
+}
+
+/// True when `step` at `(idx, total_len)` inside `HttpSequence` is a claim-bearing effect or
+/// witness step eligible to anchor `finding.target` (`WS1.1` & `R1` — pure prerequisite/setup
+/// steps at `idx == 0` cannot anchor `finding.target` alone).
+fn is_claim_bearing_sequence_step(
+    idx: usize,
+    total_len: usize,
+    step: &holmes_kernel::HttpSequenceStep,
+) -> bool {
+    let m_up = step.method.trim().to_ascii_uppercase();
+    let is_mutating = matches!(m_up.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
+    let has_strong_witness = step_carries_strong_bac_witness(step)
+        || step
+            .expect_body_not_contains
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+
+    if idx == 0 && total_len >= 2 {
+        // Step 0 is eligible as an attack anchor ONLY when it mutates a non-auth-bootstrap
+        // resource without merely minting extracted tokens/IDs for downstream steps (`R1`).
+        return is_mutating
+            && step.extract_json_pointers.is_empty()
+            && !is_auth_bootstrap_step_url(&step.url);
+    }
+
+    is_mutating || has_strong_witness || idx + 1 == total_len
+}
+
 pub(super) fn validate_verification_target_binding(
     state: &holmes_kernel::CaseState,
     target_raw: &str,
@@ -495,45 +863,164 @@ pub(super) fn validate_verification_target_binding(
 ) -> std::result::Result<(), String> {
     let sanitized_target = sanitize_finding_target_input(target_raw);
     let target_raw = sanitized_target.as_str();
-    let urls_to_check: Vec<String> = match spec {
-        VerificationSpec::HttpReplay { url, .. } => vec![url.clone()],
-        VerificationSpec::HttpSequence { steps } => steps
-            .iter()
-            .map(|s| holmes_kernel::sanitize_sequence_template_url(&s.url))
-            .collect(),
+    match spec {
+        VerificationSpec::HttpReplay {
+            url,
+            negative_control_url,
+            ..
+        } => {
+            let clean_pos = holmes_kernel::sanitize_sequence_template_url(url);
+            validate_single_verification_url_binding(state, target_raw, &clean_pos)?;
+            if let Some(neg_u) = negative_control_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let clean_neg = holmes_kernel::sanitize_sequence_template_url(neg_u);
+                validate_verification_url_in_scope(state, &clean_neg)?;
+            }
+            Ok(())
+        }
+        VerificationSpec::BrowserCheck { start_url, .. } => {
+            validate_single_verification_url_binding(state, target_raw, start_url)
+        }
+        VerificationSpec::HttpSequence { steps } => {
+            // 1. Universal Scope Containment: EVERY step must belong to authorized Case Scope (`WS1.1`).
+            let mut sanitized_urls = Vec::with_capacity(steps.len());
+            for s in steps {
+                let clean_u = holmes_kernel::sanitize_sequence_template_url(&s.url);
+                validate_verification_url_in_scope(state, &clean_u)?;
+                sanitized_urls.push(clean_u);
+            }
+            // 2. Existential Claim-Bearing Effect/Witness Anchor (`WS1.1` & `R1`):
+            //    At least one non-setup effect/witness step MUST match `finding.target`.
+            let mut last_mismatch_err: Option<String> = None;
+            let mut anchored_on_effect = false;
+            for (idx, (step, clean_u)) in steps.iter().zip(sanitized_urls.iter()).enumerate() {
+                if !is_claim_bearing_sequence_step(idx, steps.len(), step) {
+                    continue;
+                }
+                match validate_url_matches_finding_target(target_raw, clean_u) {
+                    Ok(()) => {
+                        anchored_on_effect = true;
+                        break;
+                    }
+                    Err(e) => {
+                        if last_mismatch_err.is_none() {
+                            last_mismatch_err = Some(e);
+                        }
+                    }
+                }
+            }
+            if anchored_on_effect {
+                Ok(())
+            } else {
+                Err(last_mismatch_err.unwrap_or_else(|| {
+                    format!(
+                        "http_sequence has no claim-bearing effect/witness step matching finding target '{target_raw}' (setup-only step 0 cannot anchor target alone)"
+                    )
+                }))
+            }
+        }
         VerificationSpec::HttpRace {
             setup_steps,
             race_requests,
             verify_steps,
             ..
-        } => setup_steps
-            .iter()
-            .chain(race_requests.iter())
-            .chain(verify_steps.iter())
-            .map(|s| holmes_kernel::sanitize_sequence_template_url(&s.url))
-            .collect(),
-        VerificationSpec::AsyncOob { trigger_spec, .. } => {
-            return validate_verification_target_binding(state, target_raw, trigger_spec);
+        } => {
+            // 1. Universal Scope Containment across setup, race, and verify steps.
+            for s in setup_steps
+                .iter()
+                .chain(race_requests.iter())
+                .chain(verify_steps.iter())
+            {
+                let clean_u = holmes_kernel::sanitize_sequence_template_url(&s.url);
+                validate_verification_url_in_scope(state, &clean_u)?;
+            }
+            // 2. Existential Effect/Witness Anchor (`R1`): `setup_steps` can NEVER anchor
+            //    `finding.target`; at least one `race_request` or `verify_step` must match!
+            let mut last_err: Option<String> = None;
+            for s in race_requests.iter().chain(verify_steps.iter()) {
+                let clean_u = holmes_kernel::sanitize_sequence_template_url(&s.url);
+                match validate_url_matches_finding_target(target_raw, &clean_u) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        if last_err.is_none() {
+                            last_err = Some(e);
+                        }
+                    }
+                }
+            }
+            Err(last_err.unwrap_or_else(|| {
+                format!(
+                    "http_race has no race_requests or verify_steps matching finding target '{target_raw}' (setup_steps cannot anchor target)"
+                )
+            }))
         }
-        VerificationSpec::BrowserCheck { start_url, .. } => vec![start_url.clone()],
-        _ => Vec::new(),
-    };
-    if urls_to_check.is_empty() {
-        return Ok(());
+        VerificationSpec::AsyncOob { trigger_spec, .. } => {
+            validate_verification_target_binding(state, target_raw, trigger_spec)
+        }
+        VerificationSpec::AsyncStatePoll {
+            trigger_steps,
+            witness_steps,
+            negative_control_step,
+            ..
+        } => {
+            for s in trigger_steps
+                .iter()
+                .chain(witness_steps.iter())
+                .chain(negative_control_step.iter().map(AsRef::as_ref))
+            {
+                let clean_u = holmes_kernel::sanitize_sequence_template_url(&s.url);
+                validate_verification_url_in_scope(state, &clean_u)?;
+            }
+            let mut last_err: Option<String> = None;
+            for (idx, s) in trigger_steps.iter().enumerate() {
+                let is_setup_only = idx == 0
+                    && trigger_steps.len() > 1
+                    && (!matches!(
+                        s.method.trim().to_ascii_uppercase().as_str(),
+                        "POST" | "PUT" | "PATCH" | "DELETE"
+                    ) || !s.extract_json_pointers.is_empty()
+                        || is_auth_bootstrap_step_url(&s.url));
+                if is_setup_only {
+                    continue;
+                }
+                let clean_u = holmes_kernel::sanitize_sequence_template_url(&s.url);
+                match validate_url_matches_finding_target(target_raw, &clean_u) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        if last_err.is_none() {
+                            last_err = Some(e);
+                        }
+                    }
+                }
+            }
+            for s in witness_steps {
+                let clean_u = holmes_kernel::sanitize_sequence_template_url(&s.url);
+                match validate_url_matches_finding_target(target_raw, &clean_u) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        if last_err.is_none() {
+                            last_err = Some(e);
+                        }
+                    }
+                }
+            }
+            Err(last_err.unwrap_or_else(|| {
+                format!(
+                    "async_state_poll has no non-setup trigger_steps or witness_steps matching finding target '{target_raw}'"
+                )
+            }))
+        }
+        _ => Ok(()),
     }
-    for raw_u in &urls_to_check {
-        validate_single_verification_url_binding(state, target_raw, raw_u)?;
-    }
-    Ok(())
 }
 
-pub(super) fn validate_single_verification_url_binding(
+pub(super) fn validate_verification_url_in_scope(
     state: &holmes_kernel::CaseState,
-    target_raw: &str,
     raw_u: &str,
-) -> std::result::Result<(), String> {
-    let sanitized_target = sanitize_finding_target_input(target_raw);
-    let target_raw = sanitized_target.as_str();
+) -> std::result::Result<(String, Option<u16>), String> {
     let parsed_spec = url::Url::parse(raw_u.trim())
         .map_err(|e| format!("verification URL '{raw_u}' is invalid: {e}"))?;
     let spec_host = parsed_spec
@@ -556,7 +1043,15 @@ pub(super) fn validate_single_verification_url_binding(
             "verification URL '{raw_u}' is outside authorized Case Scope"
         ));
     }
-    let ft = target_raw.trim();
+    Ok((spec_host, spec_port))
+}
+
+pub(super) fn validate_url_matches_finding_target(
+    target_raw: &str,
+    raw_u: &str,
+) -> std::result::Result<(), String> {
+    let sanitized_target = sanitize_finding_target_input(target_raw);
+    let ft = sanitized_target.trim();
     if ft.is_empty()
         || ft == "*"
         || ft.starts_with("org:")
@@ -567,6 +1062,16 @@ pub(super) fn validate_single_verification_url_binding(
     {
         return Ok(());
     }
+    let parsed_spec = url::Url::parse(raw_u.trim())
+        .map_err(|e| format!("verification URL '{raw_u}' is invalid: {e}"))?;
+    let spec_host = parsed_spec
+        .host_str()
+        .ok_or_else(|| format!("verification URL '{raw_u}' has no host"))?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    let spec_port = parsed_spec.port_or_known_default();
+
     if ft.contains(char::is_whitespace) || ft.contains(',') {
         return Err(format!(
             "finding target '{ft}' must be a single canonical origin, hostname, or target key without spaces or commas"
@@ -616,6 +1121,15 @@ pub(super) fn validate_single_verification_url_binding(
     Ok(())
 }
 
+pub(super) fn validate_single_verification_url_binding(
+    state: &holmes_kernel::CaseState,
+    target_raw: &str,
+    raw_u: &str,
+) -> std::result::Result<(), String> {
+    validate_verification_url_in_scope(state, raw_u)?;
+    validate_url_matches_finding_target(target_raw, raw_u)
+}
+
 pub(super) fn is_weak_structural_bac_needle(raw: &str) -> bool {
     holmes_kernel::is_weak_structural_bac_needle(raw)
 }
@@ -638,12 +1152,36 @@ pub(crate) fn validate_http_replay_truth_gate_precheck(
             class,
             FindingClass::BrokenAccessControl | FindingClass::PrivilegeEscalation
         ) {
-            for (idx, step) in steps.iter().enumerate() {
-                if let Some(needle) = step.expect_body_contains.as_deref()
-                    && is_weak_structural_bac_needle(needle)
-                {
+            let first_weak = steps.iter().enumerate().find_map(|(idx, step)| {
+                step.expect_body_contains
+                    .as_deref()
+                    .filter(|n| is_weak_structural_bac_needle(n))
+                    .map(|n| (idx, n))
+            });
+            if let Some((bad_idx, bad_needle)) = first_weak {
+                let has_mutation_witness = sequence_satisfies_state_mutation_witness(steps);
+                let any_strong_step = steps.iter().any(step_carries_strong_bac_witness);
+                let has_status_diff = sequence_has_status_differential(steps);
+                let last_step = steps.last().expect("2..=4 steps checked by validate()");
+                let last_is_readonly = matches!(
+                    last_step.method.trim().to_ascii_uppercase().as_str(),
+                    "GET" | "HEAD"
+                );
+                let last_is_weak_only = last_step
+                    .expect_body_contains
+                    .as_deref()
+                    .is_some_and(is_weak_structural_bac_needle)
+                    && last_step
+                        .expect_header_contains
+                        .as_deref()
+                        .is_none_or(|s| s.trim().is_empty())
+                    && last_step.expect_json_pointer_equals.is_empty()
+                    && last_step.expect_json_pointer_ne_var.is_empty();
+                let has_valid_readback_witness =
+                    any_strong_step && (!last_is_readonly || !last_is_weak_only || has_status_diff);
+                if !has_mutation_witness && !has_valid_readback_witness {
                     return Err(format!(
-                        "Rejected by Truth Gate #2: `{class:?}` http_sequence step {idx} `expect_body_contains` ('{needle}') is a generic JSON key or structural token. Supply a victim-specific literal, `{{{{random_slug}}}}`, `{{{{extracted_var}}}}`, `expect_json_pointer_equals`, `expect_json_pointer_ne_var`, or status transition (e.g. 200 -> 204 -> 404)."
+                        "Rejected by Truth Gate #2: `{class:?}` http_sequence step {bad_idx} `expect_body_contains` ('{bad_needle}') is a generic JSON key or structural token without a strong readback/state-mutation witness step. Supply a victim-specific literal, `{{{{random_slug}}}}`, `{{{{extracted_var}}}}`, `expect_json_pointer_equals`, `expect_json_pointer_ne_var`, or status transition (e.g. 200 -> 204 -> 404) on the witness step."
                     ));
                 }
             }
@@ -815,6 +1353,184 @@ pub(super) fn dedup_only_probe(target_raw: &str) -> VerificationSpec {
     }
 }
 
+fn step_carries_strong_bac_witness(step: &holmes_kernel::HttpSequenceStep) -> bool {
+    let strong_body = step
+        .expect_body_contains
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|n| !n.is_empty() && (!is_weak_structural_bac_needle(n) || n.contains("{{")));
+    let strong_hdr = step
+        .expect_header_contains
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|h| !h.is_empty());
+    strong_body
+        || strong_hdr
+        || !step.expect_json_pointer_ne_var.is_empty()
+        || !step.expect_json_pointer_equals.is_empty()
+}
+
+fn sequence_has_status_differential(steps: &[holmes_kernel::HttpSequenceStep]) -> bool {
+    let mut first_status: Option<u16> = None;
+    for st in steps.iter().filter_map(|s| s.expect_status) {
+        match first_status {
+            None => first_status = Some(st),
+            Some(prev) if prev != st => return true,
+            Some(_) => {}
+        }
+    }
+    false
+}
+
+fn canonicalize_resource_id_token(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("{{")
+        .and_then(|s| s.strip_suffix("}}"))
+    {
+        let base = inner
+            .trim()
+            .rsplit_once('.')
+            .map(|(_, v)| v)
+            .unwrap_or_else(|| inner.trim());
+        return format!("{{{{{base}}}}}");
+    }
+    trimmed.to_ascii_lowercase()
+}
+
+fn looks_like_resource_id_segment(seg: &str) -> bool {
+    let t = seg.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if t.contains("{{") && t.contains("}}") {
+        return true;
+    }
+    if matches!(
+        t.to_ascii_lowercase().as_str(),
+        "v1" | "v2" | "v3" | "v4" | "api" | "rest" | "graphql" | "rpc"
+    ) {
+        return false;
+    }
+    if t.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    // UUID / hex (>= 12 hex digits ignoring '-')
+    let hex_digits = t.bytes().filter(|b| b.is_ascii_hexdigit()).count();
+    if t.len() >= 12 && hex_digits >= 12 && t.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+        return true;
+    }
+    // Prefixed object IDs such as `proj-8801`, `org-victim-99`, `usr_1024`, `org-victim`
+    if let Some((prefix, suffix)) = t.split_once(['-', '_'])
+        && prefix.len() <= 8
+        && !suffix.is_empty()
+        && (suffix.bytes().any(|b| b.is_ascii_digit())
+            || matches!(
+                prefix.to_ascii_lowercase().as_str(),
+                "org" | "proj" | "usr" | "user" | "acct" | "item" | "ord" | "doc" | "team"
+            ))
+    {
+        return true;
+    }
+    false
+}
+
+struct ResourceUrlIdentity {
+    origin: (String, String, Option<u16>),
+    resource_nouns: Vec<String>,
+    id_tokens: Vec<String>,
+    query_ids: BTreeMap<String, String>,
+}
+
+fn extract_resource_url_identity(raw_url: &str) -> Option<ResourceUrlIdentity> {
+    let san = holmes_kernel::sanitize_sequence_template_url(raw_url.trim());
+    let parsed_san = url::Url::parse(&san).ok()?;
+    let host = parsed_san.host_str()?.to_ascii_lowercase();
+    let origin = (
+        parsed_san.scheme().to_ascii_lowercase(),
+        host,
+        parsed_san.port_or_known_default(),
+    );
+
+    let without_frag = raw_url.trim().split('#').next().unwrap_or("");
+    let (before_q, query_opt) = match without_frag.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (without_frag, None),
+    };
+    let path_part = before_q
+        .find("://")
+        .and_then(|i| before_q[i + 3..].find('/').map(|j| &before_q[i + 3 + j..]))
+        .unwrap_or("/");
+
+    let mut resource_nouns = Vec::new();
+    let mut id_tokens = Vec::new();
+    for seg in path_part.split('/').filter(|s| !s.is_empty()) {
+        if looks_like_resource_id_segment(seg) {
+            id_tokens.push(canonicalize_resource_id_token(seg));
+        } else {
+            let lc = seg.to_ascii_lowercase();
+            if !matches!(
+                lc.as_str(),
+                "api" | "v1" | "v2" | "v3" | "v4" | "rest" | "public" | "internal"
+            ) {
+                resource_nouns.push(lc);
+            }
+        }
+    }
+
+    let mut query_ids = BTreeMap::new();
+    if let Some(q) = query_opt {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                let kl = k.trim().to_ascii_lowercase();
+                if (kl == "id" || kl.ends_with("_id") || kl.ends_with("id")) && !v.trim().is_empty()
+                {
+                    query_ids.insert(kl, canonicalize_resource_id_token(v));
+                }
+            }
+        }
+    }
+
+    Some(ResourceUrlIdentity {
+        origin,
+        resource_nouns,
+        id_tokens,
+        query_ids,
+    })
+}
+
+/// True iff two steps target the same origin + compatible resource family without conflicting
+/// concrete object IDs (`v4.5.1` `C2` & `R2`: prevents cross-object false pass on Witness C/D).
+fn steps_bind_same_resource_identity(url_a: &str, url_b: &str) -> bool {
+    let (Some(id_a), Some(id_b)) = (
+        extract_resource_url_identity(url_a),
+        extract_resource_url_identity(url_b),
+    ) else {
+        return false;
+    };
+    if id_a.origin != id_b.origin {
+        return false;
+    }
+    if let (Some(n_a), Some(n_b)) = (id_a.resource_nouns.first(), id_b.resource_nouns.first())
+        && n_a != n_b
+    {
+        return false;
+    }
+    for (ia, ib) in id_a.id_tokens.iter().zip(id_b.id_tokens.iter()) {
+        if ia != ib {
+            return false;
+        }
+    }
+    for (qk, va) in &id_a.query_ids {
+        if let Some(vb) = id_b.query_ids.get(qk)
+            && va != vb
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn is_candidate_mutation_step(step: &holmes_kernel::HttpSequenceStep) -> bool {
     let m = step.method.trim().to_ascii_uppercase();
     matches!(m.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") || step.url.contains('?')
@@ -956,6 +1672,7 @@ fn sequence_satisfies_state_mutation_witness(steps: &[holmes_kernel::HttpSequenc
             if r_idx < m_idx
                 || (!m_is_write && r_idx == m_idx)
                 || r_step.expect_json_pointer_equals.is_empty()
+                || !steps_bind_same_resource_identity(&m_step.url, &r_step.url)
             {
                 continue;
             }
@@ -964,10 +1681,11 @@ fn sequence_satisfies_state_mutation_witness(steps: &[holmes_kernel::HttpSequenc
                     continue;
                 }
                 let prior_diff_baseline = steps[..m_idx].iter().any(|b_step| {
-                    b_step
-                        .expect_json_pointer_equals
-                        .get(ptr)
-                        .is_some_and(|bv| bv != val)
+                    steps_bind_same_resource_identity(&b_step.url, &r_step.url)
+                        && b_step
+                            .expect_json_pointer_equals
+                            .get(ptr)
+                            .is_some_and(|bv| bv != val)
                 });
                 if has_http_write_step || prior_diff_baseline {
                     return true;
@@ -976,23 +1694,26 @@ fn sequence_satisfies_state_mutation_witness(steps: &[holmes_kernel::HttpSequenc
         }
     }
 
-    // Witness D: `expect_json_pointer_ne_var` proving pre-mutation baseline -> post-mutation readback change.
+    // Witness D: `expect_json_pointer_ne_var` proving pre-mutation baseline -> post-mutation readback change
+    // on the same bound resource identity (`R2`).
     for (r_idx, r_step) in steps.iter().enumerate() {
         if r_step.expect_json_pointer_ne_var.is_empty() {
             continue;
         }
         for var_ref in r_step.expect_json_pointer_ne_var.values() {
             let base_var = var_ref
-                .split_once('.')
+                .rsplit_once('.')
                 .map(|(_, v)| v)
                 .unwrap_or(var_ref.as_str());
-            let baseline_idx = steps[..r_idx]
-                .iter()
-                .position(|b| b.extract_json_pointers.contains_key(base_var));
+            let baseline_idx = steps[..r_idx].iter().position(|b| {
+                b.extract_json_pointers.contains_key(base_var)
+                    && steps_bind_same_resource_identity(&b.url, &r_step.url)
+            });
             if let Some(b_idx) = baseline_idx
-                && steps[b_idx + 1..=r_idx]
-                    .iter()
-                    .any(is_candidate_mutation_step)
+                && steps[b_idx + 1..=r_idx].iter().any(|m| {
+                    is_candidate_mutation_step(m)
+                        && steps_bind_same_resource_identity(&m.url, &r_step.url)
+                })
             {
                 return true;
             }

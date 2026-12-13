@@ -61,6 +61,18 @@ pub struct HttpCohortTelemetry {
     pub local_write_spread_us: u64,
     pub response_spread_ms: u64,
     pub status_histogram: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub negotiated_protocol: String,
+    #[serde(default)]
+    pub coalesced_final_record_bytes: usize,
+    #[serde(default)]
+    pub single_syscall_release: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded_from: Option<String>,
+    /// Always `true` (`R3`): client-side single-record or last-byte release never guarantees
+    /// simultaneous server-side transaction execution without persistent `verify_steps` readback.
+    #[serde(default)]
+    pub client_dispatch_only: bool,
 }
 
 /// Combined batch response and client-side cohort telemetry.
@@ -179,15 +191,19 @@ impl RuntimeBroker {
             )));
         }
 
-        let up_cfg_opt = self.effective_upstream_proxy_config_checked(&state)?;
-        let mut prepared: Vec<(
+        type PreparedCohortStream = (
             usize,
             Option<String>,
             HttpProbeRequest,
+            Url,
             String,
             String,
+            BTreeMap<String, String>,
+            Option<std::net::SocketAddr>,
             bool,
-        )> = Vec::with_capacity(expanded_raw.len());
+        );
+        let up_cfg_opt = self.effective_upstream_proxy_config_checked(&state)?;
+        let mut prepared: Vec<PreparedCohortStream> = Vec::with_capacity(expanded_raw.len());
         let mut any_mutating = false;
 
         for (idx, (label, mut req)) in expanded_raw.into_iter().enumerate() {
@@ -277,8 +293,8 @@ impl RuntimeBroker {
                 }
             }
 
+            let mut probe_hdrs = req.headers.clone();
             if let Some(ref role_name) = req.auth_role {
-                let mut probe_hdrs = req.headers.clone();
                 self.inject_optional_vault_role_headers_for_url(
                     role_name,
                     parsed.as_str(),
@@ -305,14 +321,31 @@ impl RuntimeBroker {
                 eff_proxy,
             )
             .await?;
-            if pinned_addrs.is_empty() && !has_tunnel_capable_upstream_proxy(eff_proxy, &host) {
+            let has_active_proxy_tunnel = has_tunnel_capable_upstream_proxy(eff_proxy, &host);
+            if pinned_addrs.is_empty() && !has_active_proxy_tunnel {
                 return Err(RuntimeError::Denied(format!(
                     "cohort request #{idx} ('{host}:{port}') resolved zero pinned addresses without an active CONNECT/SOCKS5h tunnel (fail-closed)"
                 )));
             }
+            let direct_pinned_addr = if has_active_proxy_tunnel {
+                None
+            } else {
+                pinned_addrs.first().copied()
+            };
+            let tls_insecure = up_cfg_opt.as_ref().is_some_and(|c| c.tls_insecure);
 
             let role = endpoint_role(req.auth_role.as_deref(), actor);
-            prepared.push((idx, label, req, method_upper, role, use_no_proxy));
+            prepared.push((
+                idx,
+                label,
+                req,
+                parsed,
+                method_upper,
+                role,
+                probe_hdrs,
+                direct_pinned_addr,
+                tls_insecure,
+            ));
         }
 
         if any_mutating
@@ -328,13 +361,74 @@ impl RuntimeBroker {
         let stream_count = prepared.len();
         let settle_ms = options.settle_ms.clamp(10, 250);
         let fail_warmup_idx = options.fail_warmup_at_index;
+
+        // Deterministic pre-dispatch warmup check (`14.5`): cancel whole cohort with zero packets
+        // on any warmup error BEFORE opening raw H2/H1 sockets or spawning burst tasks.
+        if let Some(bad_idx) = fail_warmup_idx
+            && bad_idx < stream_count
+        {
+            return Err(RuntimeError::Denied(format!(
+                "cohort stream #{bad_idx} failed warmup precheck"
+            )));
+        }
+
+        // `WS2.1` & `R3`: Dispatch physical low-level `H2SinglePacket` / `H1LastByte` wire engine
+        // whenever all streams have direct pinned addresses (no active upstream proxy tunnel).
+        if matches!(
+            options.mode,
+            HttpRaceMode::H2SinglePacket | HttpRaceMode::H1LastByte
+        ) && prepared.iter().all(|p| p.7.is_some())
+        {
+            let raw_streams: Vec<crate::broker::raw_race_transport::PreparedRaceStream> = prepared
+                .into_iter()
+                .map(
+                    |(
+                        idx,
+                        label,
+                        req,
+                        parsed_url,
+                        method_upper,
+                        role,
+                        sent_headers,
+                        addr,
+                        tls_insecure,
+                    )| {
+                        crate::broker::raw_race_transport::PreparedRaceStream {
+                            index: idx,
+                            label,
+                            req,
+                            parsed_url,
+                            method_upper,
+                            role,
+                            sent_headers,
+                            pinned_addr: addr.expect("checked Some above"),
+                            tls_insecure,
+                        }
+                    },
+                )
+                .collect();
+            let parent_attempt_id = crate::broker::current_active_attempt_id();
+            let fut = self.execute_raw_wire_race_cohort(
+                actor,
+                actor_id,
+                options.mode == HttpRaceMode::H2SinglePacket,
+                settle_ms,
+                started,
+                raw_streams,
+            );
+            return match parent_attempt_id {
+                Some(aid) => crate::broker::with_active_attempt_id(aid, fut).await,
+                None => fut.await,
+            };
+        }
+
         let parent_attempt_id = crate::broker::current_active_attempt_id();
         let barrier = Arc::new(Barrier::new(stream_count));
         let aborted = Arc::new(AtomicBool::new(false));
         let (gate_tx, gate_rx) = watch::channel(CohortGateState::Warming);
 
         let mut handles = Vec::with_capacity(stream_count);
-        for (idx, label, req, method_upper, role, _use_no_proxy) in prepared {
+        for (idx, label, req, _parsed, method_upper, role, _hdrs, _addr, _tls_insec) in prepared {
             let broker = self.clone();
             let actor_id_owned = actor_id.to_string();
             let barrier_cl = Arc::clone(&barrier);
@@ -516,11 +610,13 @@ impl RuntimeBroker {
             }
         }
 
-        let mode_str = match options.mode {
+        let requested_mode_str = match options.mode {
             HttpRaceMode::H2SinglePacket => "h2_single_packet",
             HttpRaceMode::H1LastByte => "h1_last_byte",
             HttpRaceMode::ConcurrentBurst => "concurrent_burst",
         };
+        let degraded_from =
+            (options.mode != HttpRaceMode::ConcurrentBurst).then(|| requested_mode_str.to_string());
 
         Ok(HttpCohortResponse {
             batch: HttpBatchResponse {
@@ -530,11 +626,16 @@ impl RuntimeBroker {
                 duration_ms: started.elapsed().as_millis() as u64,
             },
             telemetry: HttpCohortTelemetry {
-                coordination_mode: mode_str.to_string(),
+                coordination_mode: "concurrent_burst".to_string(),
                 stream_count,
                 local_write_spread_us,
                 response_spread_ms,
                 status_histogram,
+                negotiated_protocol: "reqwest_pool".to_string(),
+                coalesced_final_record_bytes: 0,
+                single_syscall_release: false,
+                degraded_from,
+                client_dispatch_only: true,
             },
         })
     }

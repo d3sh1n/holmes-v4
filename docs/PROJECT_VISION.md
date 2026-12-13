@@ -1,6 +1,6 @@
 # Holmes v4 项目设想与架构蓝图（Project Vision & Architectural Blueprint）
 
-> 架构版本：`v4.5`
+> 架构版本：`v4.6`
 > 适用仓库：`holmes-v4`（Rust 四层确定性工作区 + 内嵌 React 19 三维指挥舱控制台 + 内置 Zero-Keyring 原生 Rust CDP 浏览器逆向引擎）
 > 关联文档：[系统架构设计](ARCHITECTURE_DESIGN.md) · [多智能体与浏览器设计](AGENT_AND_BROWSER_DESIGN.md) · [认知模型与证据数据面设计](COGNITIVE_ARCHITECTURE_OPTIMIZATION.md) · [声明式工作流与价值调度设计](WORKFLOW_ARCHITECTURE_NEXT_GEN.md) · [工程规范与验收矩阵](COLLABORATION_PLAN.md)
 
@@ -32,7 +32,7 @@
 ```mermaid
 flowchart LR
     Op["人类安全研究员 (三维指挥舱 · 投喂凭证 · 策略签字)"]
-    subgraph Platform["Holmes v4 单二进制安全研究工作台 (v4.5)"]
+    subgraph Platform["Holmes v4 单二进制安全研究工作台 (v4.6)"]
         Pod["3D Mission Control Pod (Autonomous / Directed / Solo · 在线热扩缩)"]
         Sup["Lead 主控官 (VIP 0ms 响应 · 监督分权)"]
         Strat["Strategist + VoI 调度器 + E7.5 图谱链合成"]
@@ -90,7 +90,7 @@ flowchart LR
 平台按严格安全边界分层演进：
 1. **L1 案件沙箱工具与工作流结晶**：支持现场结晶可复用声明式 `WirePlanSpec`（`crystallize_wire_plan`）或沙箱辅助脚本；
 2. **L2 平台受控进化仓（`PlatformEvolutionStore`）**：跨案通用只读算子经 Python AST / Bash 静态安全审计并强制人工审批启用，与版本化 `TacticalPlaybookSpec`、`EvolutionTuning` 共同写入 BLAKE3 哈希链 `audit.jsonl`；
-3. **L3 跨案图谱合成与双重稳健 `Champion/Challenger` 晋升门禁**：`Signed` 漏洞自动脱敏提炼为含参数化 `MechanismTemplate` 的经验卡存入 `Mind Palace`，由流式 `E7.5 EstateChainSynthesizer` 驱动跨源跳板与变体回归合成；`AttemptLifecycleJoiner` 基于含成熟窗口与案件聚类标准误的双重稳健（Doubly-Robust）估计评估战法净收益，任何 `Challenger` 晋升必须同时通过统计置信下界、固定靶场标尺验证与操作员显式审批。
+3. **L3 跨案图谱合成、双重稳健 LCB Bandit 战法路由与 `Champion/Challenger` 晋升门禁**：`Signed` 漏洞自动脱敏提炼为含参数化 `MechanismTemplate` 的经验卡存入 `Mind Palace`（配合零引用长曝光经验衰减抑制上下文噪音），由流式 `E7.5 EstateChainSynthesizer` 结合跨案技术栈与认证机制拓扑驱动变体回归合成；`PlatformEvolutionStore` 基于含 SUTVA 方差膨胀修正的案件聚类双重稳健置信下界（$\text{LCB}_{95\%}$）动态排序战法挂载并自动软隔离（`SoftQuarantine`）负效用高噪卡片（同时保留操作员 `operator_pinned` 免疫通道与 $10\%$ 探索抽样），任何 `Challenger` 晋升必须同时通过统计置信下界、固定靶场标尺验证与操作员显式审批。
 
 ---
 
@@ -101,7 +101,7 @@ flowchart LR
 | **确定性事实与认知图内核** | BLAKE3 哈希链追加账本、增量尾重放缓存、一等 `Attempt` 与 `EvidenceLink`、`AttemptSettlementCommitted` 原子栅栏、七级 `CoverageEvidenceLevel`、可重建 `ProjectionSqliteIndex`、三层有界 `ReconMemory` |
 | **协议保真与会话数据流** | 物理锚点 `OriginProtocolExtractors`（单端点 256 `op:*` 独立槽位 + 动态业务软拒绝现算）、零明文秘密 `ParameterDataflowGraph`（`SecretMaterialRef`）、双向 `OriginSessionBus`（HTTP / Vault / CDP 活体签名与单槽 CoW 隔离） |
 | **声明式工作流与科学对照** | 图灵不完备 `WirePlanSpec`（`http_workflow` $\le 12$ 步 DAG + `WirePlanExecution` 断点幂等恢复 + `crystallize_wire_plan`）、构造期对称 `DifferentialExperiment`、冻结实体/刷新 Nonce 验证规约零转录编译、子意图 `Stage 0..k-1` 0-Token 状态水合 |
-| **高阶安全实验与浏览器逆向** | Zero-Keyring 原生 Rust CDP 隔离浏览器与主世界加解密/网络 Hook、有界灰盒路由契约扫描（`web_greybox`）、独立端口因果 `PersistentOobDaemon`（三层防自激 + `WaitingAsyncOob`）、客户端栅栏协调并发竞态实验（`ConcurrencyCohort`） |
+| **高阶安全实验、白盒切片与浏览器逆向** | Zero-Keyring 原生 Rust CDP 隔离浏览器与主世界加解密/网络 Hook、有界灰盒路由契约扫描（`web_greybox`）、按需挂载白盒代码图谱切片（`code_graph_query`）与异步覆盖率引导 Fuzzing（`manage_fuzz_campaign`）、独立端口因果 `PersistentOobDaemon` + 单次触发异步轮询 `AsyncStatePoll`、原生 RFC 9113 `H2SinglePacket` / `H1LastByte` 并发竞态实验 |
 | **反应式编排、价值调度与自演进** | `GraphReactor`（`E0`–`E8` 含流式 `E2.5` 微反证与 `E7.5` 跨源链合成）、内容寻址双段前缀 `ContextCompiler`、可观测 VoI 调度器、`Refuted` 科学证伪积分 `StallGuard`、线缆接地 `PortfolioBudgetController`、双重稳健 `Champion/Challenger` 门禁 |
 | **三维指挥舱与合规交付** | `AssetProgram` 两级工作台与单点案件 `solo-<case_id>` 硬隔离、`Autonomous / Directed / Solo` 三态热切与在线并发扩缩、VIP `Curator` 一处修复归并、统一脱敏器与 Markdown / JSON / SARIF 2.1.0 报告引擎 |
 

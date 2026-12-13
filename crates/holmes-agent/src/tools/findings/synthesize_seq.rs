@@ -469,6 +469,7 @@ pub(super) fn auto_synthesize_verification_from_artifacts(
                 .into_iter()
                 .enumerate()
                 .map(|(idx, ex)| holmes_kernel::HttpSequenceStep {
+                    step_id: None,
                     method: ex.method,
                     url: ex.url,
                     auth_profile: None,

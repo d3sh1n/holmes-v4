@@ -1346,6 +1346,7 @@ fn compile_template_to_sequence_step(
     }
 
     HttpSequenceStep {
+        step_id: None,
         method: req.normalized_method(),
         url,
         auth_profile: auth_profile.map(ToOwned::to_owned),

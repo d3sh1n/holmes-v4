@@ -968,3 +968,1038 @@ fn issue_101_slice5_hundred_thousand_edges_traversal_latency_benchmark() {
         combined
     );
 }
+
+type SnapshotNodeTuple = (EstateNodeKind, String, String, String, serde_json::Value);
+type SnapshotEdgeTuple = (
+    EstateNodeKind,
+    String,
+    EstateNodeKind,
+    String,
+    EstateEdgeKind,
+    Option<String>,
+    Vec<String>,
+);
+
+#[derive(Debug, PartialEq, Eq)]
+struct CanonicalGraphSnapshot {
+    nodes: Vec<SnapshotNodeTuple>,
+    edges: Vec<SnapshotEdgeTuple>,
+    alpha_fts_keys: Vec<String>,
+    beta_fts_keys: Vec<String>,
+    siblings_from_beta: Vec<String>,
+    siblings_from_alpha: Vec<String>,
+    short_key_hits: Vec<String>,
+    stats: super::model::EstateGraphStats,
+}
+
+fn capture_canonical_snapshot(
+    graph: &EmbeddedEstateGraph,
+    program_id: &str,
+    viewer_case: Option<&str>,
+    now_ms: u64,
+) -> CanonicalGraphSnapshot {
+    let scope = EstateScopeFilter::new(program_id, viewer_case.map(str::to_string), now_ms);
+    let sub = graph
+        .query_neighborhood(
+            &scope,
+            &[
+                program_id.to_string(),
+                "https://alpha.acme.test".to_string(),
+                "https://beta.acme.test".to_string(),
+                "acme.test".to_string(),
+            ],
+            6,
+            256,
+        )
+        .expect("query neighborhood snapshot");
+
+    let mut nodes: Vec<_> = sub
+        .nodes
+        .into_iter()
+        .map(|n| (n.kind, n.canonical_key, n.label, n.summary, n.metadata))
+        .collect();
+    nodes.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+
+    let mut edges: Vec<_> = sub
+        .edges
+        .into_iter()
+        .map(|e| {
+            (
+                e.src_kind,
+                e.src_key,
+                e.dst_kind,
+                e.dst_key,
+                e.kind,
+                e.provenance_case_id,
+                e.provenance_case_ids,
+            )
+        })
+        .collect();
+    edges.sort_by(|a, b| (a.0, &a.1, a.2, &a.3, a.4).cmp(&(b.0, &b.1, b.2, &b.3, b.4)));
+
+    let alpha_fts_keys = graph
+        .search_estate(&scope, "AlphaOnlyMarker", None, 20)
+        .expect("fts alpha")
+        .into_iter()
+        .map(|h| h.node.canonical_key)
+        .collect();
+    let beta_fts_keys = graph
+        .search_estate(&scope, "BetaOnlyMarker", None, 20)
+        .expect("fts beta")
+        .into_iter()
+        .map(|h| h.node.canonical_key)
+        .collect();
+
+    let mut siblings_from_beta: Vec<String> = graph
+        .find_shared_boundary_siblings(&scope, "https://beta.acme.test", 16)
+        .expect("siblings from beta")
+        .into_iter()
+        .map(|n| n.canonical_key)
+        .collect();
+    siblings_from_beta.sort();
+
+    let mut siblings_from_alpha: Vec<String> = graph
+        .find_shared_boundary_siblings(&scope, "https://alpha.acme.test", 16)
+        .expect("siblings from alpha")
+        .into_iter()
+        .map(|n| n.canonical_key)
+        .collect();
+    siblings_from_alpha.sort();
+
+    let mut short_key_hits: Vec<String> = graph
+        .query_neighborhood(&scope, &["primitive:prim-auth-user".to_string()], 1, 32)
+        .expect("short key lookup")
+        .nodes
+        .into_iter()
+        .filter(|n| n.kind == EstateNodeKind::Primitive)
+        .map(|n| n.canonical_key)
+        .collect();
+    short_key_hits.sort();
+
+    let stats = graph.stats(program_id).expect("stats");
+
+    CanonicalGraphSnapshot {
+        nodes,
+        edges,
+        alpha_fts_keys,
+        beta_fts_keys,
+        siblings_from_beta,
+        siblings_from_alpha,
+        short_key_hits,
+        stats,
+    }
+}
+
+#[test]
+fn estate_multi_case_same_primitive_id_revocation_four_path_parity() {
+    let tmp = TempDir::new().expect("tempdir");
+    let now_ms = 1_760_500_000_000u64;
+    let art_a = sample_hash(0xA1);
+    let art_b = sample_hash(0xB2);
+    let shared_rck = "ns://https://sso.acme.test/api/sso#shared_token_leak";
+
+    // Build Case Alpha (`case-alpha`): records `prim-auth-user`, a Verified shared-rck Finding,
+    // plus an extra temporary target `https://temp-removed.acme.test`, then revokes `prim-auth-user`,
+    // demotes its Finding back to `Rejected`, and removes `https://temp-removed.acme.test`.
+    let mut st_a = CaseState::default();
+    let mut ev_a = Vec::new();
+    append_test_event(
+        &mut st_a,
+        &mut ev_a,
+        ActorRole::Operator,
+        "op",
+        now_ms,
+        Event::CaseOpened {
+            case_id: "case-alpha".into(),
+            objective: "Audit Alpha portal".into(),
+            targets: vec![
+                TargetSpec::WebOrigin {
+                    origin: "https://alpha.acme.test".into(),
+                    notes: Some("Alpha origin note".into()),
+                },
+                TargetSpec::WebOrigin {
+                    origin: "https://sso.acme.test".into(),
+                    notes: Some("Shared SSO origin".into()),
+                },
+                TargetSpec::WebOrigin {
+                    origin: "https://temp-removed.acme.test".into(),
+                    notes: Some("Temporary target".into()),
+                },
+            ],
+            policy: BoundaryPolicy::default(),
+            program_id: Some("prog-acme".into()),
+            program_name: Some("ACME Unified Estate".into()),
+            focus_targets: Vec::new(),
+        },
+    );
+    append_test_event(
+        &mut st_a,
+        &mut ev_a,
+        ActorRole::Runtime,
+        "broker",
+        now_ms + 5,
+        Event::ArtifactRegistered {
+            meta: ArtifactMeta {
+                hash: art_a.clone(),
+                media_type: "application/http".into(),
+                byte_len: 128,
+                label: "GET /alpha".into(),
+                captured_by: "w1".into(),
+                captured_at_ms: now_ms + 5,
+            },
+        },
+    );
+    append_test_event(
+        &mut st_a,
+        &mut ev_a,
+        ActorRole::Worker,
+        "w1",
+        now_ms + 10,
+        Event::PrimitiveRecorded {
+            primitive: Primitive {
+                id: "prim-auth-user".into(),
+                kind: "auth_session".into(),
+                target: "https://alpha.acme.test".into(),
+                summary: "AlphaOnlyMarker session cookie on alpha".into(),
+                conditions: vec!["boundary:acme_shared_sso".into()],
+                artifact_hashes: [art_a.clone()].into(),
+                reusable_tool_id: None,
+                verified: true,
+                invalidated: false,
+                invalidated_reason: None,
+                recorded_at_revision: 1,
+            },
+        },
+    );
+    let vspec_a = VerificationSpec::HttpReplay {
+        method: "GET".into(),
+        url: "https://sso.acme.test/api/sso/token".into(),
+        headers: BTreeMap::new(),
+        body: None,
+        expect_status: Some(200),
+        expect_body_contains: Some("tok".into()),
+        expect_header_contains: None,
+        negative_control_url: None,
+        negative_control_method: None,
+        negative_control_headers: BTreeMap::new(),
+        negative_control_body: None,
+        negative_control_must_not_contain: None,
+        negative_control_must_not_contain_header: None,
+        object_id_location: None,
+        sentinel_object_id: None,
+    };
+    let vhash_a = vspec_a.canonical_hash();
+    append_test_event(
+        &mut st_a,
+        &mut ev_a,
+        ActorRole::Worker,
+        "w1",
+        now_ms + 15,
+        Event::FindingProposed {
+            finding: Finding {
+                id: "find-shared-1".into(),
+                title: "AlphaProseLeakTitle".into(),
+                class: FindingClass::SensitiveDataExposure,
+                severity_candidate: SeverityCandidate::Critical,
+                cwe: Some("CWE-200".into()),
+                target: "https://sso.acme.test".into(),
+                summary: "AlphaProseLeakSummary".into(),
+                impact: "Token exposure".into(),
+                remediation: None,
+                hypothesis_id: None,
+                primitive_ids: ["prim-auth-user".to_string()].into(),
+                artifact_hashes: [art_a.clone()].into(),
+                verification: vspec_a,
+                status: FindingStatus::Candidate,
+                proposed_by: "w1".into(),
+                proposed_at_revision: 1,
+                verifications: Vec::new(),
+                signoff: None,
+                granularity: FindingGranularity::NamespacePolicy,
+                root_cause_key: Some(shared_rck.into()),
+                appends_to: None,
+                instances: Vec::new(),
+                base_severity_candidate: None,
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
+            },
+        },
+    );
+    append_test_event(
+        &mut st_a,
+        &mut ev_a,
+        ActorRole::Verifier,
+        "v1",
+        now_ms + 20,
+        Event::FindingVerified {
+            receipt: VerificationReceipt {
+                id: "vr-a1".into(),
+                finding_id: "find-shared-1".into(),
+                verifier_id: "v1".into(),
+                verifier_model: None,
+                verification_hash: Some(vhash_a),
+                outcome: VerificationOutcome::Verified,
+                summary: "ok".into(),
+                repair_hint: None,
+                artifact_hashes: [art_a.clone()].into(),
+                verified_at_ms: now_ms + 20,
+                max_severity: None,
+                claim_hash: None,
+                expired: false,
+            },
+        },
+    );
+
+    let st_a_before_revoke = st_a.clone();
+    let ev_a_before_len = ev_a.len();
+
+    // Now revoke `prim-auth-user` in Case Alpha, reject `find-shared-1`, and remove `temp-removed`.
+    append_test_event(
+        &mut st_a,
+        &mut ev_a,
+        ActorRole::Worker,
+        "w1",
+        now_ms + 30,
+        Event::PrimitiveInvalidated {
+            primitive_id: "prim-auth-user".into(),
+            reason: "expired soft-deny".into(),
+            artifact_hashes: [art_a.clone()].into(),
+        },
+    );
+    append_test_event(
+        &mut st_a,
+        &mut ev_a,
+        ActorRole::Operator,
+        "op",
+        now_ms + 35,
+        Event::FindingCurated {
+            patch: crate::model::FindingCurationPatch {
+                finding_id: "find-shared-1".into(),
+                archive_reason: Some("False positive token fixture".into()),
+                ..Default::default()
+            },
+        },
+    );
+    let removed_key = TargetSpec::WebOrigin {
+        origin: "https://temp-removed.acme.test".into(),
+        notes: None,
+    }
+    .canonical_key();
+    append_test_event(
+        &mut st_a,
+        &mut ev_a,
+        ActorRole::Operator,
+        "op",
+        now_ms + 40,
+        Event::TargetsUpdated {
+            add: Vec::new(),
+            remove_keys: vec![removed_key],
+            reason: "Out of scope".into(),
+        },
+    );
+
+    // Build Case Beta (`case-beta`): ALSO records same-ID `prim-auth-user` on `beta.acme.test`
+    // sharing `boundary:acme_shared_sso`, plus a still-valid Medium Verified Finding on `shared_rck`.
+    let mut st_b = CaseState::default();
+    let mut ev_b = Vec::new();
+    append_test_event(
+        &mut st_b,
+        &mut ev_b,
+        ActorRole::Operator,
+        "op",
+        now_ms + 12,
+        Event::CaseOpened {
+            case_id: "case-beta".into(),
+            objective: "Audit Beta portal".into(),
+            targets: vec![
+                TargetSpec::WebOrigin {
+                    origin: "https://beta.acme.test".into(),
+                    notes: Some("Beta origin note".into()),
+                },
+                TargetSpec::WebOrigin {
+                    origin: "https://sso.acme.test".into(),
+                    notes: Some("Shared SSO origin".into()),
+                },
+            ],
+            policy: BoundaryPolicy::default(),
+            program_id: Some("prog-acme".into()),
+            program_name: Some("ACME Unified Estate".into()),
+            focus_targets: Vec::new(),
+        },
+    );
+    append_test_event(
+        &mut st_b,
+        &mut ev_b,
+        ActorRole::Runtime,
+        "broker",
+        now_ms + 14,
+        Event::ArtifactRegistered {
+            meta: ArtifactMeta {
+                hash: art_b.clone(),
+                media_type: "application/http".into(),
+                byte_len: 128,
+                label: "GET /beta".into(),
+                captured_by: "w2".into(),
+                captured_at_ms: now_ms + 14,
+            },
+        },
+    );
+    append_test_event(
+        &mut st_b,
+        &mut ev_b,
+        ActorRole::Worker,
+        "w2",
+        now_ms + 18,
+        Event::PrimitiveRecorded {
+            primitive: Primitive {
+                id: "prim-auth-user".into(),
+                kind: "auth_session".into(),
+                target: "https://beta.acme.test".into(),
+                summary: "BetaOnlyMarker valid SSO cookie on beta".into(),
+                conditions: vec!["boundary:acme_shared_sso".into()],
+                artifact_hashes: [art_b.clone()].into(),
+                reusable_tool_id: None,
+                verified: true,
+                invalidated: false,
+                invalidated_reason: None,
+                recorded_at_revision: 1,
+            },
+        },
+    );
+    let vspec_b = VerificationSpec::HttpReplay {
+        method: "GET".into(),
+        url: "https://sso.acme.test/api/sso/token".into(),
+        headers: BTreeMap::new(),
+        body: None,
+        expect_status: Some(200),
+        expect_body_contains: Some("tok".into()),
+        expect_header_contains: None,
+        negative_control_url: None,
+        negative_control_method: None,
+        negative_control_headers: BTreeMap::new(),
+        negative_control_body: None,
+        negative_control_must_not_contain: None,
+        negative_control_must_not_contain_header: None,
+        object_id_location: None,
+        sentinel_object_id: None,
+    };
+    let vhash_b = vspec_b.canonical_hash();
+    append_test_event(
+        &mut st_b,
+        &mut ev_b,
+        ActorRole::Worker,
+        "w2",
+        now_ms + 22,
+        Event::FindingProposed {
+            finding: Finding {
+                id: "find-shared-2".into(),
+                title: "BetaProseLeakTitle".into(),
+                class: FindingClass::BrokenAccessControl,
+                severity_candidate: SeverityCandidate::Medium,
+                cwe: Some("CWE-284".into()),
+                target: "https://sso.acme.test".into(),
+                summary: "BetaProseLeakSummary".into(),
+                impact: "Access bypass".into(),
+                remediation: None,
+                hypothesis_id: None,
+                primitive_ids: ["prim-auth-user".to_string()].into(),
+                artifact_hashes: [art_b.clone()].into(),
+                verification: vspec_b,
+                status: FindingStatus::Candidate,
+                proposed_by: "w2".into(),
+                proposed_at_revision: 1,
+                verifications: Vec::new(),
+                signoff: None,
+                granularity: FindingGranularity::NamespacePolicy,
+                root_cause_key: Some(shared_rck.into()),
+                appends_to: None,
+                instances: Vec::new(),
+                base_severity_candidate: None,
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
+            },
+        },
+    );
+    append_test_event(
+        &mut st_b,
+        &mut ev_b,
+        ActorRole::Verifier,
+        "v1",
+        now_ms + 25,
+        Event::FindingVerified {
+            receipt: VerificationReceipt {
+                id: "vr-b1".into(),
+                finding_id: "find-shared-2".into(),
+                verifier_id: "v1".into(),
+                verifier_model: None,
+                verification_hash: Some(vhash_b),
+                outcome: VerificationOutcome::Verified,
+                summary: "ok".into(),
+                repair_hint: None,
+                artifact_hashes: [art_b.clone()].into(),
+                verified_at_ms: now_ms + 25,
+                max_severity: None,
+                claim_hash: None,
+                expired: false,
+            },
+        },
+    );
+
+    // Path 1: Pure incremental `apply_case_delta` (queried live from hot memory WITHOUT restart!).
+    let dir_p1 = tmp.path().join("p1_incremental");
+    let g_p1 = EmbeddedEstateGraph::open(&dir_p1).unwrap();
+    g_p1.apply_case_delta("prog-acme", &st_a_before_revoke, &ev_a[..ev_a_before_len])
+        .unwrap();
+    g_p1.apply_case_delta("prog-acme", &st_b, &ev_b).unwrap();
+    g_p1.apply_case_delta("prog-acme", &st_a, &ev_a[ev_a_before_len..])
+        .unwrap();
+
+    // Path 2: Existing DB seeded pre-revoke, then reconciled via `sync_case_state`.
+    let dir_p2 = tmp.path().join("p2_existing_full_sync");
+    let g_p2 = EmbeddedEstateGraph::open(&dir_p2).unwrap();
+    g_p2.sync_case_state("prog-acme", &st_a_before_revoke)
+        .unwrap();
+    g_p2.sync_case_state("prog-acme", &st_b).unwrap();
+    g_p2.sync_case_state("prog-acme", &st_a).unwrap();
+
+    // Path 3: Cold restart hydration from Path 1's SQLite file.
+    let snap_p1 = capture_canonical_snapshot(&g_p1, "prog-acme", Some("case-beta"), now_ms + 100);
+    let audit_p1_prim = g_p1
+        .inspect_node_sources(
+            "prog-acme",
+            EstateNodeKind::Primitive,
+            "primitive:case-alpha:prim-auth-user",
+        )
+        .unwrap();
+    let audit_p1_rc = g_p1
+        .inspect_node_sources(
+            "prog-acme",
+            EstateNodeKind::FindingRootCause,
+            &format!("finding_rc:{shared_rck}"),
+        )
+        .unwrap();
+    let audit_p1_removed = g_p1
+        .inspect_node_sources(
+            "prog-acme",
+            EstateNodeKind::WebOrigin,
+            "https://temp-removed.acme.test",
+        )
+        .unwrap();
+    drop(g_p1);
+    let g_p3 = EmbeddedEstateGraph::open(&dir_p1).unwrap();
+
+    // Path 4: Empty-DB cold rebuild from final `CaseState` in REVERSED case order (`case-beta` first, then `case-alpha`)!
+    let dir_p4 = tmp.path().join("p4_cold_rebuild_reversed");
+    let g_p4 = EmbeddedEstateGraph::open(&dir_p4).unwrap();
+    g_p4.sync_case_state("prog-acme", &st_b).unwrap();
+    g_p4.sync_case_state("prog-acme", &st_a).unwrap();
+
+    let snap_p2 = capture_canonical_snapshot(&g_p2, "prog-acme", Some("case-beta"), now_ms + 100);
+    let snap_p3 = capture_canonical_snapshot(&g_p3, "prog-acme", Some("case-beta"), now_ms + 100);
+    let snap_p4 = capture_canonical_snapshot(&g_p4, "prog-acme", Some("case-beta"), now_ms + 100);
+
+    // Core assertions on Path 1 before checking 4-path equality:
+    assert!(
+        snap_p1.alpha_fts_keys.is_empty(),
+        "revoked Case Alpha primitive marker must be purged from FTS5"
+    );
+    assert_eq!(
+        snap_p1.beta_fts_keys,
+        vec!["primitive:case-beta:prim-auth-user".to_string()],
+        "Case Beta same-ID primitive must remain intact and Case-namespaced"
+    );
+    assert_eq!(
+        snap_p1.short_key_hits,
+        vec!["primitive:case-beta:prim-auth-user".to_string()],
+        "legacy short-key lookup must resolve only active primitive:case-beta:prim-auth-user"
+    );
+    assert!(
+        !snap_p1
+            .nodes
+            .iter()
+            .any(|(_, k, _, _, _)| k == "primitive:case-alpha:prim-auth-user"
+                || k == "https://temp-removed.acme.test"),
+        "revoked primitive and removed target must not appear in visible graph"
+    );
+    // Cascading edge revocation (`I.1`): `alpha.acme.test` lost its `SharesAuthBoundary` edge to
+    // `auth:acme_shared_sso`, so `alpha` and `beta` only share parent domain `acme.test`, NOT `auth:acme_shared_sso`!
+    assert!(
+        !snap_p1.edges.iter().any(|(_, sk, _, dk, ek, _, _)| {
+            sk == "https://alpha.acme.test"
+                && dk == "auth:acme_shared_sso"
+                && *ek == EstateEdgeKind::SharesAuthBoundary
+        }),
+        "cascading edge revocation must deactivate alpha -> auth:acme_shared_sso SharesAuthBoundary edge"
+    );
+    // Shared AuthBoundary & shared FindingRootCause must contain ZERO single-case prose (`C.2` / `H.4`):
+    let ab_node = snap_p1
+        .nodes
+        .iter()
+        .find(|(k, ck, _, _, _)| *k == EstateNodeKind::AuthBoundary && ck == "auth:acme_shared_sso")
+        .expect("shared AuthBoundary still supported by case-beta");
+    assert!(!ab_node.3.contains("AlphaOnlyMarker") && !ab_node.3.contains("BetaOnlyMarker"));
+
+    let rc_node = snap_p1
+        .nodes
+        .iter()
+        .find(|(k, ck, _, _, _)| {
+            *k == EstateNodeKind::FindingRootCause && ck == &format!("finding_rc:{shared_rck}")
+        })
+        .expect("shared FindingRootCause still supported by case-beta");
+    assert!(
+        !rc_node.2.contains("AlphaProseLeak")
+            && !rc_node.2.contains("BetaProseLeak")
+            && !rc_node.3.contains("AlphaProseLeak")
+            && !rc_node.3.contains("BetaProseLeak"),
+        "shared FindingRootCause must derive pure concept summary without single-case prose: {:?}",
+        rc_node
+    );
+    assert!(
+        rc_node.3.contains("Medium") && !rc_node.3.contains("Critical"),
+        "revoking Case Alpha's Critical finding must recompute max_severity down to Case Beta's Medium: {}",
+        rc_node.3
+    );
+
+    // `stats()` must strictly exclude revoked tombstones (`I.3`): exactly 1 active Primitive (`case-beta`).
+    assert_eq!(
+        snap_p1.stats.nodes_by_kind.get("primitive").copied(),
+        Some(1),
+        "stats() must exclude revoked primitive tombstone"
+    );
+
+    // Flagship 4-path exact equivalence (`Path 1 == Path 2 == Path 3 == Path 4`):
+    assert_eq!(
+        snap_p1, snap_p2,
+        "Path 1 (delta) != Path 2 (existing full sync)"
+    );
+    assert_eq!(
+        snap_p1, snap_p3,
+        "Path 1 (hot delta) != Path 3 (restart hydration)"
+    );
+    assert_eq!(
+        snap_p1, snap_p4,
+        "Path 1 (delta) != Path 4 (reversed-order cold rebuild)"
+    );
+
+    // Tombstone audit parity (`H.1` & `I.2`): `Primitive` and `Finding` retained in `CaseState`
+    // reconstruct `active == false` audit history across ALL 4 paths!
+    for (label, g) in [("p2", &g_p2), ("p3", &g_p3), ("p4", &g_p4)] {
+        let prim_aud = g
+            .inspect_node_sources(
+                "prog-acme",
+                EstateNodeKind::Primitive,
+                "primitive:case-alpha:prim-auth-user",
+            )
+            .unwrap();
+        assert_eq!(prim_aud.len(), 1, "{label} primitive tombstone audit");
+        assert!(!prim_aud[0].active);
+        assert_eq!(
+            prim_aud[0].revoked_reason.as_deref(),
+            Some("expired soft-deny")
+        );
+
+        let rc_aud = g
+            .inspect_node_sources(
+                "prog-acme",
+                EstateNodeKind::FindingRootCause,
+                &format!("finding_rc:{shared_rck}"),
+            )
+            .unwrap();
+        assert_eq!(
+            rc_aud.len(),
+            2,
+            "{label} shared root cause must record revoked case-alpha + active case-beta sources"
+        );
+        assert!(
+            rc_aud
+                .iter()
+                .any(|s| s.source_case_id == "case-alpha" && !s.active)
+        );
+        assert!(
+            rc_aud
+                .iter()
+                .any(|s| s.source_case_id == "case-beta" && s.active)
+        );
+    }
+    assert_eq!(audit_p1_prim.len(), 1);
+    assert_eq!(audit_p1_rc.len(), 2);
+    // Physically deleted map key (`TargetsUpdated.remove`): historical deactivated row exists on P1/P2/P3, absent on P4.
+    assert!(audit_p1_removed.iter().any(|s| !s.active));
+    assert!(
+        g_p4.inspect_node_sources(
+            "prog-acme",
+            EstateNodeKind::WebOrigin,
+            "https://temp-removed.acme.test",
+        )
+        .unwrap()
+        .is_empty()
+    );
+
+    // Watermark idempotency fast-skip (`D.2`):
+    assert_eq!(g_p2.sync_case_state("prog-acme", &st_a).unwrap(), 0);
+    assert_eq!(g_p4.apply_case_delta("prog-acme", &st_b, &ev_b).unwrap(), 0);
+
+    // Dual-revocation closure: now revoke `case-beta`'s `prim-auth-user` too; shared `auth:acme_shared_sso` must vanish!
+    let ev_b_prev = ev_b.len();
+    append_test_event(
+        &mut st_b,
+        &mut ev_b,
+        ActorRole::Worker,
+        "w2",
+        now_ms + 60,
+        Event::PrimitiveInvalidated {
+            primitive_id: "prim-auth-user".into(),
+            reason: "beta session rotated".into(),
+            artifact_hashes: [art_b.clone()].into(),
+        },
+    );
+    g_p3.apply_case_delta("prog-acme", &st_b, &ev_b[ev_b_prev..])
+        .unwrap();
+    g_p2.sync_case_state("prog-acme", &st_b).unwrap();
+    let dir_p4_after = tmp.path().join("p4_after_both_revoked");
+    let g_p4_after = EmbeddedEstateGraph::open(&dir_p4_after).unwrap();
+    g_p4_after.sync_case_state("prog-acme", &st_a).unwrap();
+    g_p4_after.sync_case_state("prog-acme", &st_b).unwrap();
+
+    let snap_after_3 =
+        capture_canonical_snapshot(&g_p3, "prog-acme", Some("case-beta"), now_ms + 200);
+    let snap_after_2 =
+        capture_canonical_snapshot(&g_p2, "prog-acme", Some("case-beta"), now_ms + 200);
+    let snap_after_4 =
+        capture_canonical_snapshot(&g_p4_after, "prog-acme", Some("case-beta"), now_ms + 200);
+    assert!(
+        !snap_after_3
+            .nodes
+            .iter()
+            .any(|(k, ck, _, _, _)| *k == EstateNodeKind::AuthBoundary
+                && ck == "auth:acme_shared_sso"),
+        "shared AuthBoundary must vanish once all supporting primitives are revoked"
+    );
+    assert_eq!(snap_after_3.stats.nodes_by_kind.get("primitive"), None);
+    assert_eq!(snap_after_3, snap_after_2);
+    assert_eq!(snap_after_3, snap_after_4);
+}
+
+#[test]
+fn estate_v1_legacy_primitive_key_db_migrates_cleanly_on_open() {
+    let tmp = TempDir::new().expect("tempdir");
+    let graph_dir = tmp.path().join("legacy_v1_estate");
+    std::fs::create_dir_all(&graph_dir).unwrap();
+    let db_path = graph_dir.join("estate_graph.db");
+
+    // 1. Hand-craft a genuine `v1` SQLite database containing legacy un-namespaced `primitive:prim-auth-user`.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE estate_nodes (
+                 node_uid INTEGER PRIMARY KEY,
+                 program_id TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 canonical_key TEXT NOT NULL,
+                 label TEXT NOT NULL,
+                 summary TEXT NOT NULL,
+                 metadata_json TEXT NOT NULL,
+                 updated_at_ms INTEGER NOT NULL,
+                 UNIQUE(program_id, kind, canonical_key)
+             );
+             CREATE TABLE estate_edges (
+                 program_id TEXT NOT NULL,
+                 src_uid INTEGER NOT NULL,
+                 dst_uid INTEGER NOT NULL,
+                 kind TEXT NOT NULL,
+                 provenance_case_id TEXT,
+                 updated_at_ms INTEGER NOT NULL,
+                 PRIMARY KEY(program_id, src_uid, dst_uid, kind)
+             );
+             CREATE TABLE estate_case_watermarks (
+                 program_id TEXT NOT NULL,
+                 case_id TEXT NOT NULL,
+                 last_revision INTEGER NOT NULL,
+                 updated_at_ms INTEGER NOT NULL,
+                 PRIMARY KEY(program_id, case_id)
+             );
+             CREATE VIRTUAL TABLE estate_fts USING fts5(
+                 program_id UNINDEXED,
+                 node_uid UNINDEXED,
+                 kind UNINDEXED,
+                 canonical_key,
+                 label,
+                 summary
+             );
+             INSERT INTO estate_nodes VALUES (1, 'prog-acme', 'primitive', 'primitive:prim-auth-user', 'legacy', 'LegacyStaleMarker', '{}', 100);
+             INSERT INTO estate_nodes VALUES (2, 'prog-acme', 'web_origin', 'https://legacy-stale.acme.test', 'legacy', '', '{}', 100);
+             INSERT INTO estate_edges VALUES ('prog-acme', 1, 2, 'unlocks_capability', 'case-alpha', 100);
+             INSERT INTO estate_fts (rowid, program_id, node_uid, kind, canonical_key, label, summary)
+                 VALUES (1, 'prog-acme', 1, 'primitive', 'primitive:prim-auth-user', 'legacy', 'LegacyStaleMarker');
+             INSERT INTO estate_case_watermarks VALUES ('prog-acme', 'case-alpha', 99, 100);",
+        )
+        .unwrap();
+    }
+
+    // 2. Opening via `EmbeddedEstateGraph::open` must detect `v1` (< v2), purge stale legacy tables & watermarks,
+    //    and allow clean re-projection from authoritative `CaseState`.
+    let migrated = EmbeddedEstateGraph::open(&graph_dir).unwrap();
+    assert_eq!(
+        migrated
+            .case_projected_revision("prog-acme", "case-alpha")
+            .unwrap(),
+        0,
+        "v1 -> v2 migration must reset stale v1 watermark so cases re-project cleanly"
+    );
+
+    let now_ms = 1_760_600_000_000u64;
+    let art = sample_hash(0xC3);
+    let mut st_a = CaseState::default();
+    let mut ev_a = Vec::new();
+    append_test_event(
+        &mut st_a,
+        &mut ev_a,
+        ActorRole::Operator,
+        "op",
+        now_ms,
+        Event::CaseOpened {
+            case_id: "case-alpha".into(),
+            objective: "Migrated case".into(),
+            targets: vec![TargetSpec::WebOrigin {
+                origin: "https://alpha.acme.test".into(),
+                notes: None,
+            }],
+            policy: BoundaryPolicy::default(),
+            program_id: Some("prog-acme".into()),
+            program_name: Some("ACME".into()),
+            focus_targets: Vec::new(),
+        },
+    );
+    append_test_event(
+        &mut st_a,
+        &mut ev_a,
+        ActorRole::Runtime,
+        "broker",
+        now_ms + 1,
+        Event::ArtifactRegistered {
+            meta: ArtifactMeta {
+                hash: art.clone(),
+                media_type: "application/http".into(),
+                byte_len: 32,
+                label: "a".into(),
+                captured_by: "w".into(),
+                captured_at_ms: now_ms + 1,
+            },
+        },
+    );
+    append_test_event(
+        &mut st_a,
+        &mut ev_a,
+        ActorRole::Worker,
+        "w",
+        now_ms + 2,
+        Event::PrimitiveRecorded {
+            primitive: Primitive {
+                id: "prim-auth-user".into(),
+                kind: "auth_session".into(),
+                target: "https://alpha.acme.test".into(),
+                summary: "FreshV2Marker".into(),
+                conditions: Vec::new(),
+                artifact_hashes: [art].into(),
+                reusable_tool_id: None,
+                verified: true,
+                invalidated: false,
+                invalidated_reason: None,
+                recorded_at_revision: 1,
+            },
+        },
+    );
+
+    migrated.sync_case_state("prog-acme", &st_a).unwrap();
+    let scope = EstateScopeFilter::new("prog-acme", Some("case-alpha".into()), now_ms + 10);
+    assert!(
+        migrated
+            .search_estate(&scope, "LegacyStaleMarker", None, 10)
+            .unwrap()
+            .is_empty(),
+        "stale v1 FTS entry must be purged"
+    );
+    let fresh_hits = migrated
+        .search_estate(&scope, "FreshV2Marker", None, 10)
+        .unwrap();
+    assert_eq!(fresh_hits.len(), 1);
+    assert_eq!(
+        fresh_hits[0].node.canonical_key,
+        "primitive:case-alpha:prim-auth-user"
+    );
+
+    let clean_dir = tmp.path().join("clean_v2_estate");
+    let clean = EmbeddedEstateGraph::open(&clean_dir).unwrap();
+    clean.sync_case_state("prog-acme", &st_a).unwrap();
+    assert_eq!(
+        capture_canonical_snapshot(&migrated, "prog-acme", Some("case-alpha"), now_ms + 10),
+        capture_canonical_snapshot(&clean, "prog-acme", Some("case-alpha"), now_ms + 10)
+    );
+}
+
+#[test]
+fn estate_large_case_full_reconcile_delta_only_performance() {
+    let tmp = TempDir::new().expect("tempdir");
+    let graph = EmbeddedEstateGraph::open(tmp.path().join("reconcile_bench")).unwrap();
+    let now_ms = 1_760_700_000_000u64;
+    let art = sample_hash(0xD4);
+
+    let mut st = CaseState::default();
+    let mut ev = Vec::new();
+    append_test_event(
+        &mut st,
+        &mut ev,
+        ActorRole::Operator,
+        "op",
+        now_ms,
+        Event::CaseOpened {
+            case_id: "case-large".into(),
+            objective: "Large endpoint reconcile benchmark".into(),
+            targets: vec![TargetSpec::WebOrigin {
+                origin: "https://large.acme.test".into(),
+                notes: None,
+            }],
+            policy: BoundaryPolicy::default(),
+            program_id: Some("prog-bench-reconcile".into()),
+            program_name: Some("Reconcile Bench".into()),
+            focus_targets: Vec::new(),
+        },
+    );
+    append_test_event(
+        &mut st,
+        &mut ev,
+        ActorRole::Runtime,
+        "broker",
+        now_ms + 1,
+        Event::ArtifactRegistered {
+            meta: ArtifactMeta {
+                hash: art.clone(),
+                media_type: "application/http".into(),
+                byte_len: 64,
+                label: "seed".into(),
+                captured_by: "w".into(),
+                captured_at_ms: now_ms + 1,
+            },
+        },
+    );
+
+    // Observe 2,000 distinct endpoints in batches plus 1 primitive.
+    for batch_idx in 0..10 {
+        let mut obs = Vec::with_capacity(200);
+        for i in 0..200 {
+            let ep_num = batch_idx * 200 + i;
+            let path = format!("/api/v2/res_{ep_num}/items");
+            obs.push(EndpointObservation {
+                method: "GET".into(),
+                origin: "https://large.acme.test".into(),
+                path: path.clone(),
+                path_template: path,
+                operation: EndpointObservation::default_operation(),
+                role: "member".into(),
+                vector: String::new(),
+                status: Some(200),
+                signal: EndpointSignal::Allowed,
+                content_type: Some("application/json".into()),
+                body_len: 120,
+                actor: ActorRole::Worker,
+                execution_id: None,
+                artifact_hash: Some(art.clone()),
+                intent_id: None,
+                on_wire: false,
+                observed_at_ms: now_ms + 2 + batch_idx as u64,
+                req_header_names: BTreeSet::new(),
+                req_body_keys: BTreeSet::new(),
+                response_envelope_deny_hint: false,
+                envelope_verdict: None,
+                business_code: None,
+                attempt_id: None,
+            });
+        }
+        append_test_event(
+            &mut st,
+            &mut ev,
+            ActorRole::Worker,
+            "w",
+            now_ms + 2 + batch_idx as u64,
+            Event::EndpointsObserved {
+                observations: obs,
+                source: "discovered".into(),
+            },
+        );
+    }
+    append_test_event(
+        &mut st,
+        &mut ev,
+        ActorRole::Worker,
+        "w",
+        now_ms + 20,
+        Event::PrimitiveRecorded {
+            primitive: Primitive {
+                id: "prim-ephemeral".into(),
+                kind: "auth_session".into(),
+                target: "https://large.acme.test".into(),
+                summary: "EphemeralLargeCaseMarker".into(),
+                conditions: Vec::new(),
+                artifact_hashes: [art.clone()].into(),
+                reusable_tool_id: None,
+                verified: true,
+                invalidated: false,
+                invalidated_reason: None,
+                recorded_at_revision: 1,
+            },
+        },
+    );
+
+    graph
+        .sync_case_state("prog-bench-reconcile", &st)
+        .expect("initial 2,000-endpoint sync");
+
+    // Invalidate 1 primitive on a 2,000-endpoint Case and run full `sync_case_state`:
+    // delta-only `FullCaseReconcile` (`I.5`) must skip unchanged 2,000 endpoints and finish fast!
+    append_test_event(
+        &mut st,
+        &mut ev,
+        ActorRole::Worker,
+        "w",
+        now_ms + 30,
+        Event::PrimitiveInvalidated {
+            primitive_id: "prim-ephemeral".into(),
+            reason: "expired".into(),
+            artifact_hashes: [art].into(),
+        },
+    );
+    let t_reconcile = Instant::now();
+    graph
+        .sync_case_state("prog-bench-reconcile", &st)
+        .expect("reconcile after 1 revocation");
+    let elapsed = t_reconcile.elapsed();
+    eprintln!("[estate-bench 2k-endpoints FullCaseReconcile delta-only] elapsed={elapsed:?}");
+    assert!(
+        elapsed.as_millis() < 500,
+        "expected 2,000-endpoint FullCaseReconcile delta-only write < 500ms, got {elapsed:?}"
+    );
+
+    let scope = EstateScopeFilter::new(
+        "prog-bench-reconcile",
+        Some("case-large".into()),
+        now_ms + 50,
+    );
+    assert!(
+        graph
+            .search_estate(&scope, "EphemeralLargeCaseMarker", None, 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(st.endpoints.len() >= 1_000);
+    assert_eq!(
+        graph
+            .stats("prog-bench-reconcile")
+            .unwrap()
+            .nodes_by_kind
+            .get("endpoint_template")
+            .copied(),
+        Some(st.endpoints.len())
+    );
+}

@@ -224,10 +224,42 @@ impl ToolExecutor {
                 .as_ref()
                 .is_some_and(|nv| nv != &existing.verification);
 
+            // `WS1.3` & `R2`: Editorial curation on an independently `Verified` finding without a
+            // new `verification` spec must never silently demote `Verified -> Candidate` via
+            // accidental `target`/`claim_kind` edits or cross-mechanism `FindingClass` jumps!
+            let effective_class = parsed_class;
+            let mut effective_claim_kind = parsed_claim_kind;
+            let mut effective_target = effective_target;
+            if ctx.actor != ActorRole::Operator
+                && existing.status == FindingStatus::Verified
+                && !ver_changed
+                && merged_into.is_none()
+                && archive_reason.is_none()
+            {
+                if let Some(next_cls) = effective_class
+                    && !FindingClass::editorial_relabel_preserves_verification(
+                        existing.class,
+                        next_cls,
+                    )
+                {
+                    errors.push(format!(
+                        "{fid}: cannot relabel Verified finding from `{:?}` to `{:?}` without attaching a matching `verification` spec (cross-mechanism class jump requires re-verification)",
+                        existing.class, next_cls
+                    ));
+                    continue;
+                }
+                if !ctx.actor_id.starts_with("spec-repair") {
+                    effective_target = None;
+                    if existing.claim_kind.is_some() {
+                        effective_claim_kind = None;
+                    }
+                }
+            }
+
             let patch = FindingCurationPatch {
                 finding_id: fid.clone(),
                 title: opt_str(&item, "title").map(|t| clip_utf8_bytes(&t, 240)),
-                class: parsed_class,
+                class: effective_class,
                 severity_candidate: effective_sev,
                 cwe: opt_str(&item, "cwe").map(|c| clip_utf8_bytes(&c, 64)),
                 target: effective_target,
@@ -242,7 +274,7 @@ impl ToolExecutor {
                 granularity: effective_granularity,
                 root_cause_key: effective_rck,
                 appends_to: appends_to.clone(),
-                claim_kind: parsed_claim_kind,
+                claim_kind: effective_claim_kind,
                 claim: None,
             };
 
