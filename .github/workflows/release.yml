@@ -1,0 +1,239 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional release tag to publish (e.g. v4.6.0). Leave empty for dry-run artifact build only."
+        required: false
+        default: ""
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.release_tag || 'tag' }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-web:
+    name: Build Embedded Web Console
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build static SPA bundle (web/dist)
+        run: |
+          npm --prefix web ci
+          npm --prefix web run build
+          test -f web/dist/index.html
+
+      - name: Upload web/dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error
+          retention-days: 7
+
+  build-binaries:
+    name: Build (${{ matrix.asset_suffix }})
+    needs: build-web
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - asset_suffix: darwin-arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            bin_name: holmes
+            smoke_test: true
+            use_musl: false
+          - asset_suffix: darwin-x86_64
+            os: macos-14
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            bin_name: holmes
+            smoke_test: false
+            use_musl: false
+          - asset_suffix: linux-x86_64-musl
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            archive: tar.gz
+            bin_name: holmes
+            smoke_test: true
+            use_musl: true
+          - asset_suffix: linux-aarch64-musl
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            archive: tar.gz
+            bin_name: holmes
+            smoke_test: true
+            use_musl: true
+          - asset_suffix: windows-x86_64-msvc
+            os: windows-2022
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            bin_name: holmes.exe
+            smoke_test: true
+            use_musl: false
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download pre-built web/dist for rust-embed
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Install musl C toolchain (Linux static targets)
+        if: matrix.use_musl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools build-essential pkg-config
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo registry and target dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+          cache-on-failure: true
+
+      - name: Compile Holmes single-binary release
+        shell: bash
+        run: |
+          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
+            export CC_x86_64_unknown_linux_musl=musl-gcc
+          elif [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
+            export CC_aarch64_unknown_linux_musl=musl-gcc
+          fi
+          cargo build --release --locked -p holmes-server --bin holmes --target "${{ matrix.target }}"
+
+      - name: Smoke test binary CLI (--help)
+        if: matrix.smoke_test
+        shell: bash
+        run: |
+          "./target/${{ matrix.target }}/release/${{ matrix.bin_name }}" --help >/dev/null
+
+      - name: Package release archive (Unix tar.gz)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          VERSION="${{ inputs.release_tag }}"
+          if [ -z "$VERSION" ]; then
+            if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+              VERSION="${GITHUB_REF#refs/tags/}"
+            else
+              VERSION="git-${GITHUB_SHA::7}"
+            fi
+          fi
+          STAGE_DIR="holmes-${VERSION}-${{ matrix.asset_suffix }}"
+          mkdir -p "dist/${STAGE_DIR}"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist/${STAGE_DIR}/${{ matrix.bin_name }}"
+          chmod +x "dist/${STAGE_DIR}/${{ matrix.bin_name }}"
+          cp README.md LICENSE "dist/${STAGE_DIR}/"
+          tar -C dist -czf "dist/${STAGE_DIR}.tar.gz" "${STAGE_DIR}"
+          rm -rf "dist/${STAGE_DIR}"
+          ls -lh dist/
+
+      - name: Package release archive (Windows zip)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $version = "${{ inputs.release_tag }}"
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            if ($env:GITHUB_REF -like "refs/tags/*") {
+              $version = $env:GITHUB_REF -replace "^refs/tags/", ""
+            } else {
+              $version = "git-" + $env:GITHUB_SHA.Substring(0, 7)
+            }
+          }
+          $stageName = "holmes-$version-${{ matrix.asset_suffix }}"
+          $stageDir = Join-Path "dist" $stageName
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" -Destination $stageDir
+          Copy-Item "README.md", "LICENSE" -Destination $stageDir
+          Compress-Archive -Path $stageDir -DestinationPath "dist/$stageName.zip" -Force
+          Remove-Item -Recurse -Force $stageDir
+          Get-ChildItem dist
+
+      - name: Upload target archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.asset_suffix }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-release:
+    name: Generate Checksums & Publish GitHub Release
+    needs: build-binaries
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all built platform archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Compute SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum holmes-* | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload combined bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: holmes-release-bundle
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Resolve target Release tag
+        id: resolve_tag
+        run: |
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish assets to GitHub Releases
+        if: steps.resolve_tag.outputs.tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.resolve_tag.outputs.tag }}
+          name: Holmes ${{ steps.resolve_tag.outputs.tag }}
+          prerelease: ${{ inputs.prerelease || false }}
+          generate_release_notes: true
+          files: release-assets/*
