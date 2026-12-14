@@ -65,14 +65,14 @@ jobs:
       matrix:
         include:
           - asset_suffix: darwin-arm64
-            os: macos-14
+            os: macos-latest
             target: aarch64-apple-darwin
             archive: tar.gz
             bin_name: holmes
             smoke_test: true
             use_musl: false
           - asset_suffix: darwin-x86_64
-            os: macos-14
+            os: macos-latest
             target: x86_64-apple-darwin
             archive: tar.gz
             bin_name: holmes
@@ -130,6 +130,7 @@ jobs:
       - name: Compile Holmes single-binary release
         shell: bash
         run: |
+          rustup target add "${{ matrix.target }}"
           if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
             export CC_x86_64_unknown_linux_musl=musl-gcc
           elif [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
