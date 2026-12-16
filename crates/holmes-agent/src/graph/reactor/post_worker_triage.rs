@@ -569,6 +569,15 @@ impl GraphReactor {
         intent_id: &str,
         _intent_kind: holmes_kernel::IntentKind,
     ) {
+        if self
+            .broker
+            .store()
+            .read_arc()
+            .is_ok_and(|st| st.is_pure_whitebox())
+        {
+            self.broker.flush_whitebox_coverage();
+            return;
+        }
         let _ = self.broker.apply_session_wire_footprint(
             holmes_kernel::ActorRole::Runtime,
             "wire-footprint",
@@ -601,6 +610,15 @@ impl GraphReactor {
     ) {
         if !self.system1.is_supported() {
             self.run_post_worker_zero_token_triage(intent_id, intent_kind);
+            return;
+        }
+        if self
+            .broker
+            .store()
+            .read_arc()
+            .is_ok_and(|st| st.is_pure_whitebox())
+        {
+            self.broker.flush_whitebox_coverage();
             return;
         }
         let _ = self.broker.apply_session_wire_footprint(
@@ -951,6 +969,12 @@ impl GraphReactor {
             }
             GraphTaskOutcome::Critic => {
                 self.inflight.critic_busy = false;
+            }
+            NodeCompletion::PerimeterReflex { origin } => {
+                self.e74_inflight_origins.remove(&origin);
+            }
+            NodeCompletion::CandidateCapVerify { primitive_id } => {
+                self.e74_inflight_candidates.remove(&primitive_id);
             }
             NodeCompletion::EstateProjected { projected_rev } => {
                 self.inflight.estate_busy = false;
@@ -1508,6 +1532,12 @@ impl GraphReactor {
                 self.inflight.critic_busy = false;
             }
 
+            InflightTaskTag::PerimeterReflex { origin } => {
+                self.e74_inflight_origins.remove(&origin);
+            }
+            InflightTaskTag::CandidateCapVerify { primitive_id } => {
+                self.e74_inflight_candidates.remove(&primitive_id);
+            }
             InflightTaskTag::Estate { dispatched_rev } => {
                 tracing::warn!(
                     dispatched_rev,

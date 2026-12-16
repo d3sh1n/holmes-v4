@@ -624,7 +624,7 @@ pub fn builtin_seed_playbooks() -> Vec<TacticalPlaybookSpec> {
             ],
             content: "[TACTICAL PLAYBOOK — MULTI-TENANT IDOR, WRITE-PLANE & PRIVILEGE ESCALATION]\n\
              1. Method-level completeness: NEVER assume `/resource/{id}` is dead because `GET /resource/{id}` returned `404`! Always check `read_endpoint_coverage(unprobed_methods=true)` and `extracted_api_contracts`, and explicitly test cross-tenant `DELETE`, `PATCH`, and `PUT` on object endpoints (e.g. `DELETE /v1/projects/{victim_id}`) with User B's credentials.\n\
-             2. Mass-assignment & escalation: compare GET object schema against PATCH/PUT/POST update handlers and test extra privileged attributes (`role`, `is_admin`, `permissions`, `org_id`, `tenant_id`, `plan`, `verified`).\n\
+             2. Write-body tenant/owner attribution & mass-assignment: even when `GET /collection` is user-scoped, test `POST`/`PUT`/`PATCH` create/save/upsert bodies with caller-supplied ownership keys (`user`, `userId`, `owner`, `author`, `org_id`, `tenant_id`) set to Victim A's user/org ID from User B's session (followed by Victim A `GET` readback witnessing cross-namespace object injection!), as well as privilege fields (`role`, `is_admin`, `permissions`, `plan`, `verified`).\n\
              3. Strict Truth Gate #2 discipline: NEVER file `BrokenAccessControl` on `4xx`/`5xx` shared downstream errors or on endpoints that ignore the path `:id` (verify with a non-existent sentinel ID and prove actual victim data disclosure or post-write state mutation)."
                 .into(),
         },
@@ -684,13 +684,16 @@ pub fn builtin_seed_playbooks() -> Vec<TacticalPlaybookSpec> {
                 "import".into(),
                 "download".into(),
                 "file".into(),
+                "upload".into(),
+                "multipart".into(),
                 "export".into(),
                 "path".into(),
                 "template".into(),
             ],
-            content: "[TACTICAL PLAYBOOK — SSRF CHAIN & PATH TRAVERSAL]\n\
-             1. On URL-accepting fields (`avatar_url`, `webhook_url`, `callback`, `import_url`, `preview`), test controlled loopback/internal endpoints (`http://127.0.0.1:...` / internal admin routes) and inspect response body/status/timing differentials.\n\
-             2. On file/export/download parameters (`file`, `name`, `path`, `key`, `template`), test `../` / URL-encoded `%2e%2e%2f` / prefix-confusion traversal against known readable non-destructive files, comparing against a clean baseline."
+            content: "[TACTICAL PLAYBOOK — SSRF CHAIN, MULTIPART & FILE SELF-CANARY WITNESS]\n\
+             1. On URL-accepting fields (`avatar_url`, `webhook_url`, `callback`, `import_url`, `preview`, `endpoint`, `baseURL`), test controlled loopback/internal endpoints (`http://127.0.0.1:...`, internal container services, or `mint_oob_canary` tokens) and inspect response body/status/timing differentials.\n\
+             2. Compliant Self-Uploaded Canary on File/Image Pipelines: `http_request` / `http_batch` `multipart_parts` automatically places text metadata fields (`file_id`, `endpoint`, `width`, `height`, `type`) ahead of file streams (RFC 7578 §4.3) and supports binary `value_base64: \"{{minimal_png_base64}}\"` + `{{random_uuid}}`. For image/avatar endpoints (`sharp`/`Pillow`), pass `content_type: \"image/png\"`, `value_base64: \"{{minimal_png_base64}}\"` plus required form metadata (`file_id`, `endpoint`, `width`, `height`) — NEVER park the file plane just because a separate document-embedding route fails!\n\
+             3. Two-Step Cross-User File BOLA & Path Traversal Witness: once `user_a` uploads a compliant canary file and obtains real `file_id` + `filepath` + `source`, test (a) `user_b` cross-account `GET` download and `DELETE` (`files=[{file_id, filepath, source, embedded}]`) verified by `user_a` `GET` `200 -> 404` readback, and (b) verbatim relative/encoded `filename` (`../`, `%2e%2e%2f`) or `file_id`/`filepath` traversal."
                 .into(),
         },
         TacticalPlaybookSpec {
@@ -1097,6 +1100,78 @@ pub fn legacy_builtin_playbook_digests() -> &'static [(String, String)] {
                 content: "[TACTICAL PLAYBOOK — CLIENT-SIDE CRYPTO & AUTH BUNDLE REVERSE]\n\
                  1. Inspect JS bundles or `chrome-hook` XHR/crypto hooks (`browser_eval(dump_hooks=true)`) for hardcoded AES/HMAC/RSA keys, IVs, signature formulas, or hidden debug/admin endpoints.\n\
                  2. Crystallize a reusable signer/encryptor helper via `crystallize_tool` or `tools/holmes_http.py` so downstream intents can send valid signed requests directly without repeating bundle archaeology."
+                    .into(),
+            },
+            TacticalPlaybookSpec {
+                id: "05-ssrf-path-traversal".into(),
+                title: "SSRF Chain & Path Traversal".into(),
+                priority: 0,
+                enabled: true,
+                triggers: vec![
+                    "avatar".into(),
+                    "webhook".into(),
+                    "fetch".into(),
+                    "ssrf".into(),
+                    "import".into(),
+                    "download".into(),
+                    "file".into(),
+                    "export".into(),
+                    "path".into(),
+                    "template".into(),
+                ],
+                content: "[TACTICAL PLAYBOOK — SSRF CHAIN & PATH TRAVERSAL]\n\
+                 1. On URL-accepting fields (`avatar_url`, `webhook_url`, `callback`, `import_url`, `preview`), test controlled loopback/internal endpoints (`http://127.0.0.1:...` / internal admin routes) and inspect response body/status/timing differentials.\n\
+                 2. On file/export/download parameters (`file`, `name`, `path`, `key`, `template`), test `../` / URL-encoded `%2e%2e%2f` / prefix-confusion traversal against known readable non-destructive files, comparing against a clean baseline."
+                    .into(),
+            },
+            TacticalPlaybookSpec {
+                id: "03-idor-multitenant".into(),
+                title: "Multi-Tenant IDOR, Write-Plane & Privilege Escalation".into(),
+                priority: 0,
+                enabled: true,
+                triggers: vec![
+                    "profile".into(),
+                    "account".into(),
+                    "role".into(),
+                    "permission".into(),
+                    "setting".into(),
+                    "mass".into(),
+                    "idor".into(),
+                    "bola".into(),
+                    "multitenant".into(),
+                    "tenant".into(),
+                    "authz".into(),
+                    "越权".into(),
+                ],
+                content: "[TACTICAL PLAYBOOK — MULTI-TENANT IDOR, WRITE-PLANE & PRIVILEGE ESCALATION]\n\
+                 1. Method-level completeness: NEVER assume `/resource/{id}` is dead because `GET /resource/{id}` returned `404`! Always check `read_endpoint_coverage(unprobed_methods=true)` and `extracted_api_contracts`, and explicitly test cross-tenant `DELETE`, `PATCH`, and `PUT` on object endpoints (e.g. `DELETE /v1/projects/{victim_id}`) with User B's credentials.\n\
+                 2. Mass-assignment & escalation: compare GET object schema against PATCH/PUT/POST update handlers and test extra privileged attributes (`role`, `is_admin`, `permissions`, `org_id`, `tenant_id`, `plan`, `verified`).\n\
+                 3. Strict Truth Gate #2 discipline: NEVER file `BrokenAccessControl` on `4xx`/`5xx` shared downstream errors or on endpoints that ignore the path `:id` (verify with a non-existent sentinel ID and prove actual victim data disclosure or post-write state mutation)."
+                    .into(),
+            },
+            TacticalPlaybookSpec {
+                id: "05-ssrf-path-traversal".into(),
+                title: "SSRF Chain & Path Traversal".into(),
+                priority: 0,
+                enabled: true,
+                triggers: vec![
+                    "avatar".into(),
+                    "webhook".into(),
+                    "fetch".into(),
+                    "ssrf".into(),
+                    "import".into(),
+                    "download".into(),
+                    "file".into(),
+                    "upload".into(),
+                    "multipart".into(),
+                    "export".into(),
+                    "path".into(),
+                    "template".into(),
+                ],
+                content: "[TACTICAL PLAYBOOK — SSRF CHAIN, MULTIPART & FILE SELF-CANARY WITNESS]\n\
+                 1. On URL-accepting fields (`avatar_url`, `webhook_url`, `callback`, `import_url`, `preview`, `endpoint`), test controlled loopback/internal endpoints (`http://127.0.0.1:...`, internal container services, or `mint_oob_canary` tokens) and inspect response body/status/timing differentials.\n\
+                 2. Two-Step Self-Uploaded Canary Protocol on File Surfaces: first upload a compliant file as `user_a` via `http_request(multipart_parts=[...])` to extract the full server schema (`file_id`, `filepath`, `source`/storage backend); then test `user_b` cross-account read/delete across real `file_id` + candidate `source` enums, followed by `user_a` `GET` readback witnessing status/existence change (`200 -> 404`).\n\
+                 3. Pure-Blackbox Path Traversal Witness: pass `multipart_parts` with verbatim encoded/relative `filename` (`../`, `%2e%2e%2f`) targeting a readable uploaded static asset or sibling user file so `GET 200 -> traversal write/delete -> GET 404/diff` forms a zero-shell `http_sequence` proof."
                     .into(),
             },
         ];

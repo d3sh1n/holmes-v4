@@ -112,8 +112,37 @@ impl RuntimeBroker {
             builder = builder.resolve_to_addrs(host.trim_matches(['[', ']']), &pinned_addrs);
         }
         let client = builder.build().map_err(RuntimeError::from)?;
+        let mut merged_canary_hdrs = extra_headers.clone();
+        if let Some(norm_orig) = holmes_kernel::normalize_web_origin_url(parsed.as_str())
+            && let Some(prof) = state.origin_transport_profiles.get(&norm_orig)
+        {
+            for (dk, dv) in &prof.default_headers {
+                if !merged_canary_hdrs
+                    .keys()
+                    .any(|ek| ek.eq_ignore_ascii_case(dk))
+                {
+                    merged_canary_hdrs.insert(dk.clone(), dv.clone());
+                }
+            }
+            if let Some(ref p_ua) = prof.pinned_user_agent
+                && !merged_canary_hdrs
+                    .keys()
+                    .any(|ek| ek.eq_ignore_ascii_case("user-agent"))
+            {
+                merged_canary_hdrs.insert("User-Agent".into(), p_ua.clone());
+            }
+        }
+        if !merged_canary_hdrs
+            .keys()
+            .any(|ek| ek.eq_ignore_ascii_case("user-agent"))
+        {
+            merged_canary_hdrs.insert(
+                "User-Agent".into(),
+                super::DEFAULT_BROWSER_USER_AGENT.to_string(),
+            );
+        }
         let mut req_builder = client.request(method, parsed);
-        for (hk, hv) in extra_headers {
+        for (hk, hv) in &merged_canary_hdrs {
             if let (Ok(hname), Ok(hval)) = (
                 reqwest::header::HeaderName::from_bytes(hk.trim().as_bytes()),
                 reqwest::header::HeaderValue::from_str(hv),
@@ -190,6 +219,7 @@ impl RuntimeBroker {
                 intel_usage: None,
                 denial_kind: Some(DenialKind::HardDenyRule),
                 attempt_id: None,
+                capability_receipts: Vec::new(),
             });
             return Err(err);
         }
@@ -225,6 +255,7 @@ impl RuntimeBroker {
                 intel_usage: None,
                 denial_kind: Some(DenialKind::PendingChatHold),
                 attempt_id: None,
+                capability_receipts: Vec::new(),
             });
             return Err(err);
         }
@@ -269,6 +300,7 @@ impl RuntimeBroker {
                 intel_usage: None,
                 denial_kind: Some(DenialKind::RiskGateDenied),
                 attempt_id: None,
+                capability_receipts: Vec::new(),
             });
             return Err(err);
         }
@@ -369,6 +401,7 @@ impl RuntimeBroker {
                 intel_usage: None,
                 denial_kind: Some(denial_kind),
                 attempt_id: None,
+                capability_receipts: Vec::new(),
             });
             return Err(err);
         }
@@ -420,6 +453,7 @@ impl RuntimeBroker {
                     intel_usage: None,
                     denial_kind: Some(denial_kind),
                     attempt_id: None,
+                    capability_receipts: Vec::new(),
                 });
                 return Err(err);
             }
@@ -468,6 +502,7 @@ impl RuntimeBroker {
                 intel_usage: None,
                 denial_kind: None,
                 attempt_id: None,
+                capability_receipts: Vec::new(),
             });
             return Err(RuntimeError::Http(msg));
         }
@@ -520,6 +555,7 @@ impl RuntimeBroker {
                     intel_usage: None,
                     denial_kind: Some(DenialKind::RiskGateDenied),
                     attempt_id: None,
+                    capability_receipts: Vec::new(),
                 });
                 return Err(err);
             }
@@ -556,6 +592,7 @@ impl RuntimeBroker {
                     intel_usage: None,
                     denial_kind: None,
                     attempt_id: None,
+                    capability_receipts: Vec::new(),
                 });
                 return Err(err);
             }
@@ -570,7 +607,42 @@ impl RuntimeBroker {
             )?;
         }
 
-        self.enforce_rate_limit(&host, state.policy.rate_limit_ms)
+        // VC4: Pre-expiry 0-Token single-flight JWT renewal when `expires_at_ms <= now + 60s`.
+        let caller_overrode_auth_hdr = req
+            .headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("cookie"));
+        if !caller_overrode_auth_hdr && let Some(ref auth_role) = req.auth_role {
+            let _ = self
+                .maybe_refresh_vault_profile_singleflight(
+                    &state,
+                    auth_role,
+                    &parsed,
+                    &mut vault_injected_headers,
+                    false,
+                )
+                .await;
+        }
+
+        let mut effective_url = parsed.clone();
+        let mut effective_body = req.body.clone();
+        let mut ambient_outcome = self.apply_ambient_transport_and_primitive_transforms(
+            &state,
+            &method_upper,
+            &mut effective_url,
+            &mut vault_injected_headers,
+            &mut effective_body,
+            req.intent_id.as_deref(),
+            req.session_slot.as_deref(),
+            req.auth_role.as_deref(),
+            &req.suppress_ambient_headers,
+        );
+        let effective_rate_limit_ms = ambient_outcome.effective_pacing_ms;
+        let pending_capability_receipts = std::mem::take(&mut ambient_outcome.pending_receipts);
+        let effective_method =
+            Method::from_bytes(ambient_outcome.effective_method.as_bytes()).unwrap_or(method);
+
+        self.enforce_rate_limit(&host, effective_rate_limit_ms)
             .await;
 
         let started_at_ms = now_ms();
@@ -584,12 +656,13 @@ impl RuntimeBroker {
             args_preview: pattern_key.clone(),
         });
 
-        let mut current_url = parsed.clone();
-        let mut current_method = method;
-        let initial_sent_headers = vault_injected_headers.clone();
+        let mut current_url = effective_url.clone();
+        let mut current_method = effective_method;
+        let mut initial_sent_headers = vault_injected_headers.clone();
         let mut current_headers = vault_injected_headers;
-        let mut current_body = req.body.clone();
+        let mut current_body = effective_body.clone();
         let mut hops = 0usize;
+        let mut did_reactive_auth_refresh = false;
 
         let proxied_client_opt = if let Some(ref up_cfg) = up_cfg_opt {
             let px = Self::build_reqwest_proxy_from_config(up_cfg)?;
@@ -686,7 +759,17 @@ impl RuntimeBroker {
                 builder = builder.header(k.as_str(), v.as_str());
             }
             if let Some(body) = &current_body {
-                builder = builder.body(body.clone());
+                if let Some(b64_payload) = body.strip_prefix(RAW_WIRE_BYTES_B64_PREFIX) {
+                    use base64::Engine as _;
+                    let raw_bytes = base64::engine::general_purpose::STANDARD
+                        .decode(b64_payload.trim())
+                        .map_err(|e| {
+                            RuntimeError::Denied(format!("invalid raw base64 wire body: {e}"))
+                        })?;
+                    builder = builder.body(raw_bytes);
+                } else {
+                    builder = builder.body(body.clone());
+                }
             }
 
             let resp = match builder.send().await {
@@ -712,6 +795,18 @@ impl RuntimeBroker {
                         req.intent_id.clone(),
                         actor,
                     );
+                    let active_aid = super::current_active_attempt_id().or_else(|| {
+                        super::resolve_effective_attempt_id_in_state(
+                            &state,
+                            req.intent_id.as_deref(),
+                        )
+                    });
+                    let err_receipts = super::ambient_wire::finalize_capability_receipts(
+                        &pending_capability_receipts,
+                        &exec_id,
+                        active_aid.as_deref(),
+                        super::ambient_wire::ReceiptExecOutcome::TransportError,
+                    );
                     let _ = self.record_execution_attributed(ExecutionRecord {
                         id: exec_id,
                         actor,
@@ -730,6 +825,7 @@ impl RuntimeBroker {
                         intel_usage: None,
                         denial_kind: None,
                         attempt_id: None,
+                        capability_receipts: err_receipts,
                     });
                     return Err(RuntimeError::Http(err_msg));
                 }
@@ -764,6 +860,29 @@ impl RuntimeBroker {
                     &resp_headers,
                     Some(&exec_id),
                 );
+            }
+
+            // VC4: Reactive 0-Token single-flight refresh on unexpected 401 when using a Vault profile.
+            if status_code == 401
+                && hops == 0
+                && !did_reactive_auth_refresh
+                && !caller_overrode_auth_hdr
+                && let Some(ref auth_role) = req.auth_role
+                && self
+                    .maybe_refresh_vault_profile_singleflight(
+                        &state,
+                        auth_role,
+                        &current_url,
+                        &mut current_headers,
+                        true,
+                    )
+                    .await
+                    .unwrap_or(false)
+            {
+                did_reactive_auth_refresh = true;
+                initial_sent_headers = current_headers.clone();
+                drop(resp);
+                continue;
             }
 
             // Follow redirects only when explicitly requested AND every hop passes full gates (#1, #8).
@@ -812,6 +931,7 @@ impl RuntimeBroker {
                         intel_usage: None,
                         denial_kind: Some(DenialKind::HardDenyRule),
                         attempt_id: None,
+                        capability_receipts: Vec::new(),
                     });
                     return Err(err);
                 }
@@ -848,6 +968,7 @@ impl RuntimeBroker {
                         intel_usage: None,
                         denial_kind: Some(DenialKind::PendingChatHold),
                         attempt_id: None,
+                        capability_receipts: Vec::new(),
                     });
                     return Err(err);
                 }
@@ -946,6 +1067,7 @@ impl RuntimeBroker {
                             intel_usage: None,
                             denial_kind: Some(kind),
                             attempt_id: None,
+                            capability_receipts: Vec::new(),
                         });
                     };
 
@@ -1099,6 +1221,18 @@ impl RuntimeBroker {
                             req.intent_id.clone(),
                             actor,
                         );
+                        let active_aid = super::current_active_attempt_id().or_else(|| {
+                            super::resolve_effective_attempt_id_in_state(
+                                &state,
+                                req.intent_id.as_deref(),
+                            )
+                        });
+                        let err_receipts = super::ambient_wire::finalize_capability_receipts(
+                            &pending_capability_receipts,
+                            &exec_id,
+                            active_aid.as_deref(),
+                            super::ambient_wire::ReceiptExecOutcome::TransportError,
+                        );
                         let _ = self.record_execution_attributed(ExecutionRecord {
                             id: exec_id,
                             actor,
@@ -1117,6 +1251,7 @@ impl RuntimeBroker {
                             intel_usage: None,
                             denial_kind: None,
                             attempt_id: None,
+                            capability_receipts: err_receipts,
                         });
                         return Err(RuntimeError::Http(e.to_string()));
                     }
@@ -1167,9 +1302,9 @@ impl RuntimeBroker {
         let capture = serde_json::json!({
             "request": {
                 "method": method_upper,
-                "url": req.url,
+                "url": effective_url.as_str(),
                 "headers": initial_sent_headers,
-                "body": req.body,
+                "body": effective_body,
                 "follow_redirects": req.follow_redirects,
             },
             "response": {
@@ -1183,6 +1318,22 @@ impl RuntimeBroker {
                 "body": body_full,
             }
         });
+
+        self.harvest_session_refresh_recipe_from_exchange(
+            &effective_url,
+            &method_upper,
+            status_code,
+            &initial_sent_headers,
+            effective_body.as_deref(),
+            &set_cookies,
+            &body_full,
+            req.auth_role.as_deref(),
+        );
+        if status_code == 403
+            && let Some(ref auth_role) = req.auth_role
+        {
+            self.mark_burner_profile_banned_if_applicable(auth_role, &body_full);
+        }
         let meta = self.store.store_artifact(
             ActorRole::Runtime,
             "runtime-broker",
@@ -1227,7 +1378,17 @@ impl RuntimeBroker {
                 &resp_headers,
                 &resp_bytes,
             );
-        let endpoint = wire_observation_with_state(
+        let obs_signal = EndpointSignal::classify(
+            Some(status_code),
+            telemetry.waf_warning.is_some(),
+            hard_soft_404,
+        );
+        let explicit_ban = super::ambient_wire::detect_explicit_ban_signature(
+            Some(status_code),
+            &resp_headers,
+            if is_binary { &[] } else { &resp_bytes },
+        );
+        let mut endpoint = wire_observation_with_state(
             Some(&latest_state_for_sig),
             &exec_id,
             &method_upper,
@@ -1238,15 +1399,30 @@ impl RuntimeBroker {
             req.intent_id.clone(),
             actor,
             Some(status_code),
-            EndpointSignal::classify(
-                Some(status_code),
-                telemetry.waf_warning.is_some(),
-                hard_soft_404,
-            ),
+            obs_signal,
             content_type,
             body_len as u64,
             if is_binary { &[] } else { &resp_bytes },
             Some(meta.hash.clone()),
+        );
+        if let Some(ref mut ep) = endpoint {
+            ep.explicit_ban_signature = explicit_ban;
+        }
+        let active_aid = super::current_active_attempt_id().or_else(|| {
+            super::resolve_effective_attempt_id_in_state(
+                &latest_state_for_sig,
+                req.intent_id.as_deref(),
+            )
+        });
+        let capability_receipts = super::ambient_wire::finalize_capability_receipts(
+            &pending_capability_receipts,
+            &exec_id,
+            active_aid.as_deref(),
+            super::ambient_wire::ReceiptExecOutcome::Response {
+                status: status_code,
+                signal: obs_signal,
+                explicit_ban,
+            },
         );
 
         let recorded_obs = endpoint.clone();
@@ -1268,6 +1444,7 @@ impl RuntimeBroker {
             intel_usage: None,
             denial_kind: None,
             attempt_id: None,
+            capability_receipts,
         })?;
 
         if in_scope
@@ -1336,10 +1513,10 @@ impl RuntimeBroker {
         self.record_wire_exchange_for_exact_dedup(
             actor,
             &method_upper,
-            &canonical_req_url,
+            effective_url.as_str(),
             req.auth_role.as_deref(),
             &current_headers,
-            req.body.as_deref(),
+            effective_body.as_deref(),
             req.follow_redirects,
             &updated,
             &probe_resp,
@@ -1500,9 +1677,23 @@ impl RuntimeBroker {
         {
             return None;
         }
+        let mut effective_parsed = parsed;
+        let mut effective_body = req.body.clone();
+        let _ = self.apply_ambient_transport_and_primitive_transforms(
+            &state,
+            &method_upper,
+            &mut effective_parsed,
+            &mut effective_headers,
+            &mut effective_body,
+            req.intent_id.as_deref(),
+            req.session_slot.as_deref(),
+            req.auth_role.as_deref(),
+            &req.suppress_ambient_headers,
+        );
         if let Some(ref slot) = req.session_slot {
             self.inject_slot_cookies(&host, slot, &mut effective_headers);
         }
+        let effective_canonical_url = effective_parsed.as_str().to_string();
         let prim_epoch = Self::origin_primitive_epoch(&state, &norm_origin);
         let mut cache = self.exact_wire_cache.lock().ok()?;
         let mut_epoch = cache
@@ -1512,10 +1703,10 @@ impl RuntimeBroker {
             .unwrap_or(0);
         let key = Self::compute_exact_wire_dedup_key(
             &method_upper,
-            &canonical_url,
+            &effective_canonical_url,
             req.auth_role.as_deref(),
             &effective_headers,
-            req.body.as_deref(),
+            effective_body.as_deref(),
             req.follow_redirects,
             mut_epoch,
             prim_epoch,
@@ -1703,6 +1894,7 @@ impl RuntimeBroker {
                     intel_usage: None,
                     denial_kind: Some(DenialKind::HardDenyRule),
                     attempt_id: None,
+                    capability_receipts: Vec::new(),
                 });
                 first_reject_err.get_or_insert(err);
                 partitioned_outcomes.push(HttpBatchItemOutcome {
@@ -1755,6 +1947,7 @@ impl RuntimeBroker {
                     intel_usage: None,
                     denial_kind: Some(DenialKind::PendingChatHold),
                     attempt_id: None,
+                    capability_receipts: Vec::new(),
                 });
                 first_reject_err.get_or_insert(err);
                 partitioned_outcomes.push(HttpBatchItemOutcome {
@@ -2137,7 +2330,11 @@ impl RuntimeBroker {
         actor_id: &str,
         profile_entry: &serde_json::Value,
     ) -> Result<ArtifactMeta> {
-        let payload = serde_json::to_string(&serde_json::json!([profile_entry]))?;
+        let payload = if profile_entry.is_array() {
+            serde_json::to_string(profile_entry)?
+        } else {
+            serde_json::to_string(&serde_json::json!([profile_entry]))?
+        };
         self.write_vault_auth_profiles(actor, actor_id, &payload, false)
     }
 
@@ -2514,6 +2711,7 @@ pub(crate) fn wire_observation_with_state(
         envelope_verdict,
         business_code,
         attempt_id: None,
+        explicit_ban_signature: false,
     };
     observation.validate().ok()?;
     Some(observation)
@@ -2754,4 +2952,852 @@ pub(crate) fn merge_refreshed_session_headers(
         out.insert(existing_sid_key, sid);
     }
     out
+}
+
+/// Internal wire-body prefix transporting exact non-UTF-8 binary multipart payloads
+/// through `HttpProbeRequest.body` and replay artifacts without corrupting binary headers (`VC5.1`).
+pub const RAW_WIRE_BYTES_B64_PREFIX: &str = "__holmes_raw_b64__:";
+
+fn decode_flexible_base64(raw: &str) -> std::result::Result<Vec<u8>, String> {
+    use base64::Engine as _;
+    let cleaned: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(&cleaned)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&cleaned))
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(&cleaned))
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&cleaned))
+        .map_err(|e| format!("invalid base64 payload: {e}"))
+}
+
+/// Deterministic raw `multipart/form-data` encoder (`v4.6.1` `VC5` / `VC5.1`).
+///
+/// - Orders all non-file metadata fields (`filename == None`) ahead of file stream parts
+///   (`filename == Some(...)`) per RFC 7578 §4.3 so single-pass streaming parsers (`multer`,
+///   `busboy`, Go `MultipartReader`) always populate `req.body` before storage/filter callbacks run.
+/// - Preserves `part.filename` byte-for-byte without stripping `../` or `%2e%2e%2f` segments.
+/// - Supports raw binary payloads (`PNG`/`JPEG`/`PDF`/`ZIP`) via `part.value_base64`.
+pub fn encode_multipart_form_data_raw(
+    parts: &[holmes_kernel::MultipartPartSpec],
+) -> Result<(String, String)> {
+    if parts.is_empty() || parts.len() > 32 {
+        return Err(RuntimeError::Denied(
+            "multipart_parts requires between 1 and 32 parts".into(),
+        ));
+    }
+    for (idx, part) in parts.iter().enumerate() {
+        part.validate(&format!("multipart_parts[{idx}]"))
+            .map_err(|e| RuntimeError::Denied(e.to_string()))?;
+    }
+    // RFC 7578 §4.3: non-file form fields precede file stream parts while preserving relative order.
+    let ordered_parts: Vec<&holmes_kernel::MultipartPartSpec> = parts
+        .iter()
+        .filter(|p| p.filename.is_none())
+        .chain(parts.iter().filter(|p| p.filename.is_some()))
+        .collect();
+
+    let mut decoded_payloads: Vec<Vec<u8>> = Vec::with_capacity(ordered_parts.len());
+    for (idx, part) in ordered_parts.iter().enumerate() {
+        if let Some(ref b64) = part.value_base64
+            && !b64.trim().is_empty()
+        {
+            let bytes = decode_flexible_base64(b64).map_err(|e| {
+                RuntimeError::Denied(format!("multipart_parts[{idx}].value_base64: {e}"))
+            })?;
+            decoded_payloads.push(bytes);
+        } else {
+            decoded_payloads.push(part.value.as_bytes().to_vec());
+        }
+    }
+
+    let boundary = loop {
+        let cand = format!(
+            "----HolmesFormBoundary{}",
+            &Uuid::new_v4().simple().to_string()[..16]
+        );
+        let cand_bytes = cand.as_bytes();
+        let collides = decoded_payloads
+            .iter()
+            .any(|buf| buf.windows(cand_bytes.len()).any(|w| w == cand_bytes));
+        if !collides {
+            break cand;
+        }
+    };
+
+    let mut wire: Vec<u8> = Vec::new();
+    for (part, payload_bytes) in ordered_parts.iter().zip(decoded_payloads.iter()) {
+        wire.extend_from_slice(b"--");
+        wire.extend_from_slice(boundary.as_bytes());
+        wire.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
+        wire.extend_from_slice(part.name.trim().as_bytes());
+        wire.push(b'"');
+        if let Some(ref fname) = part.filename {
+            wire.extend_from_slice(b"; filename=\"");
+            wire.extend_from_slice(fname.as_bytes());
+            wire.push(b'"');
+        }
+        wire.extend_from_slice(b"\r\n");
+        if let Some(ref ct) = part.content_type {
+            wire.extend_from_slice(b"Content-Type: ");
+            wire.extend_from_slice(ct.trim().as_bytes());
+            wire.extend_from_slice(b"\r\n");
+        } else if part.filename.is_some() {
+            wire.extend_from_slice(b"Content-Type: application/octet-stream\r\n");
+        }
+        wire.extend_from_slice(b"\r\n");
+        wire.extend_from_slice(payload_bytes);
+        wire.extend_from_slice(b"\r\n");
+    }
+    wire.extend_from_slice(b"--");
+    wire.extend_from_slice(boundary.as_bytes());
+    wire.extend_from_slice(b"--\r\n");
+    if wire.len() > 512 * 1024 {
+        return Err(RuntimeError::Denied(
+            "encoded multipart_parts body exceeds 512 KiB limit".into(),
+        ));
+    }
+    let encoded_body = match std::str::from_utf8(&wire) {
+        Ok(utf8_str) => utf8_str.to_string(),
+        Err(_) => {
+            use base64::Engine as _;
+            format!(
+                "{RAW_WIRE_BYTES_B64_PREFIX}{}",
+                base64::engine::general_purpose::STANDARD.encode(&wire)
+            )
+        }
+    };
+    Ok((
+        format!("multipart/form-data; boundary={boundary}"),
+        encoded_body,
+    ))
+}
+
+fn set_json_pointer_value(root: &mut serde_json::Value, pointer: &str, new_val: serde_json::Value) {
+    let segs: Vec<&str> = pointer.trim_start_matches('/').split('/').collect();
+    if segs.is_empty() || segs[0].is_empty() {
+        return;
+    }
+    let mut cur = root;
+    for (idx, raw_seg) in segs.iter().enumerate() {
+        let seg = raw_seg.replace("~1", "/").replace("~0", "~");
+        if idx + 1 == segs.len() {
+            if let serde_json::Value::Object(map) = cur {
+                map.insert(seg, new_val);
+            }
+            return;
+        }
+        if let serde_json::Value::Object(map) = cur {
+            cur = map
+                .entry(seg)
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        } else {
+            return;
+        }
+    }
+}
+
+impl RuntimeBroker {
+    fn resolve_attempt_scoped_ipv4(&self, state: &CaseState, intent_id: Option<&str>) -> String {
+        let key = super::current_active_attempt_id()
+            .or_else(|| super::resolve_effective_attempt_id_in_state(state, intent_id));
+        if let Some(aid) = key {
+            let mut guard = self
+                .attempt_fresh_ipv4s
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.len() > 512 {
+                guard.clear();
+            }
+            return guard
+                .entry(aid)
+                .or_insert_with(super::generate_fresh_public_test_ipv4)
+                .clone();
+        }
+        super::generate_fresh_public_test_ipv4()
+    }
+
+    fn interpolate_runtime_ip_macros(
+        &self,
+        raw: &str,
+        state: &CaseState,
+        intent_id: Option<&str>,
+    ) -> String {
+        if !raw.contains("{{random_ipv4") {
+            return raw.to_string();
+        }
+        let ip1 = self.resolve_attempt_scoped_ipv4(state, intent_id);
+        let ip2 = super::generate_fresh_public_test_ipv4();
+        raw.replace("{{random_ipv4}}", &ip1)
+            .replace("{{random_ipv4_2}}", &ip2)
+    }
+
+    /// Layers active `Intent.source_primitive_ids` `WireTransform`s (`VC1/VC2`, `v4.6.2` `CS2` `AND-2`
+    /// compatibility-gated), safe ambient `AmbientPerimeter` contracts, `OriginTransportProfile` (`VC3`),
+    /// and `DEFAULT_BROWSER_USER_AGENT` normalization via the unified `AmbientWirePipeline` (`v4.6.3` `BP4`).
+    ///
+    /// Precedence: explicit caller headers > explicit `source_primitive_ids` > slot UA >
+    /// `AmbientPerimeter` / `OriginTransportProfile` > global default UA.
+    /// Explicit empty `User-Agent: ""` and explicit custom UAs are preserved verbatim.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_ambient_transport_and_primitive_transforms(
+        &self,
+        state: &CaseState,
+        method_upper: &str,
+        target_url: &mut Url,
+        headers: &mut BTreeMap<String, String>,
+        body: &mut Option<String>,
+        intent_id: Option<&str>,
+        session_slot: Option<&str>,
+        auth_role: Option<&str>,
+        suppress_ambient_headers: &BTreeSet<String>,
+    ) -> super::ambient_wire::AmbientTransformOutcome {
+        let mut effective_method = method_upper.trim().to_ascii_uppercase();
+        let mut pending_receipts: Vec<super::ambient_wire::PendingCapabilityReceipt> = Vec::new();
+        let norm_origin = holmes_kernel::normalize_web_origin_url(target_url.as_str())
+            .unwrap_or_else(|| target_url.origin().ascii_serialization());
+
+        // 1. Active `Intent.source_primitive_ids` `WireTransform` (`VC1/VC2` + `v4.6.2` `CS2` `AND-2` conflict gate)
+        if let Some(iid) = intent_id.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(intent) = state.intents.get(iid)
+            && !intent.source_primitive_ids.is_empty()
+        {
+            let prim_ids: Vec<String> = intent.source_primitive_ids.iter().cloned().collect();
+            let principal_mismatch_ids: Vec<String> = prim_ids
+                .iter()
+                .filter(|pid| {
+                    state.capability_contracts.get(*pid).is_some_and(|cc| {
+                        cc.principal.is_some()
+                            && !cc.matches_principal(
+                                auth_role.map(str::trim).filter(|r| !r.is_empty()),
+                            )
+                    })
+                })
+                .cloned()
+                .collect();
+            if !principal_mismatch_ids.is_empty() {
+                for pid in principal_mismatch_ids {
+                    let layer = state
+                        .capability_contracts
+                        .get(&pid)
+                        .map(holmes_kernel::CapabilityContract::effective_layer)
+                        .unwrap_or(holmes_kernel::BypassLayer::RoutingAndAcl);
+                    pending_receipts.push(super::ambient_wire::PendingCapabilityReceipt {
+                        capability_id: pid,
+                        transform_hash: "rejected".into(),
+                        layer,
+                        fixed_outcome: Some(holmes_kernel::ConsumptionOutcome::ScopeRejected),
+                        error: Some(format!(
+                            "principal mismatch for auth_role '{}'",
+                            auth_role.unwrap_or("none")
+                        )),
+                    });
+                }
+            } else {
+                match holmes_kernel::check_primitive_composition_compatibility(
+                    &prim_ids,
+                    &state.primitives,
+                    &state.capability_contracts,
+                    &state.targets,
+                    &state.cross_origin_trust_edges,
+                    target_url.as_str(),
+                    &effective_method,
+                    state.credential_epoch,
+                    now_ms(),
+                ) {
+                    Ok(composed_ops) => {
+                        super::ambient_wire::apply_explicit_wire_ops(
+                            &composed_ops,
+                            &mut effective_method,
+                            target_url,
+                            headers,
+                            body,
+                            suppress_ambient_headers,
+                            |tv| self.interpolate_runtime_ip_macros(tv, state, intent_id),
+                            set_json_pointer_value,
+                        );
+                        let thash = holmes_kernel::compute_wire_transform_hash(&composed_ops);
+                        for pid in &prim_ids {
+                            if let Some(cc) = state.capability_contracts.get(pid) {
+                                pending_receipts.push(
+                                    super::ambient_wire::PendingCapabilityReceipt {
+                                        capability_id: pid.clone(),
+                                        transform_hash: thash.clone(),
+                                        layer: cc.effective_layer(),
+                                        fixed_outcome: None,
+                                        error: None,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    Err(conflict) => {
+                        let (outcome, err_pid) = match &conflict {
+                            holmes_kernel::CompositionConflict::ExpiredOrStaleEpoch {
+                                primitive_id,
+                            } => (
+                                holmes_kernel::ConsumptionOutcome::EpochRejected,
+                                Some(primitive_id.as_str()),
+                            ),
+                            holmes_kernel::CompositionConflict::OutOfScopeTarget {
+                                primitive_id,
+                                ..
+                            }
+                            | holmes_kernel::CompositionConflict::ForeignReadOnlyFixtureInDestructiveSink {
+                                primitive_id,
+                                ..
+                            } => (
+                                holmes_kernel::ConsumptionOutcome::ScopeRejected,
+                                Some(primitive_id.as_str()),
+                            ),
+                            holmes_kernel::CompositionConflict::ContextMismatch { .. } => {
+                                (holmes_kernel::ConsumptionOutcome::ScopeRejected, None)
+                            }
+                            holmes_kernel::CompositionConflict::UnverifiedOrInvalidated {
+                                primitive_id,
+                            } => (
+                                holmes_kernel::ConsumptionOutcome::NotApplicable,
+                                Some(primitive_id.as_str()),
+                            ),
+                            holmes_kernel::CompositionConflict::TooManyPrimitives { .. }
+                            | holmes_kernel::CompositionConflict::ConflictingHeader { .. }
+                            | holmes_kernel::CompositionConflict::ConflictingField { .. }
+                            | holmes_kernel::CompositionConflict::ConflictingPathRewrite
+                            | holmes_kernel::CompositionConflict::ConflictingMethodOrContentType {
+                                ..
+                            }
+                            | holmes_kernel::CompositionConflict::IncompatibleSideEffectOrNonce {
+                                ..
+                            } => (holmes_kernel::ConsumptionOutcome::ConflictRejected, None),
+                        };
+                        let err_msg = conflict.to_string();
+                        for pid in &prim_ids {
+                            if err_pid.is_none_or(|ep| ep == pid.as_str()) {
+                                let layer = state
+                                    .capability_contracts
+                                    .get(pid)
+                                    .map(holmes_kernel::CapabilityContract::effective_layer)
+                                    .unwrap_or(holmes_kernel::BypassLayer::RoutingAndAcl);
+                                pending_receipts.push(
+                                    super::ambient_wire::PendingCapabilityReceipt {
+                                        capability_id: pid.clone(),
+                                        transform_hash: "rejected".into(),
+                                        layer,
+                                        fixed_outcome: Some(outcome),
+                                        error: Some(err_msg.clone()),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Interpolate any `{{random_ipv4}}` macro placed directly in caller headers
+        let hdr_keys: Vec<String> = headers.keys().cloned().collect();
+        for hk in hdr_keys {
+            if let Some(hv) = headers.get(&hk).cloned()
+                && hv.contains("{{random_ipv4")
+            {
+                headers.insert(
+                    hk,
+                    self.interpolate_runtime_ip_macros(&hv, state, intent_id),
+                );
+            }
+        }
+
+        // 3. Shared ambient layer (`AmbientPerimeter` + `OriginTransportProfile` + slot/default UA)
+        let slot_ua = session_slot
+            .and_then(|sl| self.session_bus.slot_pinned_user_agent(&norm_origin, sl))
+            .or_else(|| {
+                self.session_bus
+                    .slot_pinned_user_agent(&norm_origin, "default")
+            });
+        let effective_pacing_ms = super::ambient_wire::apply_ambient_origin_layer(
+            state,
+            &norm_origin,
+            headers,
+            suppress_ambient_headers,
+            slot_ua.as_deref(),
+            |dv| self.interpolate_runtime_ip_macros(dv, state, intent_id),
+            || self.resolve_attempt_scoped_ipv4(state, intent_id),
+            &mut pending_receipts,
+        );
+
+        super::ambient_wire::AmbientTransformOutcome {
+            effective_pacing_ms,
+            effective_method,
+            pending_receipts,
+        }
+    }
+
+    fn auth_refresh_mutex(&self, key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        let mut map = self
+            .auth_refresh_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.entry(key.to_string())
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// Single-flight `0-Token` JWT auto-renewal (`v4.6.1` `VC4`).
+    /// Triggered pre-emptively when `expires_at_ms <= now + 60s` or reactively on first `401`.
+    pub(crate) async fn maybe_refresh_vault_profile_singleflight(
+        &self,
+        state: &CaseState,
+        role_or_profile: &str,
+        target_url: &Url,
+        headers: &mut BTreeMap<String, String>,
+        force_on_401: bool,
+    ) -> Result<bool> {
+        let trimmed = role_or_profile.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("unauth")
+            || trimmed.eq_ignore_ascii_case("anonymous")
+        {
+            return Ok(false);
+        }
+        let norm_origin = holmes_kernel::normalize_web_origin_url(target_url.as_str())
+            .unwrap_or_else(|| target_url.origin().ascii_serialization());
+        let lock_key = format!("{norm_origin}:{}", trimmed.to_ascii_lowercase());
+        let lock = self.auth_refresh_mutex(&lock_key);
+        let _guard = lock.lock().await;
+
+        let entries = self.ensure_vault_synced()?;
+        let Some(profile) = crate::vault::find_vault_profile_by_name(&entries, trimmed) else {
+            return Ok(false);
+        };
+        let Some(pobj) = profile.as_object() else {
+            return Ok(false);
+        };
+        if crate::vault::profile_allows_target_origin(profile, target_url.as_str(), state).is_err()
+        {
+            return Ok(false);
+        }
+        let cur_now = now_ms();
+        let cur_exp = crate::vault::extract_profile_jwt_exp_ms(pobj);
+        let needs_refresh = if force_on_401 {
+            // If another concurrent worker just refreshed this profile >60s into the future,
+            // simply adopt the newly refreshed vault headers without hitting `/refresh` twice!
+            if let Some(exp) = cur_exp
+                && exp > cur_now.saturating_add(65_000)
+            {
+                let fresh_prof_hdrs = crate::vault::extract_profile_headers(profile);
+                let current_auth = headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                    .map(|(_, v)| v.clone());
+                let vault_auth = fresh_prof_hdrs
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                    .map(|(_, v)| v.clone());
+                if vault_auth.is_some() && vault_auth != current_auth {
+                    *headers = merge_refreshed_session_headers(headers, &fresh_prof_hdrs);
+                    return Ok(true);
+                }
+            }
+            true
+        } else {
+            cur_exp.is_some_and(|exp| cur_now.saturating_add(60_000) >= exp)
+        };
+
+        if !needs_refresh {
+            return Ok(false);
+        }
+
+        // Resolve `SessionRefreshRecipe` from `OriginSessionBus` or Vault profile fields!
+        let recipe_opt = self
+            .session_bus
+            .lookup_refresh_recipe(&norm_origin, trimmed)
+            .or_else(|| build_refresh_recipe_from_vault_entry(&norm_origin, trimmed, pobj));
+        let Some(recipe) = recipe_opt else {
+            return Ok(false);
+        };
+
+        let mut refresh_parsed = self
+            .validate_effective_url_target(state, &recipe.refresh_url)
+            .await?;
+        let r_host = refresh_parsed
+            .host_str()
+            .ok_or_else(|| RuntimeError::Denied("refresh URL missing host".into()))?
+            .to_string();
+        if state
+            .policy
+            .denied_by(&r_host, refresh_parsed.path())
+            .is_some()
+            || state
+                .policy
+                .held_by(&r_host, refresh_parsed.path())
+                .is_some()
+        {
+            return Ok(false);
+        }
+        let mut r_hdrs = recipe.request_headers.clone();
+        let mut r_body = recipe.request_body.clone();
+        let empty_suppress = BTreeSet::new();
+        let refresh_outcome = self.apply_ambient_transport_and_primitive_transforms(
+            state,
+            &recipe.method,
+            &mut refresh_parsed,
+            &mut r_hdrs,
+            &mut r_body,
+            None,
+            None,
+            Some(trimmed),
+            &empty_suppress,
+        );
+        let _ = refresh_outcome;
+        if r_body.is_some()
+            && !r_hdrs
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("content-type"))
+        {
+            r_hdrs.insert("Content-Type".into(), "application/json".into());
+        }
+
+        let r_method = Method::from_bytes(recipe.method.trim().to_ascii_uppercase().as_bytes())
+            .unwrap_or(Method::POST);
+        let mut builder = self
+            .http_client
+            .request(r_method, refresh_parsed.as_str())
+            .timeout(Duration::from_secs(10));
+        for (k, v) in &r_hdrs {
+            builder = builder.header(k.as_str(), v.as_str());
+        }
+        if let Some(b) = r_body {
+            builder = builder.body(b);
+        }
+        let Ok(resp) = builder.send().await else {
+            return Ok(false);
+        };
+        if !resp.status().is_success() {
+            return Ok(false);
+        }
+        let mut set_cookies = Vec::new();
+        for (k, v) in resp.headers().iter() {
+            if k.as_str().eq_ignore_ascii_case("set-cookie")
+                && let Ok(sv) = v.to_str()
+            {
+                set_cookies.push(sv.to_string());
+            }
+        }
+        let Ok(body_bytes) = resp.bytes().await else {
+            return Ok(false);
+        };
+        let body_text = String::from_utf8_lossy(&body_bytes);
+        let Some((new_jwt, detected_ptr)) =
+            extract_jwt_from_auth_json_response(&body_text, recipe.token_json_pointer.as_deref())
+        else {
+            return Ok(false);
+        };
+        let bearer_val = if new_jwt.starts_with("Bearer ") || new_jwt.starts_with("bearer ") {
+            new_jwt
+        } else {
+            format!("Bearer {new_jwt}")
+        };
+
+        // Update rotated refresh cookie in recipe if server issued a new `refreshToken` cookie.
+        if let Some(new_rt_cookie) = extract_refresh_cookie_pair(&set_cookies) {
+            let mut updated_recipe = recipe.clone();
+            updated_recipe
+                .request_headers
+                .insert("Cookie".into(), new_rt_cookie.clone());
+            if updated_recipe.token_json_pointer.is_none() {
+                updated_recipe.token_json_pointer = Some(detected_ptr);
+            }
+            self.session_bus.register_refresh_recipe(updated_recipe);
+        }
+
+        let mut patch = serde_json::json!({
+            "role": trimmed,
+            "allowed_origins": [norm_origin],
+            "header_name": "Authorization",
+            "header_value": bearer_val,
+            "status": "active",
+            "verified": true,
+        });
+        if let Some(exp_ms) = crate::session_bus::extract_jwt_exp_ms(&bearer_val)
+            && let Some(m) = patch.as_object_mut()
+        {
+            m.insert(
+                "expires_at_ms".into(),
+                serde_json::Value::Number(exp_ms.into()),
+            );
+        }
+        let _ = self.save_vault_auth_profile(ActorRole::Runtime, "session-bus", &patch);
+        let refreshed_map = BTreeMap::from([("Authorization".to_string(), bearer_val)]);
+        *headers = merge_refreshed_session_headers(headers, &refreshed_map);
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn harvest_session_refresh_recipe_from_exchange(
+        &self,
+        url: &Url,
+        method_upper: &str,
+        status_code: u16,
+        req_headers: &BTreeMap<String, String>,
+        req_body: Option<&str>,
+        set_cookies: &[String],
+        resp_body: &str,
+        auth_role: Option<&str>,
+    ) {
+        if !(200..300).contains(&status_code) || !matches!(method_upper, "POST" | "GET") {
+            return;
+        }
+        let path_lc = url.path().to_ascii_lowercase();
+        let is_login_or_refresh = [
+            "/login",
+            "/signin",
+            "/sign-in",
+            "/auth/login",
+            "/auth/refresh",
+            "/token/refresh",
+            "/oauth/token",
+            "/api/auth/",
+        ]
+        .iter()
+        .any(|seg| path_lc.contains(seg));
+        if !is_login_or_refresh {
+            return;
+        }
+        let Some((jwt_val, ptr)) = extract_jwt_from_auth_json_response(resp_body, None) else {
+            return;
+        };
+        if crate::session_bus::extract_jwt_exp_ms(&jwt_val).is_none() {
+            return;
+        }
+        let norm_origin = holmes_kernel::normalize_web_origin_url(url.as_str())
+            .unwrap_or_else(|| url.origin().ascii_serialization());
+        let profile_key = auth_role
+            .map(str::trim)
+            .filter(|r| {
+                !r.is_empty()
+                    && !r.eq_ignore_ascii_case("none")
+                    && !r.eq_ignore_ascii_case("unauth")
+                    && !r.eq_ignore_ascii_case("anonymous")
+            })
+            .unwrap_or("*");
+
+        // Prefer `/refresh` cookie endpoint if `refreshToken` Set-Cookie was issued alongside login;
+        // otherwise keep the login replay recipe in RAM.
+        if let Some(rt_cookie) = extract_refresh_cookie_pair(set_cookies)
+            && path_lc.contains("login")
+        {
+            let refresh_path = if path_lc.contains("/api/auth/login") {
+                url.path().replace("login", "refresh")
+            } else {
+                url.path().to_string()
+            };
+            let mut r_url = url.clone();
+            r_url.set_path(&refresh_path);
+            r_url.set_query(None);
+            self.session_bus
+                .register_refresh_recipe(crate::session_bus::SessionRefreshRecipe {
+                    origin: norm_origin.clone(),
+                    profile_name: profile_key.to_string(),
+                    method: "POST".into(),
+                    refresh_url: r_url.to_string(),
+                    request_headers: BTreeMap::from([("Cookie".into(), rt_cookie)]),
+                    request_body: if refresh_path == url.path() {
+                        req_body.map(ToOwned::to_owned)
+                    } else {
+                        None
+                    },
+                    token_json_pointer: Some(ptr),
+                });
+        } else {
+            let mut safe_hdrs = BTreeMap::new();
+            for (k, v) in req_headers {
+                if k.eq_ignore_ascii_case("content-type") || k.eq_ignore_ascii_case("cookie") {
+                    safe_hdrs.insert(k.clone(), v.clone());
+                }
+            }
+            self.session_bus
+                .register_refresh_recipe(crate::session_bus::SessionRefreshRecipe {
+                    origin: norm_origin,
+                    profile_name: profile_key.to_string(),
+                    method: method_upper.to_string(),
+                    refresh_url: url.to_string(),
+                    request_headers: safe_hdrs,
+                    request_body: req_body.map(ToOwned::to_owned),
+                    token_json_pointer: Some(ptr),
+                });
+        }
+    }
+
+    pub(crate) fn mark_burner_profile_banned_if_applicable(
+        &self,
+        auth_role: &str,
+        resp_body: &str,
+    ) {
+        let trimmed = auth_role.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let lc = resp_body
+            .chars()
+            .take(4096)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        let is_explicit_account_ban = lc.contains("user is banned")
+            || lc.contains("account is banned")
+            || lc.contains("account suspended")
+            || lc.contains("account disabled")
+            || lc.contains("has been banned");
+        if !is_explicit_account_ban {
+            return;
+        }
+        let Ok(entries) = self.ensure_vault_synced() else {
+            return;
+        };
+        let Some(prof) = crate::vault::find_vault_profile_by_name(&entries, trimmed) else {
+            return;
+        };
+        let Some(pobj) = prof.as_object() else {
+            return;
+        };
+        let ptier = crate::vault::infer_principal_tier(
+            trimmed,
+            pobj.get("principal_tier")
+                .and_then(serde_json::Value::as_str),
+        );
+        if ptier == "burner_probe" {
+            let patch = serde_json::json!({
+                "role": trimmed,
+                "tombstoned_banned": true,
+                "status": "expired",
+            });
+            let _ = self.save_vault_auth_profile(ActorRole::Runtime, "session-bus", &patch);
+        }
+    }
+}
+
+fn build_refresh_recipe_from_vault_entry(
+    norm_origin: &str,
+    profile_name: &str,
+    pobj: &serde_json::Map<String, serde_json::Value>,
+) -> Option<crate::session_bus::SessionRefreshRecipe> {
+    let url_str = pobj
+        .get("refresh_url")
+        .or_else(|| pobj.get("login_url"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let method = pobj
+        .get("refresh_method")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("POST")
+        .to_string();
+    let mut hdrs = BTreeMap::new();
+    if let Some(rc) = pobj
+        .get("refresh_cookie")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !crate::vault::is_masked_secret_placeholder(s))
+    {
+        hdrs.insert("Cookie".into(), rc.to_string());
+    } else if let Some(rt) = pobj
+        .get("refresh_token")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !crate::vault::is_masked_secret_placeholder(s))
+    {
+        hdrs.insert("Cookie".into(), format!("refreshToken={rt}"));
+    }
+    let body = if let Some(lb) = pobj
+        .get("login_body")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !crate::vault::is_masked_secret_placeholder(s))
+    {
+        Some(lb.to_string())
+    } else if let (Some(u), Some(sec)) = (
+        pobj.get("username")
+            .or_else(|| pobj.get("email"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty()),
+        pobj.get("secret")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !crate::vault::is_masked_secret_placeholder(s)),
+    ) {
+        let user_field = if u.contains('@') { "email" } else { "username" };
+        Some(
+            serde_json::json!({
+                user_field: u,
+                "password": sec,
+            })
+            .to_string(),
+        )
+    } else {
+        None
+    };
+    if hdrs.is_empty() && body.is_none() {
+        return None;
+    }
+    Some(crate::session_bus::SessionRefreshRecipe {
+        origin: norm_origin.to_string(),
+        profile_name: profile_name.to_string(),
+        method,
+        refresh_url: url_str.to_string(),
+        request_headers: hdrs,
+        request_body: body,
+        token_json_pointer: pobj
+            .get("token_json_pointer")
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned),
+    })
+}
+
+fn extract_jwt_from_auth_json_response(
+    resp_body: &str,
+    explicit_ptr: Option<&str>,
+) -> Option<(String, String)> {
+    let jval: serde_json::Value = serde_json::from_str(resp_body.trim()).ok()?;
+    let candidates: Vec<&str> = if let Some(p) = explicit_ptr.filter(|s| !s.is_empty()) {
+        vec![
+            p,
+            "/token",
+            "/accessToken",
+            "/access_token",
+            "/jwt",
+            "/data/token",
+            "/data/accessToken",
+            "/data/access_token",
+        ]
+    } else {
+        vec![
+            "/token",
+            "/accessToken",
+            "/access_token",
+            "/jwt",
+            "/id_token",
+            "/data/token",
+            "/data/accessToken",
+            "/data/access_token",
+        ]
+    };
+    for ptr in candidates {
+        if let Some(s) = jval.pointer(ptr).and_then(serde_json::Value::as_str) {
+            let trimmed = s.trim();
+            if trimmed.starts_with("eyJ") && trimmed.split('.').count() == 3 {
+                return Some((trimmed.to_string(), ptr.to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn extract_refresh_cookie_pair(set_cookies: &[String]) -> Option<String> {
+    for raw in set_cookies {
+        let Some(nv) = raw.split(';').next() else {
+            continue;
+        };
+        let Some((ck, cv)) = nv.trim().split_once('=') else {
+            continue;
+        };
+        let ck_lc = ck.trim().to_ascii_lowercase();
+        if (ck_lc.contains("refresh") || ck_lc == "rt") && !cv.trim().is_empty() {
+            return Some(format!("{}={}", ck.trim(), cv.trim()));
+        }
+    }
+    None
 }

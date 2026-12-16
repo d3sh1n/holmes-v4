@@ -133,6 +133,7 @@ impl RuntimeBroker {
             "application/vnd.holmes.http+json"
                 | "application/vnd.holmes.dom+json"
                 | "application/vnd.holmes.shell+json"
+                | "application/vnd.holmes.code-slice+json"
         ) {
             return None;
         }
@@ -214,6 +215,16 @@ impl RuntimeBroker {
                 "stdout": val.get("stdout").and_then(|v| v.as_str()).map(|s| slice_evidence_body_with_needles(s, 1600, needles)),
                 "stderr": val.get("stderr").and_then(|v| v.as_str()).map(|s| clip_str_utf8(s, 1000)),
             })),
+            "application/vnd.holmes.code-slice+json" => {
+                let compact = serde_json::to_string(&val).unwrap_or_default();
+                Some(serde_json::json!({
+                    "artifact_hash": hash,
+                    "media_type": mt,
+                    "repo_target_id": val.get("repo_target_id"),
+                    "span_count": val.get("trace_spans").and_then(|v| v.as_array()).map(|a| a.len() + 1).unwrap_or(1),
+                    "preview": clip_str_utf8(&compact, 2_048),
+                }))
+            }
             _ => None,
         }
     }
@@ -294,11 +305,38 @@ impl RuntimeBroker {
             }
         }
 
+        let is_pure_whitebox = self
+            .store
+            .read_arc()
+            .ok()
+            .is_some_and(|st| st.is_pure_whitebox());
         let command_poc_audit = (spec_kind == "command_poc").then(|| {
             serde_json::json!({
                 "poc_script_source": raw_report.get("poc_script_source"),
                 "proxy_wire_exchanges": raw_report.get("proxy_wire_exchanges"),
+                "is_pure_whitebox": is_pure_whitebox,
             })
+        });
+        let static_code_audit = (spec_kind == "static_code_proof").then(|| {
+            let claim_summary = raw_report
+                .get("dataflow_summary")
+                .and_then(serde_json::Value::as_str)
+                .map(|s| clip_str_utf8(s, 1_536))
+                .unwrap_or_default();
+            let mut obj = serde_json::json!({
+                "is_pure_whitebox": is_pure_whitebox,
+                "primary_span": raw_report.get("primary_span"),
+                "trace_spans": raw_report.get("trace_spans"),
+                "dataflow_summary_unverified_claim": claim_summary,
+                "preconditions": raw_report.get("preconditions"),
+                "harness_passed": raw_report.get("harness_passed"),
+            });
+            if let Some(h) = raw_report.get("harness")
+                && let Some(map) = obj.as_object_mut()
+            {
+                map.insert("harness".into(), h.clone());
+            }
+            obj
         });
 
         let eff_sev = instance_id
@@ -338,6 +376,7 @@ impl RuntimeBroker {
             origin_fault_baselines,
             tier1_witness_audit,
             origin_auth_transport,
+            static_code_audit,
         }
     }
 
@@ -654,7 +693,12 @@ pub(crate) fn extract_verification_needles(target_spec: &VerificationSpec) -> Ve
         } => {
             push_clean(Some(expected_signal_or_sanitizer.as_str()));
         }
-        VerificationSpec::StaticCodeProof { .. } => {}
+        VerificationSpec::StaticCodeProof {
+            expect_harness_stdout_contains,
+            ..
+        } => {
+            push_clean(expect_harness_stdout_contains.as_deref());
+        }
         VerificationSpec::HttpRace {
             setup_steps,
             race_requests,

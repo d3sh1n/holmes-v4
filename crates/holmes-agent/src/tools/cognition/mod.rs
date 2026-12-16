@@ -13,6 +13,8 @@ pub use hygiene::{
     is_prohibited_captcha_solver_execution, is_prohibited_captcha_solver_text,
 };
 
+#[cfg(test)]
+pub(crate) use goals_intents::detect_omnibus_exploitation_intent;
 pub(in crate::tools) use hygiene::{detect_retest_promote_churn_intent, is_census_or_sweep_intent};
 pub(crate) use settlement::derive_settlement_evidence_links;
 

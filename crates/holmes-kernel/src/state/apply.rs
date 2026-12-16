@@ -555,6 +555,11 @@ impl CaseState {
                 }
                 self.executions
                     .insert(stored_record.id.clone(), stored_record.clone());
+                self.fold_execution_capability_receipts(
+                    &stored_record,
+                    entry.revision,
+                    entry.timestamp_ms,
+                );
                 self.fold_intel_execution(&stored_record, entry.actor);
                 if stored_record.status == ExecutionStatus::Succeeded {
                     // #91 Item 8: fold cross-Intent reuse count (`usage_count`) on crystallized tools.
@@ -586,6 +591,11 @@ impl CaseState {
                         &stored_record.artifact_hashes,
                     );
                     self.fold_endpoint_observation(&classified_obs, entry.revision, provenance);
+                    self.fold_surface_and_perimeter_block_observation(
+                        &classified_obs,
+                        stored_record.artifact_hashes.iter().next().cloned(),
+                        entry.revision,
+                    );
                     self.parameter_dataflow.observe_endpoint_exchange(
                         &classified_obs,
                         &[],
@@ -620,6 +630,11 @@ impl CaseState {
                     let classified = self.classify_and_cluster_origin_fault(observation);
                     self.index_endpoint_observation(&classified, &empty_hashes);
                     self.fold_endpoint_observation(&classified, entry.revision, source);
+                    self.fold_surface_and_perimeter_block_observation(
+                        &classified,
+                        None,
+                        entry.revision,
+                    );
                 }
                 if self.active_non_superseded_env_note_count() != pre_live_envs {
                     self.last_recon_mutated_revision = entry.revision;
@@ -1396,11 +1411,12 @@ impl CaseState {
                         }
                     }
                 }
-                // Auto-prune still-Open `int-autochain-*` intents synthesized solely from this
+                // Auto-prune still-Open `int-autochain-*` and `int-e75-*` intents synthesized solely from this
                 // invalidated primitive so Swarm Workers never burn tokens chasing ghosts.
                 let mut auto_pruned_ids: Vec<String> = Vec::new();
                 for intent in self.intents.values_mut() {
-                    if intent.id.starts_with("int-autochain-")
+                    if (intent.id.starts_with("int-autochain-")
+                        || intent.id.starts_with("int-e75-"))
                         && intent.status == IntentStatus::Open
                         && intent.source_primitive_ids.contains(primitive_id)
                         && !intent
@@ -1422,6 +1438,12 @@ impl CaseState {
                 for pid in auto_pruned_ids {
                     self.sync_anomaly_leads_for_intent_transition(&pid);
                 }
+                self.revoke_capability_and_cleanup_profile(
+                    primitive_id,
+                    reason,
+                    entry.revision,
+                    entry.timestamp_ms,
+                );
             }
 
             Event::GapUpserted { gap } => {
@@ -1450,8 +1472,12 @@ impl CaseState {
                     }
                 } else {
                     ensure(valid_id(&finding.id), "finding id is invalid")?;
+                    let allow_empty_artifacts = matches!(
+                        finding.verification,
+                        crate::VerificationSpec::StaticCodeProof { .. }
+                    );
                     ensure(
-                        !finding.artifact_hashes.is_empty()
+                        (allow_empty_artifacts || !finding.artifact_hashes.is_empty())
                             && finding.artifact_hashes.len() <= crate::MAX_ARTIFACT_REFS,
                         "finding must cite between 1 and 64 captured artifact hashes",
                     )?;
@@ -1788,8 +1814,9 @@ impl CaseState {
                         if let Some(ref ver) = patch.verification {
                             probe_f.verification = ver.clone();
                         }
+                        let is_repo_key = key.starts_with("repo://");
                         let single_orig = extract_single_finding_origin(&probe_f);
-                        if next_gran != FindingGranularity::EndpointLogic {
+                        if !is_repo_key && next_gran != FindingGranularity::EndpointLogic {
                             ensure(
                                 single_orig.is_some(),
                                 "root_cause_key requires a single concrete Web Origin target",
@@ -1974,6 +2001,8 @@ impl CaseState {
                     }
                 }
                 let finding_snap = finding.clone();
+                self.capability_unlocked_reverify_findings
+                    .remove(&finding_snap.id);
                 if matches!(
                     finding_snap.status,
                     FindingStatus::Verified | FindingStatus::Signed
@@ -1981,6 +2010,23 @@ impl CaseState {
                     self.auto_record_finding_risk_coverage(
                         &finding_snap,
                         &entry.actor_id,
+                        entry.revision,
+                    );
+                    self.auto_promote_verified_finding_to_primitive(
+                        &finding_snap,
+                        entry.revision,
+                        entry.timestamp_ms,
+                    );
+                } else if matches!(
+                    receipt.outcome,
+                    VerificationOutcome::Falsified
+                        | VerificationOutcome::NeedsRepair
+                        | VerificationOutcome::Inconclusive
+                ) {
+                    self.record_finding_gate_block_if_applicable(
+                        &finding_snap,
+                        &receipt.summary,
+                        receipt.artifact_hashes.iter().next().cloned(),
                         entry.revision,
                     );
                 }
@@ -2019,6 +2065,17 @@ impl CaseState {
                     signed_at_ms: entry.timestamp_ms,
                     merged_into: None,
                 });
+                if !*approved {
+                    let derived_prim_id = derived_primitive_id_for_finding(finding_id);
+                    if let Some(p) = self.primitives.get_mut(&derived_prim_id) {
+                        p.invalidated = true;
+                        p.verified = false;
+                        p.recorded_at_revision = entry.revision;
+                    }
+                    if let Some(cc) = self.capability_contracts.get_mut(&derived_prim_id) {
+                        cc.verified = false;
+                    }
+                }
             }
 
             Event::FindingInstanceAppended {
@@ -2743,6 +2800,7 @@ impl CaseState {
                 if self.blocked_edges.contains_key(&key) || self.blocked_edges.len() < 1024 {
                     let mut stored = edge.clone();
                     stored.surface_key = key.clone();
+                    stored = self.canonicalize_ban_blocked_edge(stored);
                     self.blocked_edges.insert(key, stored);
                 }
             }
@@ -3412,6 +3470,7 @@ impl CaseState {
                     if stage.blocked_edges.contains_key(&key) || stage.blocked_edges.len() < 1024 {
                         let mut stored = edge.clone();
                         stored.surface_key = key.clone();
+                        stored = stage.canonicalize_ban_blocked_edge(stored);
                         stage.blocked_edges.insert(key, stored);
                     }
                 }
@@ -3928,14 +3987,70 @@ impl CaseState {
                 primitive_id,
                 contract,
             } => {
+                use crate::capability::{CapabilityProofKind, CapabilityVerificationStage};
                 if !is_replay && !self.primitives.contains_key(primitive_id) {
                     return Err(Error::Denied(format!(
                         "CapabilityContractBound references unknown primitive '{primitive_id}'"
                     )));
                 }
+                let mut stored = (**contract).clone();
+                if !is_replay {
+                    if let Some(ref bp) = stored.bypass_proof {
+                        self.validate_bypass_proof(bp)?;
+                    }
+                    if let Some(crate::capability::CapabilityMaterialRef::WireTransform {
+                        ref material,
+                    }) = stored.material_ref
+                    {
+                        material.validate()?;
+                    }
+                }
+                let privileged_verifier = matches!(
+                    entry.actor,
+                    ActorRole::Runtime | ActorRole::Verifier | ActorRole::Operator
+                );
+                if !privileged_verifier
+                    && (stored.bypass_proof.is_some()
+                        || stored.proof_kind == Some(CapabilityProofKind::CandidateDifferential))
+                {
+                    stored.verified = false;
+                    stored.verification_stage = Some(CapabilityVerificationStage::Candidate);
+                }
+                if stored.created_at_revision == 0 {
+                    stored.created_at_revision = entry.revision;
+                }
+                if stored.created_by_actor.is_none() {
+                    stored.created_by_actor = Some(entry.actor);
+                }
+                let stage = stored.effective_stage();
+                if stage == CapabilityVerificationStage::Verified && stored.verified {
+                    self.capability_consecutive_blocked.remove(primitive_id);
+                    if privileged_verifier
+                        && let Some(prim) = self.primitives.get_mut(primitive_id)
+                        && !prim.invalidated
+                    {
+                        prim.verified = true;
+                    }
+                }
                 self.capability_contracts
-                    .insert(primitive_id.clone(), (**contract).clone());
-                self.reconcile_typed_capabilities_and_wakeup(entry.revision, entry.timestamp_ms);
+                    .insert(primitive_id.clone(), stored.clone());
+                if stage == CapabilityVerificationStage::Revoked {
+                    let reason = stored
+                        .revoked_reason
+                        .clone()
+                        .unwrap_or_else(|| "capability contract marked revoked".into());
+                    self.revoke_capability_and_cleanup_profile(
+                        primitive_id,
+                        &reason,
+                        entry.revision,
+                        entry.timestamp_ms,
+                    );
+                } else {
+                    self.reconcile_typed_capabilities_and_wakeup(
+                        entry.revision,
+                        entry.timestamp_ms,
+                    );
+                }
             }
 
             Event::PrerequisiteSetBound {
@@ -3979,6 +4094,141 @@ impl CaseState {
                 }
                 self.cross_origin_trust_edges
                     .insert(edge_id.clone(), (**edge).clone());
+                self.reconcile_typed_capabilities_and_wakeup(entry.revision, entry.timestamp_ms);
+            }
+
+            Event::FindingChainBound {
+                finding_id,
+                chained_from_finding_ids,
+                yields_capability,
+            } => {
+                if !is_replay {
+                    ensure(
+                        valid_id(finding_id) && self.findings.contains_key(finding_id),
+                        format!("FindingChainBound references unknown finding '{finding_id}'"),
+                    )?;
+                    for pid in chained_from_finding_ids {
+                        ensure(
+                            valid_id(pid) && pid != finding_id,
+                            format!("FindingChainBound parent finding id '{pid}' is invalid"),
+                        )?;
+                    }
+                    if let Some(yc) = yields_capability {
+                        yc.validate()?;
+                    }
+                }
+                if !chained_from_finding_ids.is_empty() {
+                    self.finding_chained_from
+                        .entry(finding_id.clone())
+                        .or_default()
+                        .extend(chained_from_finding_ids.iter().cloned());
+                }
+                if let Some(yc) = yields_capability {
+                    self.finding_capability_yields
+                        .insert(finding_id.clone(), (**yc).clone());
+                }
+                if let Some(f_snap) = self.findings.get(finding_id).cloned()
+                    && matches!(
+                        f_snap.status,
+                        FindingStatus::Verified | FindingStatus::Signed
+                    )
+                {
+                    self.auto_promote_verified_finding_to_primitive(
+                        &f_snap,
+                        entry.revision,
+                        entry.timestamp_ms,
+                    );
+                }
+            }
+
+            Event::OriginTransportProfileUpserted { profile } => {
+                let mut stored = (**profile).clone();
+                if let Some(norm) = normalize_web_origin_url(&stored.origin) {
+                    stored.origin = norm;
+                }
+                if !is_replay {
+                    stored.validate()?;
+                    ensure(
+                        crate::capability::origin_authorized_by_case_targets(
+                            &stored.origin,
+                            &self.targets,
+                        ),
+                        format!(
+                            "OriginTransportProfile origin '{}' is outside authorized Case targets",
+                            stored.origin
+                        ),
+                    )?;
+                    if entry.actor != ActorRole::Operator {
+                        let anchor = stored.anchor_artifact_hash.as_deref().ok_or_else(|| {
+                            Error::Denied(
+                                "non-Operator OriginTransportProfileUpserted requires `anchor_artifact_hash` proving non-blocked wire traffic".into(),
+                            )
+                        })?;
+                        ensure(
+                            self.artifacts.contains_key(anchor),
+                            format!(
+                                "OriginTransportProfile cites unregistered anchor_artifact_hash '{anchor}'"
+                            ),
+                        )?;
+                    }
+                }
+                stored.updated_at_revision = entry.revision;
+                let orig_key = stored.origin.clone();
+                let anchor_hash = stored.anchor_artifact_hash.clone();
+                let bound_verified = stored.bound_primitive_id.as_deref().is_some_and(|pid| {
+                    self.capability_contracts.get(pid).is_some_and(|cc| {
+                        cc.is_usable_at(self.credential_epoch, entry.timestamp_ms)
+                    })
+                });
+                let prev_was_blocked = self
+                    .origin_perimeter_states
+                    .get(&orig_key)
+                    .is_some_and(|s| s.is_blocked_or_diagnosing() || s.is_hard_blocked());
+                self.origin_transport_profiles
+                    .insert(orig_key.clone(), stored);
+                if prev_was_blocked {
+                    let next_posture = if entry.actor == ActorRole::Operator || bound_verified {
+                        crate::model::OriginPerimeterState::VerifiedClear {
+                            cleared_at_revision: entry.revision,
+                            clear_evidence_hash: anchor_hash,
+                        }
+                    } else {
+                        crate::model::OriginPerimeterState::ProvisionalClear {
+                            cleared_at_revision: entry.revision,
+                            anchor_artifact_hash: anchor_hash,
+                            reason: Some(
+                                "origin transport profile updated; awaiting 2 clean reads".into(),
+                            ),
+                        }
+                    };
+                    self.origin_perimeter_states
+                        .insert(orig_key.clone(), next_posture);
+                } else {
+                    self.origin_perimeter_states
+                        .entry(orig_key.clone())
+                        .or_insert(crate::model::OriginPerimeterState::Clear);
+                }
+                self.origin_recent_block_window.remove(&orig_key);
+                self.origin_provisional_clean_reads.remove(&orig_key);
+                self.reconcile_typed_capabilities_and_wakeup(entry.revision, entry.timestamp_ms);
+            }
+
+            Event::OriginPerimeterStateUpdated { origin, state } => {
+                let norm = normalize_web_origin_url(origin)
+                    .unwrap_or_else(|| origin.trim().to_ascii_lowercase());
+                if !is_replay {
+                    ensure(
+                        !norm.is_empty(),
+                        "OriginPerimeterStateUpdated requires a valid origin",
+                    )?;
+                }
+                if state.is_clear() || state.is_provisional_clear() {
+                    self.origin_recent_block_window.remove(&norm);
+                }
+                if !state.is_provisional_clear() {
+                    self.origin_provisional_clean_reads.remove(&norm);
+                }
+                self.origin_perimeter_states.insert(norm, state.clone());
                 self.reconcile_typed_capabilities_and_wakeup(entry.revision, entry.timestamp_ms);
             }
 
@@ -4505,6 +4755,22 @@ impl CaseState {
                 } else {
                     None
                 });
+            if !is_replay
+                && matches!(entry.actor, ActorRole::Strategist | ActorRole::Lead)
+                && matches!(
+                    stored.status,
+                    IntentStatus::Pruned
+                        | IntentStatus::HoldDeferred
+                        | IntentStatus::Parked
+                        | IntentStatus::Merged
+                )
+                && self.is_protected_active_perimeter_rescue_intent(prev)
+            {
+                return Err(Error::Denied(format!(
+                    "Perimeter Sovereignty Guard: {:?} cannot set active PerimeterCircuitBreaker intent '{}' to {:?} while target Origin remains Blocked/Diagnosing",
+                    entry.actor, prev.id, stored.status
+                )));
+            }
             if !is_replay
                 && matches!(
                     prev.status,
@@ -5506,7 +5772,1503 @@ impl CaseState {
                 intent.updated_at_revision = revision;
             }
         }
+
+        // 4. Retroactive surface-gate wakeup for verified capabilities (`v4.6.3` `BP3`):
+        //    reopen `Parked` intents blocked by a matching `SurfaceGateKind` and flag
+        //    gate-blocked `Inconclusive` candidate findings for immediate `E3` re-verification.
+        use crate::capability::{BypassLayer, extract_scope_origins};
+        use crate::model::{FindingStatus, SurfaceGateKind, VerificationOutcome};
+        let usable_caps: Vec<(String, BypassLayer, bool, Vec<String>, u64)> = self
+            .capability_contracts
+            .iter()
+            .filter(|(pid, cc)| {
+                self.primitives
+                    .get(*pid)
+                    .is_some_and(|p| p.verified && !p.invalidated)
+                    && cc.is_usable_at(self.credential_epoch, now_ms)
+            })
+            .map(|(pid, cc)| {
+                let layer = cc.effective_layer();
+                let is_non_auth = cc.family != crate::capability::CapabilityFamily::AuthSession;
+                let origins = extract_scope_origins(&cc.target_scope);
+                (
+                    pid.clone(),
+                    layer,
+                    is_non_auth,
+                    origins,
+                    cc.created_at_revision,
+                )
+            })
+            .collect();
+        let mut wake_intent_caps: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> =
+            BTreeMap::new();
+        let mut reverify_findings: Vec<(String, u64)> = Vec::new();
+        for (pid, layer, is_non_auth, origins, cap_rev) in &usable_caps {
+            let matching_gates: &[SurfaceGateKind] = match layer {
+                BypassLayer::AmbientPerimeter => &[SurfaceGateKind::IpOrRateGate],
+                BypassLayer::RoutingAndAcl => &[
+                    SurfaceGateKind::RoleOrAclGate,
+                    SurfaceGateKind::AuthSessionGate,
+                ],
+                BypassLayer::ParserAndFilter => &[SurfaceGateKind::FilterOrValidatorGate],
+                BypassLayer::StateAndPrivilegePivot => &[SurfaceGateKind::RoleOrAclGate],
+            };
+            let clear_tags: &[&str] = match layer {
+                BypassLayer::AmbientPerimeter => &[
+                    "client_identity_or_filter_bypass",
+                    "client_identity_bypass",
+                    "perimeter_unblock",
+                    "ip_or_rate_bypass",
+                ],
+                BypassLayer::RoutingAndAcl => {
+                    &["path_normalization_bypass", "routing_bypass", "acl_bypass"]
+                }
+                BypassLayer::ParserAndFilter => {
+                    &["parser_or_filter_bypass", "filter_bypass", "waf_bypass"]
+                }
+                BypassLayer::StateAndPrivilegePivot => &[],
+            };
+            for rec in self.surface_block_records.values() {
+                if !matching_gates.contains(&rec.gate_kind)
+                    || !origins.iter().any(|o| o.eq_ignore_ascii_case(&rec.origin))
+                {
+                    continue;
+                }
+                for iid in &rec.blocked_intent_ids {
+                    if self
+                        .intents
+                        .get(iid)
+                        .is_some_and(|i| i.status == IntentStatus::Parked && !i.parked_by_guard)
+                    {
+                        let entry_w = wake_intent_caps.entry(iid.clone()).or_default();
+                        if *layer != BypassLayer::AmbientPerimeter && *is_non_auth {
+                            entry_w.0.insert(pid.clone());
+                        }
+                        for t in clear_tags {
+                            entry_w.1.insert((*t).to_string());
+                        }
+                    }
+                }
+                for fid in &rec.blocked_finding_ids {
+                    if let Some(f) = self.findings.get(fid)
+                        && f.status == FindingStatus::Candidate
+                        && f.verifications.last().is_some_and(|r| {
+                            r.outcome == VerificationOutcome::Inconclusive
+                                && (*cap_rev).max(revision) >= rec.last_blocked_revision
+                        })
+                    {
+                        reverify_findings.push((fid.clone(), (*cap_rev).max(revision)));
+                    }
+                }
+            }
+            // Also wake Parked intents whose `required_capabilities` directly match `clear_tags` on the same origin.
+            if !clear_tags.is_empty() {
+                for (iid, intent) in &self.intents {
+                    if intent.status != IntentStatus::Parked || intent.parked_by_guard {
+                        continue;
+                    }
+                    let same_orig = intent
+                        .target
+                        .as_deref()
+                        .and_then(normalize_web_origin_url)
+                        .is_some_and(|io| origins.iter().any(|o| o.eq_ignore_ascii_case(&io)));
+                    if same_orig
+                        && !intent.required_capabilities.is_empty()
+                        && intent.required_capabilities.iter().any(|rc| {
+                            let rcl = rc.trim().to_ascii_lowercase();
+                            clear_tags
+                                .iter()
+                                .any(|ct| rcl == *ct || capability_matches(ct, &rcl))
+                        })
+                    {
+                        let entry_w = wake_intent_caps.entry(iid.clone()).or_default();
+                        if *layer != BypassLayer::AmbientPerimeter && *is_non_auth {
+                            entry_w.0.insert(pid.clone());
+                        }
+                        for t in clear_tags {
+                            entry_w.1.insert((*t).to_string());
+                        }
+                    }
+                }
+            }
+        }
+        for (iid, (attach_prims, drop_tags)) in wake_intent_caps {
+            if let Some(intent) = self.intents.get_mut(&iid) {
+                for ap in attach_prims {
+                    if intent.source_primitive_ids.len() < 2 {
+                        intent.source_primitive_ids.insert(ap);
+                    }
+                }
+                intent.required_capabilities.retain(|rc| {
+                    let rcl = rc.trim().to_ascii_lowercase();
+                    !drop_tags
+                        .iter()
+                        .any(|dt| rcl == *dt || capability_matches(dt, &rcl))
+                });
+                intent.status = IntentStatus::Open;
+                intent.claimed_by = None;
+                intent.lease_expires_at_ms = None;
+                intent.priority = intent.priority.max(140);
+                intent.updated_at_revision = revision;
+            }
+        }
+        for (fid, unlock_rev) in reverify_findings {
+            let cur = self
+                .capability_unlocked_reverify_findings
+                .entry(fid)
+                .or_insert(0);
+            *cur = (*cur).max(unlock_rev);
+        }
     }
+
+    /// Deterministically promotes a `Verified | Signed` Finding into a typed `Primitive` +
+    /// `CapabilityContract(verified = true)` (`v4.6.1` `VC1`) via dual-track extraction:
+    /// - Track A: explicit `FindingCapabilityYield` staged in `self.finding_capability_yields`;
+    /// - Track B: structural extraction from `finding.verification`, `finding.class`, and `finding.claim_kind`.
+    pub(crate) fn auto_promote_verified_finding_to_primitive(
+        &mut self,
+        finding: &Finding,
+        revision: u64,
+        now_ms: u64,
+    ) {
+        use crate::capability::{
+            CapabilityContract, CapabilityFamily, CapabilityMaterialRef, TargetScope,
+            WireTransformMaterial, WireTransformOp,
+        };
+        use crate::cognition::Primitive;
+        use crate::model::{extract_finding_origins, extract_single_finding_origin};
+
+        let raw_origin = extract_single_finding_origin(finding)
+            .or_else(|| extract_finding_origins(finding).into_iter().next());
+        let Some(norm_origin) = raw_origin.as_deref().and_then(normalize_web_origin_url) else {
+            return;
+        };
+        // Hard Case Scope boundary (`v4.6.2` `CS2.2` / `G.5`): never promote capabilities for
+        // origins outside authorized Case `targets`.
+        if !crate::capability::origin_authorized_by_case_targets(&norm_origin, &self.targets) {
+            return;
+        }
+        let anchor_hash = finding
+            .verifications
+            .last()
+            .and_then(|r| r.artifact_hashes.first().cloned())
+            .or_else(|| finding.artifact_hashes.iter().next().cloned());
+
+        let extracted: Option<(
+            CapabilityFamily,
+            BTreeMap<String, String>,
+            Vec<WireTransformOp>,
+        )> = if let Some(yc) = self.finding_capability_yields.get(&finding.id).cloned() {
+            Some((yc.family, yc.attributes, yc.ops))
+        } else {
+            extract_track_b_capability_from_finding(finding)
+        };
+
+        let Some((mut family, mut attrs, ops)) = extracted else {
+            return;
+        };
+        // Evidence & Privilege Hard Boundaries (`v4.6.2` `CS2.2` / `D.4` & `G.5`):
+        // 1) Passive key/secret/config disclosures (`SensitiveDataExposure` or `Read`/`Config` claims
+        //    outside verified `AuthenticationBypass`/`PrivilegeEscalation`) MUST NOT leapfrog to
+        //    `RequestSigner` or `AdminPrivilege` without online signer/privilege verification!
+        let is_verified_auth_or_priv_proof = matches!(
+            finding.class,
+            crate::model::FindingClass::AuthenticationBypass
+                | crate::model::FindingClass::PrivilegeEscalation
+        ) || finding.claim_kind
+            == Some(crate::model::FindingClaimKind::Mutate);
+        if !is_verified_auth_or_priv_proof
+            && matches!(
+                family,
+                CapabilityFamily::RequestSigner | CapabilityFamily::AdminPrivilege
+            )
+        {
+            family = CapabilityFamily::CipherInfoLeak;
+            attrs.insert(
+                "promotion_downgraded".into(),
+                "unverified_signer_or_privilege_claim".into(),
+            );
+        }
+        // 2) Cross-tenant read findings (`BrokenAccessControl` + `claim_kind == Read`) produce
+        //    read-only evidence (`fixture_ownership = "foreign_read_only"`), strictly prohibited
+        //    from feeding destructive write/delete synthesis templates.
+        if finding.class == crate::model::FindingClass::BrokenAccessControl
+            && finding.claim_kind == Some(crate::model::FindingClaimKind::Read)
+        {
+            attrs
+                .entry("fixture_ownership".into())
+                .or_insert_with(|| "foreign_read_only".into());
+        }
+        attrs.insert("source_finding_id".into(), finding.id.clone());
+
+        let prim_id = derived_primitive_id_for_finding(&finding.id);
+        if !valid_id(&prim_id) {
+            return;
+        }
+        let kind_slug = match &family {
+            CapabilityFamily::ClientIdentityOrFilterBypass => "client_identity_bypass",
+            CapabilityFamily::CrossTenantStateWrite => "cross_tenant_state_write",
+            CapabilityFamily::PathNormalizationBypass => "path_normalization_bypass",
+            CapabilityFamily::SsrfPivot => "ssrf_pivot",
+            CapabilityFamily::ArbitraryFileRead => "file_read",
+            CapabilityFamily::AdminPrivilege => "admin_privilege",
+            CapabilityFamily::AuthSession => "auth_session",
+            CapabilityFamily::RequestSigner => "request_signer",
+            CapabilityFamily::CipherInfoLeak => "cipher_info_leak",
+            CapabilityFamily::SqlInjection => "sql_injection",
+            CapabilityFamily::CodeExecution => "code_execution",
+            CapabilityFamily::WorkflowHandle => "workflow_handle",
+            CapabilityFamily::Custom(c) => c.as_str(),
+        };
+
+        let material_ref = if !ops.is_empty() {
+            let mat = WireTransformMaterial {
+                source_finding_id: finding.id.clone(),
+                anchor_artifact_hash: anchor_hash,
+                ops,
+            };
+            if mat.validate().is_ok() {
+                Some(CapabilityMaterialRef::WireTransform {
+                    material: Box::new(mat),
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let summary = clip_utf8_state(
+            &format!(
+                "Promoted from verified finding `{}` ({})",
+                finding.id, finding.title
+            ),
+            MAX_SUMMARY_BYTES,
+        );
+        self.primitives.insert(
+            prim_id.clone(),
+            Primitive {
+                id: prim_id.clone(),
+                kind: kind_slug.to_string(),
+                target: norm_origin.clone(),
+                summary,
+                conditions: Vec::new(),
+                artifact_hashes: finding.artifact_hashes.clone(),
+                reusable_tool_id: None,
+                verified: true,
+                invalidated: false,
+                invalidated_reason: None,
+                recorded_at_revision: revision,
+            },
+        );
+        let mut cc = CapabilityContract::new(
+            family,
+            TargetScope::ExactOrigin {
+                origin: norm_origin.clone(),
+                path_prefix: None,
+            },
+            attrs,
+            material_ref,
+            true,
+            self.credential_epoch,
+            None,
+        );
+        cc.verification_stage = Some(crate::capability::CapabilityVerificationStage::Verified);
+        cc.proof_kind = Some(crate::capability::CapabilityProofKind::IndependentVerifiedReplay);
+        cc.proof_artifacts = finding.artifact_hashes.clone();
+        cc.created_by_actor = Some(ActorRole::Runtime);
+        cc.created_at_revision = revision;
+        cc.layer = Some(cc.effective_layer());
+        self.capability_contracts.insert(prim_id, cc);
+        self.reconcile_typed_capabilities_and_wakeup(revision, now_ms);
+    }
+
+    pub(crate) fn record_finding_gate_block_if_applicable(
+        &mut self,
+        finding: &Finding,
+        receipt_summary: &str,
+        sample_artifact_hash: Option<String>,
+        revision: u64,
+    ) {
+        use crate::model::{SurfaceBlockRecord, SurfaceGateKind, extract_single_finding_origin};
+        let lc = receipt_summary.to_ascii_lowercase();
+        let status_opt = if lc.contains("429") || lc.contains("too many requests") {
+            Some(429u16)
+        } else if lc.contains("403") || lc.contains("forbidden") || lc.contains("illegal request") {
+            Some(403u16)
+        } else {
+            None
+        };
+        let Some(status_code) = status_opt else {
+            return;
+        };
+        let Some(orig) = extract_single_finding_origin(finding)
+            .as_deref()
+            .and_then(normalize_web_origin_url)
+        else {
+            return;
+        };
+        let primary_url = finding.verification.primary_http_url_sanitized();
+        let path_tpl = primary_url
+            .as_deref()
+            .and_then(|u| url::Url::parse(u).ok())
+            .map(|u| crate::endpoint_path_template(u.path()))
+            .unwrap_or_else(|| "/".to_string());
+        let rec_key = format!("{orig}|*|{path_tpl}");
+        if self.surface_block_records.len() >= 512
+            && !self.surface_block_records.contains_key(&rec_key)
+        {
+            return;
+        }
+        let rec = self
+            .surface_block_records
+            .entry(rec_key)
+            .or_insert_with(|| SurfaceBlockRecord {
+                origin: orig,
+                path_template: path_tpl,
+                method: "*".to_string(),
+                gate_kind: SurfaceGateKind::IpOrRateGate,
+                status_code,
+                blocked_intent_ids: BTreeSet::new(),
+                blocked_finding_ids: BTreeSet::new(),
+                sample_artifact_hash: sample_artifact_hash.clone(),
+                last_blocked_revision: revision,
+            });
+        rec.status_code = status_code;
+        rec.blocked_finding_ids.insert(finding.id.clone());
+        if sample_artifact_hash.is_some() {
+            rec.sample_artifact_hash = sample_artifact_hash;
+        }
+        rec.last_blocked_revision = revision;
+    }
+
+    /// True when `intent` is an active (`Open | Claimed`) `PerimeterCircuitBreaker` rescue task
+    /// whose target Origin is currently `Blocked` or `Diagnosing` (`v4.6.3` `BP5`).
+    pub fn is_protected_active_perimeter_rescue_intent(&self, intent: &Intent) -> bool {
+        let is_rescue = intent.system1_origin
+            == Some(crate::cognition::System1IntentOrigin::PerimeterCircuitBreaker)
+            || (intent.created_by_role == Some(ActorRole::Runtime)
+                && intent.id.starts_with("int-perimeter-unblock-"));
+        if !is_rescue || !matches!(intent.status, IntentStatus::Open | IntentStatus::Claimed) {
+            return false;
+        }
+        let Some(norm_origin) = self.resolve_target_in_scope_web_origin(intent.target.as_deref())
+        else {
+            return false;
+        };
+        self.origin_perimeter_states
+            .get(&norm_origin)
+            .is_some_and(crate::model::OriginPerimeterState::is_blocked_or_diagnosing)
+    }
+
+    /// Deterministically validate a `BypassProofSpec` against measured same-origin on-wire artifacts (`v4.6.3`).
+    pub fn validate_bypass_proof(&self, bp: &crate::capability::BypassProofSpec) -> Result<()> {
+        bp.validate()?;
+        ensure(
+            self.artifacts.contains_key(&bp.blocked_artifact_hash),
+            format!(
+                "bypass_proof cites unregistered blocked_artifact_hash '{}'",
+                bp.blocked_artifact_hash
+            ),
+        )?;
+        ensure(
+            self.artifacts.contains_key(&bp.bypassed_artifact_hash),
+            format!(
+                "bypass_proof cites unregistered bypassed_artifact_hash '{}'",
+                bp.bypassed_artifact_hash
+            ),
+        )?;
+        let blocked_obs = self
+            .resolve_observation_by_artifact(&bp.blocked_artifact_hash)
+            .ok_or_else(|| {
+                Error::Denied(format!(
+                    "bypass_proof blocked_artifact_hash '{}' has no measured endpoint observation",
+                    bp.blocked_artifact_hash
+                ))
+            })?;
+        let bypassed_obs = self
+            .resolve_observation_by_artifact(&bp.bypassed_artifact_hash)
+            .ok_or_else(|| {
+                Error::Denied(format!(
+                    "bypass_proof bypassed_artifact_hash '{}' has no measured endpoint observation",
+                    bp.bypassed_artifact_hash
+                ))
+            })?;
+        ensure(
+            blocked_obs.on_wire && bypassed_obs.on_wire,
+            "bypass_proof artifacts must both be on-wire target-measured executions",
+        )?;
+        let b_orig = normalize_web_origin_url(&blocked_obs.origin)
+            .unwrap_or_else(|| blocked_obs.origin.trim().to_ascii_lowercase());
+        let p_orig = normalize_web_origin_url(&bypassed_obs.origin)
+            .unwrap_or_else(|| bypassed_obs.origin.trim().to_ascii_lowercase());
+        ensure(
+            !b_orig.is_empty() && b_orig == p_orig,
+            format!(
+                "bypass_proof artifacts must share the same origin (got '{b_orig}' vs '{p_orig}')"
+            ),
+        )?;
+        ensure(
+            crate::capability::origin_authorized_by_case_targets(&p_orig, &self.targets),
+            format!("bypass_proof origin '{p_orig}' is outside authorized Case targets"),
+        )?;
+        let is_blocked = matches!(blocked_obs.status, Some(401 | 403 | 405 | 415 | 422 | 429))
+            || blocked_obs.signal == EndpointSignal::WafBlock
+            || blocked_obs.explicit_ban_signature;
+        ensure(
+            is_blocked,
+            format!(
+                "bypass_proof blocked_artifact_hash '{}' did not observe a blocked status/signal (status={:?}, signal={:?})",
+                bp.blocked_artifact_hash, blocked_obs.status, blocked_obs.signal
+            ),
+        )?;
+        let is_still_blocked =
+            matches!(bypassed_obs.status, Some(401 | 403 | 405 | 415 | 422 | 429))
+                || matches!(
+                    bypassed_obs.signal,
+                    EndpointSignal::WafBlock
+                        | EndpointSignal::Soft404
+                        | EndpointSignal::Soft500
+                        | EndpointSignal::Denied
+                        | EndpointSignal::TransportError
+                )
+                || bypassed_obs.explicit_ban_signature
+                || bypassed_obs.status.is_none();
+        ensure(
+            !is_still_blocked,
+            format!(
+                "bypass_proof bypassed_artifact_hash '{}' still reflects a blocked/soft-fault response (status={:?}, signal={:?})",
+                bp.bypassed_artifact_hash, bypassed_obs.status, bypassed_obs.signal
+            ),
+        )?;
+        ensure(
+            blocked_obs.status != bypassed_obs.status
+                || (blocked_obs.signal == EndpointSignal::WafBlock
+                    && bypassed_obs.signal == EndpointSignal::Allowed),
+            "bypass_proof must demonstrate a genuine blocked -> unblocked status transition",
+        )?;
+        Ok(())
+    }
+
+    /// Return up to `limit` active, verified, non-revoked, non-expired `CapabilityContract`s
+    /// scoped to `origin` (or a single-hop trust edge) and matching `principal` (`v4.6.3` `WCP`).
+    pub fn active_verified_capabilities_for_origin(
+        &self,
+        origin: &str,
+        principal: Option<&str>,
+        now_ms: u64,
+        limit: usize,
+    ) -> Vec<(&str, &crate::capability::CapabilityContract)> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let norm_origin =
+            normalize_web_origin_url(origin).unwrap_or_else(|| origin.trim().to_ascii_lowercase());
+        if norm_origin.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<(&str, &crate::capability::CapabilityContract)> = self
+            .capability_contracts
+            .iter()
+            .filter(|(pid, cc)| {
+                self.primitives
+                    .get(*pid)
+                    .is_some_and(|p| p.verified && !p.invalidated)
+                    && cc.is_usable_at(self.credential_epoch, now_ms)
+                    && cc.matches_principal(principal)
+                    && cc.covers_origin_or_target(&norm_origin, &self.cross_origin_trust_edges)
+            })
+            .map(|(pid, cc)| (pid.as_str(), cc))
+            .collect();
+        out.sort_by(|(id_a, a), (id_b, b)| {
+            let rank = |cc: &crate::capability::CapabilityContract| -> u8 {
+                match cc.effective_layer() {
+                    crate::capability::BypassLayer::AmbientPerimeter => 0,
+                    crate::capability::BypassLayer::RoutingAndAcl => 1,
+                    crate::capability::BypassLayer::ParserAndFilter => 2,
+                    crate::capability::BypassLayer::StateAndPrivilegePivot => 3,
+                }
+            };
+            rank(a)
+                .cmp(&rank(b))
+                .then_with(|| b.created_at_revision.cmp(&a.created_at_revision))
+                .then_with(|| id_a.cmp(id_b))
+        });
+        out.truncate(limit);
+        out
+    }
+
+    /// Return the primitive ID of an active, verified, safe `AmbientPerimeter` contract covering
+    /// `norm_origin` (if any), enabling ambient recovery checks without scanning unrelated origins.
+    pub fn has_active_ambient_perimeter_bypass(
+        &self,
+        norm_origin: &str,
+        now_ms: u64,
+    ) -> Option<String> {
+        let norm = normalize_web_origin_url(norm_origin)
+            .unwrap_or_else(|| norm_origin.trim().to_ascii_lowercase());
+        if norm.is_empty() {
+            return None;
+        }
+        self.capability_contracts
+            .iter()
+            .find(|(pid, cc)| {
+                self.primitives
+                    .get(*pid)
+                    .is_some_and(|p| p.verified && !p.invalidated)
+                    && cc.is_usable_at(self.credential_epoch, now_ms)
+                    && cc.is_safe_ambient_perimeter()
+                    && cc.covers_origin_or_target(&norm, &self.cross_origin_trust_edges)
+            })
+            .map(|(pid, _)| pid.clone())
+    }
+
+    /// True when `primitive_id` previously returned `AppliedButBlocked` or `ConflictRejected` on `target`.
+    pub fn has_capability_failed_on_target(&self, primitive_id: &str, target: &str) -> bool {
+        let key = normalize_receipt_target_key(target);
+        !key.is_empty()
+            && self
+                .capability_failed_targets
+                .contains(&(primitive_id.to_string(), key))
+    }
+
+    pub(crate) fn fold_execution_capability_receipts(
+        &mut self,
+        record: &crate::model::ExecutionRecord,
+        revision: u64,
+        now_ms: u64,
+    ) {
+        use crate::capability::ConsumptionOutcome;
+        if record.capability_receipts.is_empty() {
+            return;
+        }
+        let target_key = record
+            .endpoint
+            .as_ref()
+            .map(|ep| {
+                let orig = normalize_web_origin_url(&ep.origin)
+                    .unwrap_or_else(|| ep.origin.trim().to_ascii_lowercase());
+                format!("{orig}{}", ep.path_template)
+            })
+            .or_else(|| record.target.as_deref().map(normalize_receipt_target_key))
+            .unwrap_or_default();
+        let mut to_revoke: Vec<String> = Vec::new();
+        for receipt in &record.capability_receipts {
+            match receipt.outcome {
+                ConsumptionOutcome::Applied => {
+                    self.capability_consecutive_blocked
+                        .remove(&receipt.capability_id);
+                }
+                ConsumptionOutcome::AppliedButBlocked => {
+                    let cnt = self
+                        .capability_consecutive_blocked
+                        .entry(receipt.capability_id.clone())
+                        .or_insert(0);
+                    *cnt = cnt.saturating_add(1);
+                    if !target_key.is_empty() && self.capability_failed_targets.len() < 2048 {
+                        self.capability_failed_targets
+                            .insert((receipt.capability_id.clone(), target_key.clone()));
+                    }
+                    if *cnt >= 3 {
+                        to_revoke.push(receipt.capability_id.clone());
+                    }
+                }
+                ConsumptionOutcome::ConflictRejected => {
+                    if !target_key.is_empty() && self.capability_failed_targets.len() < 2048 {
+                        self.capability_failed_targets
+                            .insert((receipt.capability_id.clone(), target_key.clone()));
+                    }
+                }
+                ConsumptionOutcome::ScopeRejected
+                | ConsumptionOutcome::EpochRejected
+                | ConsumptionOutcome::NotApplicable
+                | ConsumptionOutcome::OutcomeUnknown => {}
+            }
+        }
+        to_revoke.sort();
+        to_revoke.dedup();
+        for pid in to_revoke {
+            self.revoke_capability_and_cleanup_profile(
+                &pid,
+                "auto-revoked after 3 consecutive applied_but_blocked receipts",
+                revision,
+                now_ms,
+            );
+        }
+    }
+
+    pub(crate) fn revoke_capability_and_cleanup_profile(
+        &mut self,
+        primitive_id: &str,
+        reason: &str,
+        revision: u64,
+        _now_ms: u64,
+    ) {
+        use crate::capability::{
+            CapabilityMaterialRef, CapabilityVerificationStage, WireTransformOp,
+        };
+        use crate::model::{IpHeaderRotationMode, OriginPerimeterState};
+
+        let mut owned_headers: BTreeSet<String> = BTreeSet::new();
+        if let Some(cc) = self.capability_contracts.get_mut(primitive_id) {
+            if let Some(CapabilityMaterialRef::WireTransform { ref material }) = cc.material_ref {
+                for op in &material.ops {
+                    if let WireTransformOp::InjectHeaders { headers } = op {
+                        for k in headers.keys() {
+                            owned_headers.insert(k.trim().to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+            cc.verified = false;
+            cc.verification_stage = Some(CapabilityVerificationStage::Revoked);
+            cc.revoked_reason = Some(reason.to_string());
+        }
+        if let Some(prim) = self.primitives.get_mut(primitive_id) {
+            prim.invalidated = true;
+            prim.verified = false;
+            prim.invalidated_reason = Some(clip_utf8_state(reason, MAX_SUMMARY_BYTES));
+        }
+        self.capability_consecutive_blocked.remove(primitive_id);
+
+        // Strip matching transport profile strategy/headers bound to the revoked primitive.
+        let mut empty_origins: Vec<String> = Vec::new();
+        let mut affected_origins: Vec<String> = Vec::new();
+        for (orig, prof) in &mut self.origin_transport_profiles {
+            if prof.bound_primitive_id.as_deref() == Some(primitive_id) {
+                prof.ip_header_strategy = IpHeaderRotationMode::Disabled;
+                prof.bound_primitive_id = None;
+                if !owned_headers.is_empty() {
+                    prof.default_headers
+                        .retain(|k, _| !owned_headers.contains(&k.trim().to_ascii_lowercase()));
+                }
+                prof.updated_at_revision = revision;
+                affected_origins.push(orig.clone());
+                if prof.pinned_user_agent.is_none()
+                    && prof.default_headers.is_empty()
+                    && prof.min_pacing_ms.is_none()
+                {
+                    empty_origins.push(orig.clone());
+                }
+            }
+        }
+        for orig in empty_origins {
+            self.origin_transport_profiles.remove(&orig);
+        }
+        // Re-allow `Blocked -> Diagnosing` for any affected origin currently stuck in exhausted/HardBlocked/ProvisionalClear.
+        for orig in affected_origins {
+            self.origin_provisional_clean_reads.remove(&orig);
+            if let Some(st) = self.origin_perimeter_states.get_mut(&orig) {
+                match st {
+                    OriginPerimeterState::Blocked {
+                        reflex_exhausted, ..
+                    }
+                    | OriginPerimeterState::Diagnosing {
+                        reflex_exhausted, ..
+                    } => {
+                        *reflex_exhausted = false;
+                    }
+                    OriginPerimeterState::HardBlocked {
+                        status_code,
+                        sample_artifact_hash,
+                        affected_paths,
+                        ..
+                    } => {
+                        *st = OriginPerimeterState::Blocked {
+                            detected_at_revision: revision,
+                            status_code: *status_code,
+                            sample_artifact_hash: sample_artifact_hash.clone(),
+                            affected_paths: affected_paths.clone(),
+                            reason: Some(format!(
+                                "bound capability '{primitive_id}' revoked; re-diagnosis allowed"
+                            )),
+                            reflex_exhausted: false,
+                        };
+                    }
+                    OriginPerimeterState::ProvisionalClear {
+                        anchor_artifact_hash,
+                        ..
+                    } => {
+                        *st = OriginPerimeterState::Blocked {
+                            detected_at_revision: revision,
+                            status_code: 403,
+                            sample_artifact_hash: anchor_artifact_hash.clone(),
+                            affected_paths: BTreeSet::new(),
+                            reason: Some(format!(
+                                "bound capability '{primitive_id}' revoked during provisional clear"
+                            )),
+                            reflex_exhausted: false,
+                        };
+                    }
+                    OriginPerimeterState::Clear | OriginPerimeterState::VerifiedClear { .. } => {}
+                }
+            }
+        }
+        // Auto-prune unstarted `Open` `int-autochain-*` / `int-e75-*` intents relying solely on `primitive_id`.
+        let valid_prims: BTreeSet<String> = self
+            .primitives
+            .iter()
+            .filter(|(_, p)| !p.invalidated)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for intent in self.intents.values_mut() {
+            if (intent.id.starts_with("int-autochain-") || intent.id.starts_with("int-e75-"))
+                && intent.status == IntentStatus::Open
+                && intent.source_primitive_ids.contains(primitive_id)
+                && !intent
+                    .source_primitive_ids
+                    .iter()
+                    .any(|pid| pid != primitive_id && valid_prims.contains(pid))
+            {
+                intent.status = IntentStatus::Pruned;
+                intent.prune_reason = Some(clip_utf8_state(
+                    &format!("Auto-pruned: capability '{primitive_id}' revoked ({reason})"),
+                    MAX_SUMMARY_BYTES,
+                ));
+                intent.updated_at_revision = revision;
+            }
+        }
+    }
+
+    pub(crate) fn canonicalize_ban_blocked_edge(
+        &self,
+        mut edge: crate::cognition::BlockedEdge,
+    ) -> crate::cognition::BlockedEdge {
+        use crate::model::SurfaceGateKind;
+        let cap_lc = edge.required_capability.trim().to_ascii_lowercase();
+        if cap_lc != "auth_session" && !capability_matches(&cap_lc, "auth_session") {
+            return edge;
+        }
+        if edge.credential_epoch != 0 && edge.credential_epoch < self.credential_epoch {
+            return edge;
+        }
+        let edge_origin = super::penetration::extract_blocked_edge_web_origin(&edge.surface_key);
+        let has_active_auth = self.primitives.iter().any(|(pid, p)| {
+            p.verified
+                && !p.invalidated
+                && capability_matches(&p.kind, "auth_session")
+                && self
+                    .capability_contracts
+                    .get(pid)
+                    .is_none_or(|cc| cc.credential_epoch >= self.credential_epoch)
+                && edge_origin.as_deref().is_none_or(|eo| {
+                    normalize_web_origin_url(&p.target).is_none_or(|po| {
+                        po.eq_ignore_ascii_case(eo) || self.are_origins_session_peers(&po, eo)
+                    })
+                })
+        });
+        if !has_active_auth {
+            return edge;
+        }
+        let reason_lc = edge.reason.to_ascii_lowercase();
+        let has_ban_kw = [
+            "banned",
+            "ip ban",
+            "account ban",
+            "rate limit",
+            "rate-limit",
+            "rate_limit",
+            "too many requests",
+            "429",
+            "ip blocked",
+            "blocked ip",
+            "temporarily blocked",
+            "throttl",
+            "illegal request",
+            "waf",
+            "cloudflare",
+            "perimeter",
+            "\"type\":\"ban\"",
+            "type: ban",
+        ]
+        .iter()
+        .any(|kw| reason_lc.contains(kw));
+        let has_ip_gate_record = edge_origin.as_deref().is_some_and(|eo| {
+            self.surface_block_records.values().any(|r| {
+                r.origin.eq_ignore_ascii_case(eo)
+                    && r.gate_kind == SurfaceGateKind::IpOrRateGate
+                    && (edge.surface_key.contains(&r.path_template) || r.path_template == "/")
+            })
+        });
+        if has_ban_kw || has_ip_gate_record {
+            edge.required_capability = "client_identity_or_filter_bypass".to_string();
+        }
+        edge
+    }
+
+    fn waive_stale_unreachable_blocked_edges(&mut self, norm_origin: &str, revision: u64) {
+        let is_transient_outage_tag = |s: &str| {
+            let lc = s.trim().to_ascii_lowercase();
+            [
+                "502",
+                "503",
+                "504",
+                "unreachable",
+                "outage",
+                "upstream",
+                "bad_gateway",
+                "bad gateway",
+                "gateway_timeout",
+            ]
+            .iter()
+            .any(|kw| lc.contains(kw))
+        };
+        let mut waived_tags: BTreeSet<String> = BTreeSet::new();
+        for edge in self.blocked_edges.values_mut() {
+            if edge.waived {
+                continue;
+            }
+            let same_origin =
+                super::penetration::extract_blocked_edge_web_origin(&edge.surface_key)
+                    .is_some_and(|eo| eo.eq_ignore_ascii_case(norm_origin));
+            if same_origin
+                && (is_transient_outage_tag(&edge.required_capability)
+                    || is_transient_outage_tag(&edge.reason))
+            {
+                edge.waived = true;
+                waived_tags.insert(edge.required_capability.trim().to_ascii_lowercase());
+            }
+        }
+        if waived_tags.is_empty() {
+            return;
+        }
+        for intent in self.intents.values_mut() {
+            if intent.status != IntentStatus::Parked || intent.parked_by_guard {
+                continue;
+            }
+            let same_origin = intent
+                .target
+                .as_deref()
+                .and_then(normalize_web_origin_url)
+                .is_some_and(|io| io.eq_ignore_ascii_case(norm_origin));
+            if !same_origin {
+                continue;
+            }
+            let had_matching_tag = intent.required_capabilities.iter().any(|rc| {
+                let rcl = rc.trim().to_ascii_lowercase();
+                waived_tags.contains(&rcl) || is_transient_outage_tag(&rcl)
+            });
+            let had_only_transient_tags = !intent.required_capabilities.is_empty()
+                && intent.required_capabilities.iter().all(|rc| {
+                    let rcl = rc.trim().to_ascii_lowercase();
+                    waived_tags.contains(&rcl) || is_transient_outage_tag(&rcl)
+                });
+            let parked_for_outage_text = intent.required_capabilities.is_empty()
+                && (intent
+                    .hold_reason
+                    .as_deref()
+                    .is_some_and(is_transient_outage_tag)
+                    || intent
+                        .outcome_summary
+                        .as_deref()
+                        .is_some_and(is_transient_outage_tag));
+            if (had_matching_tag && had_only_transient_tags) || parked_for_outage_text {
+                intent.required_capabilities.clear();
+                intent.status = IntentStatus::Open;
+                intent.claimed_by = None;
+                intent.lease_expires_at_ms = None;
+                intent.hold_reason = None;
+                intent.updated_at_revision = revision;
+            }
+        }
+    }
+
+    /// Folds on-wire `400 / 401 / 403 / 405 / 415 / 422 / 429` observations into `self.surface_block_records`
+    /// (`VC2` / `v4.6.3`), maintains route-scoped block windows, explicit ban-signature fast-trip,
+    /// `ProvisionalClear -> VerifiedClear` promotion, and stale `502`/unreachable edge self-healing.
+    pub(crate) fn fold_surface_and_perimeter_block_observation(
+        &mut self,
+        obs: &EndpointObservation,
+        sample_artifact_hash: Option<String>,
+        revision: u64,
+    ) {
+        use crate::model::{
+            OriginPerimeterState, SurfaceBlockRecord, SurfaceGateKind, is_synthetic_role,
+        };
+
+        if !obs.on_wire || is_static_asset_path(&obs.path_template) {
+            return;
+        }
+        let norm_origin = normalize_web_origin_url(&obs.origin)
+            .unwrap_or_else(|| obs.origin.trim().to_ascii_lowercase());
+        if norm_origin.is_empty() {
+            return;
+        }
+        let Some(status) = obs.status else {
+            self.origin_consecutive_live_responses
+                .insert(norm_origin, 0);
+            return;
+        };
+
+        // 1. Track consecutive live application responses (`200..=499`) for stale `502`/outage self-healing.
+        if (200..=499).contains(&status) {
+            let live_cnt = self
+                .origin_consecutive_live_responses
+                .entry(norm_origin.clone())
+                .or_insert(0);
+            *live_cnt = live_cnt.saturating_add(1);
+            if *live_cnt >= 3 {
+                self.waive_stale_unreachable_blocked_edges(&norm_origin, revision);
+            }
+        } else if (502..=504).contains(&status) {
+            self.origin_consecutive_live_responses
+                .insert(norm_origin.clone(), 0);
+        }
+
+        let is_diagnostic_probe = obs
+            .intent_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("int-perimeter-unblock-"));
+        let is_block_event = matches!(status, 403 | 429 | 503) || obs.explicit_ban_signature;
+
+        if !is_block_event {
+            self.origin_prior_working_paths
+                .entry(norm_origin.clone())
+                .or_default()
+                .insert(obs.path_template.clone());
+            // Route-scoped cleanup (`v4.6.3` `BP5`): only clear entries for THIS `path_template`
+            // so exempt read-only routes (e.g. `GET /health -> 200`) never wipe active block waves.
+            if let Some(win) = self.origin_recent_block_window.get_mut(&norm_origin) {
+                win.retain(|(p, _, _)| p != &obs.path_template);
+            }
+            self.origin_ban_roles_by_path
+                .remove(&(norm_origin.clone(), obs.path_template.clone()));
+
+            // Promote `ProvisionalClear -> VerifiedClear` after >= 2 clean non-blocked read responses.
+            let is_clean_read = matches!(
+                obs.method.trim().to_ascii_uppercase().as_str(),
+                "GET" | "HEAD" | "OPTIONS"
+            ) && (200..=399).contains(&status)
+                && !matches!(
+                    obs.signal,
+                    EndpointSignal::WafBlock | EndpointSignal::Soft404 | EndpointSignal::Soft500
+                );
+            if is_clean_read
+                && self
+                    .origin_perimeter_states
+                    .get(&norm_origin)
+                    .is_some_and(OriginPerimeterState::is_provisional_clear)
+            {
+                let cnt = self
+                    .origin_provisional_clean_reads
+                    .entry(norm_origin.clone())
+                    .or_insert(0);
+                *cnt = cnt.saturating_add(1);
+                if *cnt >= 2 {
+                    self.origin_provisional_clean_reads.remove(&norm_origin);
+                    self.origin_perimeter_states.insert(
+                        norm_origin.clone(),
+                        OriginPerimeterState::VerifiedClear {
+                            cleared_at_revision: revision,
+                            clear_evidence_hash: sample_artifact_hash.clone(),
+                        },
+                    );
+                }
+            }
+
+            let gate_opt = if status == 401 {
+                Some(SurfaceGateKind::AuthSessionGate)
+            } else if matches!(status, 405 | 415 | 422)
+                || (status == 400
+                    && matches!(
+                        obs.signal,
+                        EndpointSignal::ClientError | EndpointSignal::WafBlock
+                    ))
+            {
+                Some(SurfaceGateKind::FilterOrValidatorGate)
+            } else {
+                None
+            };
+            if let Some(gate_kind) = gate_opt
+                && self.surface_block_records.len() < 512
+            {
+                let key = format!(
+                    "{}|{}|{}",
+                    norm_origin,
+                    obs.method.trim().to_ascii_uppercase(),
+                    obs.path_template
+                );
+                let rec =
+                    self.surface_block_records
+                        .entry(key)
+                        .or_insert_with(|| SurfaceBlockRecord {
+                            origin: norm_origin,
+                            path_template: obs.path_template.clone(),
+                            method: obs.method.trim().to_ascii_uppercase(),
+                            gate_kind,
+                            status_code: status,
+                            blocked_intent_ids: BTreeSet::new(),
+                            blocked_finding_ids: BTreeSet::new(),
+                            sample_artifact_hash: sample_artifact_hash.clone(),
+                            last_blocked_revision: revision,
+                        });
+                if rec.gate_kind != SurfaceGateKind::IpOrRateGate {
+                    rec.gate_kind = gate_kind;
+                }
+                rec.status_code = status;
+                if let Some(ref iid) = obs.intent_id {
+                    rec.blocked_intent_ids.insert(iid.clone());
+                }
+                rec.last_blocked_revision = revision;
+            }
+            return;
+        }
+
+        if matches!(status, 403 | 429) || obs.explicit_ban_signature {
+            let had_prior_working = self
+                .origin_prior_working_paths
+                .get(&norm_origin)
+                .is_some_and(|s| s.contains(&obs.path_template));
+            let gate_kind = if status == 429 || obs.explicit_ban_signature || had_prior_working {
+                SurfaceGateKind::IpOrRateGate
+            } else {
+                SurfaceGateKind::RoleOrAclGate
+            };
+            let key = format!(
+                "{}|{}|{}",
+                norm_origin,
+                obs.method.trim().to_ascii_uppercase(),
+                obs.path_template
+            );
+            if self.surface_block_records.len() < 512
+                || self.surface_block_records.contains_key(&key)
+            {
+                let rec =
+                    self.surface_block_records
+                        .entry(key)
+                        .or_insert_with(|| SurfaceBlockRecord {
+                            origin: norm_origin.clone(),
+                            path_template: obs.path_template.clone(),
+                            method: obs.method.trim().to_ascii_uppercase(),
+                            gate_kind,
+                            status_code: status,
+                            blocked_intent_ids: BTreeSet::new(),
+                            blocked_finding_ids: BTreeSet::new(),
+                            sample_artifact_hash: sample_artifact_hash.clone(),
+                            last_blocked_revision: revision,
+                        });
+                if gate_kind == SurfaceGateKind::IpOrRateGate {
+                    rec.gate_kind = SurfaceGateKind::IpOrRateGate;
+                }
+                rec.status_code = status;
+                if let Some(ref iid) = obs.intent_id {
+                    rec.blocked_intent_ids.insert(iid.clone());
+                }
+                if sample_artifact_hash.is_some() {
+                    rec.sample_artifact_hash = sample_artifact_hash.clone();
+                }
+                rec.last_blocked_revision = revision;
+            }
+
+            // PerimeterBlockDetector (`VC3` / `v4.6.3`): ignore probes sent BY `int-perimeter-unblock-*` so
+            // diagnostic probes do not re-trip the circuit breaker mid-diagnosis.
+            if is_diagnostic_probe {
+                return;
+            }
+            self.origin_provisional_clean_reads.remove(&norm_origin);
+
+            let mut explicit_ban_trip = false;
+            if obs.explicit_ban_signature {
+                let role_clean = obs.role.trim().to_ascii_lowercase();
+                if !role_clean.is_empty() && !is_synthetic_role(&role_clean) {
+                    let roles = self
+                        .origin_ban_roles_by_path
+                        .entry((norm_origin.clone(), obs.path_template.clone()))
+                        .or_default();
+                    roles.insert(role_clean);
+                    if roles.len() >= 2 {
+                        explicit_ban_trip = true;
+                    }
+                } else {
+                    self.origin_ban_roles_by_path
+                        .entry((norm_origin.clone(), obs.path_template.clone()))
+                        .or_default();
+                }
+                let ban_paths_for_origin = self
+                    .origin_ban_roles_by_path
+                    .keys()
+                    .filter(|(o, _)| o == &norm_origin)
+                    .count();
+                if ban_paths_for_origin >= 2 {
+                    explicit_ban_trip = true;
+                }
+            }
+
+            let win = self
+                .origin_recent_block_window
+                .entry(norm_origin.clone())
+                .or_default();
+            win.push((
+                obs.path_template.clone(),
+                status,
+                sample_artifact_hash.clone(),
+            ));
+            if win.len() > 8 {
+                win.remove(0);
+            }
+            let distinct_paths: BTreeSet<String> = win.iter().map(|(p, _, _)| p.clone()).collect();
+            let all_429 = win.len() >= 2
+                && distinct_paths.len() >= 2
+                && win.iter().rev().take(2).all(|(_, s, _)| *s == 429);
+            let prior_working_set = self.origin_prior_working_paths.get(&norm_origin);
+            let flipped_working_route = distinct_paths
+                .iter()
+                .any(|p| prior_working_set.is_some_and(|set| set.contains(p)));
+            let wave_403 = win.len() >= 3
+                && distinct_paths.len() >= 2
+                && flipped_working_route
+                && win
+                    .iter()
+                    .rev()
+                    .take(3)
+                    .all(|(_, s, _)| matches!(*s, 403 | 429));
+            let already_gated = self
+                .origin_perimeter_states
+                .get(&norm_origin)
+                .is_some_and(|s| s.is_blocked_or_diagnosing() || s.is_hard_blocked());
+            if (all_429 || wave_403 || explicit_ban_trip) && !already_gated {
+                let latest_sample = win.iter().rev().find_map(|(_, _, h)| h.clone());
+                self.origin_perimeter_states.insert(
+                    norm_origin,
+                    OriginPerimeterState::Blocked {
+                        detected_at_revision: revision,
+                        status_code: status,
+                        sample_artifact_hash: latest_sample,
+                        affected_paths: distinct_paths,
+                        reason: Some(if explicit_ban_trip {
+                            "explicit perimeter ban signature across multiple paths/roles"
+                                .to_string()
+                        } else if all_429 {
+                            "cross-route HTTP 429 rate-limit block wave".to_string()
+                        } else {
+                            "cross-route HTTP 403 perimeter block on previously reachable endpoints"
+                                .to_string()
+                        }),
+                        reflex_exhausted: false,
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn normalize_receipt_target_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let url_part = trimmed.split_whitespace().last().unwrap_or(trimmed);
+    if let Ok(u) = url::Url::parse(url_part)
+        && let Some(orig) = normalize_web_origin_url(url_part)
+    {
+        return format!("{orig}{}", crate::model::endpoint_path_template(u.path()));
+    }
+    trimmed.to_ascii_lowercase()
+}
+
+pub(crate) fn derived_primitive_id_for_finding(finding_id: &str) -> String {
+    let clean: String = finding_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(48)
+        .collect();
+    format!("prim-from-{}", clean.trim_matches('-'))
+}
+
+fn is_trust_spoof_header_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "x-forwarded-for"
+            | "x-real-ip"
+            | "true-client-ip"
+            | "x-client-ip"
+            | "cf-connecting-ip"
+            | "fastly-client-ip"
+            | "x-cluster-client-ip"
+            | "forwarded"
+            | "x-original-url"
+            | "x-rewrite-url"
+            | "x-forwarded-host"
+            | "x-custom-ip-authorization"
+            | "x-originating-ip"
+            | "x-remote-ip"
+            | "x-remote-addr"
+    )
+}
+
+fn is_ip_bearing_spoof_header(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "x-forwarded-for"
+            | "x-real-ip"
+            | "true-client-ip"
+            | "x-client-ip"
+            | "cf-connecting-ip"
+            | "fastly-client-ip"
+            | "x-cluster-client-ip"
+            | "x-custom-ip-authorization"
+            | "x-originating-ip"
+            | "x-remote-ip"
+            | "x-remote-addr"
+    )
+}
+
+fn normalize_spoof_header_value(header_name: &str, raw_val: &str) -> (String, &'static str) {
+    let trimmed = raw_val.trim();
+    if trimmed.contains("{{random_ipv4") {
+        return (trimmed.to_string(), "ip_rotation_or_spoof");
+    }
+    if is_ip_bearing_spoof_header(header_name) {
+        if trimmed == "127.0.0.1" || trimmed == "::1" || trimmed.eq_ignore_ascii_case("localhost") {
+            return (trimmed.to_string(), "internal_loopback");
+        }
+        if let Ok(ipv4) = trimmed.parse::<std::net::Ipv4Addr>() {
+            if ipv4.is_loopback() {
+                return (trimmed.to_string(), "internal_loopback");
+            }
+            return ("{{random_ipv4}}".to_string(), "ip_rotation_or_spoof");
+        }
+    }
+    (trimmed.to_string(), "header_spoof")
+}
+
+fn extract_track_b_capability_from_finding(
+    finding: &Finding,
+) -> Option<(
+    crate::capability::CapabilityFamily,
+    BTreeMap<String, String>,
+    Vec<crate::capability::WireTransformOp>,
+)> {
+    use crate::capability::{CapabilityFamily, WireTransformOp};
+    use crate::model::{
+        CHAIN_PREREQ_STEP_ID_PREFIX, FindingClaimKind, FindingClass, HttpSequenceStep,
+        VerificationSpec,
+    };
+
+    // 1. Client-identity / filter / gateway header trust bypass (`X-Forwarded-For`, `X-Original-URL`, etc.)
+    match &finding.verification {
+        VerificationSpec::HttpReplay {
+            headers,
+            negative_control_headers,
+            ..
+        } => {
+            let mut spoof_hdrs = BTreeMap::new();
+            let mut trust_mode = "header_spoof";
+            for (k, v) in headers {
+                if !is_trust_spoof_header_name(k) {
+                    continue;
+                }
+                let same_in_nc = negative_control_headers.iter().any(|(nk, nv)| {
+                    nk.eq_ignore_ascii_case(k)
+                        && (nv.trim() == v.trim()
+                            || (v.contains("{{random_ipv4") && nv.contains("{{random_ipv4")))
+                });
+                if !same_in_nc {
+                    let (norm_v, mode) = normalize_spoof_header_value(k, v);
+                    trust_mode = mode;
+                    spoof_hdrs.insert(k.clone(), norm_v);
+                }
+            }
+            if !spoof_hdrs.is_empty() {
+                let mut attrs = BTreeMap::new();
+                attrs.insert("trust_mode".into(), trust_mode.into());
+                if let Some(first_h) = spoof_hdrs.keys().next() {
+                    attrs.insert("spoof_header".into(), first_h.to_ascii_lowercase());
+                }
+                return Some((
+                    CapabilityFamily::ClientIdentityOrFilterBypass,
+                    attrs,
+                    vec![WireTransformOp::InjectHeaders {
+                        headers: spoof_hdrs,
+                    }],
+                ));
+            }
+        }
+        VerificationSpec::HttpSequence { steps } => {
+            if matches!(
+                finding.class,
+                FindingClass::AuthenticationBypass
+                    | FindingClass::BrokenAccessControl
+                    | FindingClass::CloudInfraMisconfig
+                    | FindingClass::BusinessLogicFlaw
+                    | FindingClass::PrivilegeEscalation
+            ) {
+                let mut spoof_hdrs = BTreeMap::new();
+                let mut trust_mode = "header_spoof";
+                for st in steps {
+                    for (k, v) in &st.headers {
+                        if is_trust_spoof_header_name(k) {
+                            let (norm_v, mode) = normalize_spoof_header_value(k, v);
+                            trust_mode = mode;
+                            spoof_hdrs.insert(k.clone(), norm_v);
+                        }
+                    }
+                }
+                if !spoof_hdrs.is_empty()
+                    && (finding.title.to_ascii_lowercase().contains("bypass")
+                        || finding.title.to_ascii_lowercase().contains("forwarded")
+                        || finding.title.to_ascii_lowercase().contains("xff")
+                        || finding.title.to_ascii_lowercase().contains("spoof")
+                        || finding.summary.to_ascii_lowercase().contains("x-forwarded")
+                        || finding.summary.to_ascii_lowercase().contains("rate limit")
+                        || finding.summary.to_ascii_lowercase().contains("ban"))
+                {
+                    let mut attrs = BTreeMap::new();
+                    attrs.insert("trust_mode".into(), trust_mode.into());
+                    if let Some(first_h) = spoof_hdrs.keys().next() {
+                        attrs.insert("spoof_header".into(), first_h.to_ascii_lowercase());
+                    }
+                    return Some((
+                        CapabilityFamily::ClientIdentityOrFilterBypass,
+                        attrs,
+                        vec![WireTransformOp::InjectHeaders {
+                            headers: spoof_hdrs,
+                        }],
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+
+    // 2. SSRF Pivot
+    if finding.class == FindingClass::ServerSideRequestForgery {
+        return Some((CapabilityFamily::SsrfPivot, BTreeMap::new(), Vec::new()));
+    }
+
+    // 3. Path Normalization / Traversal Read (`CWE-22` or path-traversal finding)
+    let is_path_traversal = finding.cwe.as_deref().is_some_and(|c| {
+        let cu = c.trim().to_ascii_uppercase();
+        cu == "CWE-22" || cu == "CWE-23" || cu == "CWE-36"
+    }) || finding
+        .title
+        .to_ascii_lowercase()
+        .contains("path traversal")
+        || finding
+            .title
+            .to_ascii_lowercase()
+            .contains("directory traversal");
+    if is_path_traversal {
+        let fam = if finding.claim_kind == Some(FindingClaimKind::Read) {
+            CapabilityFamily::ArbitraryFileRead
+        } else {
+            CapabilityFamily::PathNormalizationBypass
+        };
+        return Some((fam, BTreeMap::new(), Vec::new()));
+    }
+
+    // 4. Cross-Tenant State Write (`claim_kind == Mutate` on access-control / business-logic / priv-esc)
+    if finding.claim_kind == Some(FindingClaimKind::Mutate)
+        && matches!(
+            finding.class,
+            FindingClass::BrokenAccessControl
+                | FindingClass::BusinessLogicFlaw
+                | FindingClass::PrivilegeEscalation
+                | FindingClass::WebApi
+        )
+    {
+        let mut setup_steps: Vec<HttpSequenceStep> = Vec::new();
+        match &finding.verification {
+            VerificationSpec::HttpReplay {
+                method,
+                url,
+                headers,
+                body,
+                ..
+            } if matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") => {
+                setup_steps.push(HttpSequenceStep {
+                    step_id: Some(format!("{CHAIN_PREREQ_STEP_ID_PREFIX}0")),
+                    method: method.clone(),
+                    url: url.clone(),
+                    headers: headers.clone(),
+                    body: body.clone(),
+                    ..HttpSequenceStep::default()
+                });
+            }
+            VerificationSpec::HttpSequence { steps } => {
+                for st in steps.iter().filter(|s| {
+                    !s.is_chained_prerequisite()
+                        && matches!(s.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE")
+                }) {
+                    if setup_steps.len() >= 2 {
+                        break;
+                    }
+                    let idx = setup_steps.len();
+                    setup_steps.push(HttpSequenceStep {
+                        step_id: Some(format!("{CHAIN_PREREQ_STEP_ID_PREFIX}{idx}")),
+                        method: st.method.clone(),
+                        url: st.url.clone(),
+                        auth_profile: st.auth_profile.clone(),
+                        headers: st.headers.clone(),
+                        body: st.body.clone(),
+                        multipart_parts: st.multipart_parts.clone(),
+                        extract_json_pointers: st.extract_json_pointers.clone(),
+                        ..HttpSequenceStep::default()
+                    });
+                }
+            }
+            _ => {}
+        }
+        let mut attrs = BTreeMap::new();
+        if let Some(u) = finding.verification.primary_http_url_sanitized()
+            && let Ok(parsed) = url::Url::parse(&u)
+        {
+            attrs.insert(
+                "producer_path_template".into(),
+                crate::endpoint_path_template(parsed.path()),
+            );
+        }
+        let ops = if setup_steps.is_empty() {
+            Vec::new()
+        } else {
+            vec![WireTransformOp::PrependWireSteps { steps: setup_steps }]
+        };
+        return Some((CapabilityFamily::CrossTenantStateWrite, attrs, ops));
+    }
+
+    // 5. Passive secret / cipher / signing-key leak (`SensitiveDataExposure` -> `CipherInfoLeak`,
+    //    NEVER `RequestSigner` until online signer/token replay is verified — `v4.6.2` `CS2.2`).
+    if finding.class == FindingClass::SensitiveDataExposure {
+        let combined_lc = format!("{} {}", finding.title, finding.summary).to_ascii_lowercase();
+        if [
+            "secret",
+            "hmac",
+            "jwt",
+            "private key",
+            "signing",
+            "cipher",
+            "aes",
+            "encryption key",
+        ]
+        .iter()
+        .any(|kw| combined_lc.contains(kw))
+        {
+            let mut attrs = BTreeMap::new();
+            attrs.insert(
+                "material_status".into(),
+                "candidate_unverified_for_signing".into(),
+            );
+            return Some((CapabilityFamily::CipherInfoLeak, attrs, Vec::new()));
+        }
+    }
+
+    // 6. Cross-tenant object read (`BrokenAccessControl` + `claim_kind == Read`) -> `WorkflowHandle`
+    //    tagged `fixture_ownership = "foreign_read_only"` (`v4.6.2` `CS2.2` / `G.5`).
+    if finding.class == FindingClass::BrokenAccessControl
+        && finding.claim_kind == Some(FindingClaimKind::Read)
+    {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("fixture_ownership".into(), "foreign_read_only".into());
+        return Some((CapabilityFamily::WorkflowHandle, attrs, Vec::new()));
+    }
+
+    None
 }
 
 fn sanitize_verify_id(raw: &str) -> String {

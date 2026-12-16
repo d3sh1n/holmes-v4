@@ -27,10 +27,87 @@ pub enum FindingClaimKind {
     Config,
 }
 
-/// Single HTTP step inside a 2..=4 step stateful `VerificationSpec::HttpSequence` (`#88`).
+/// Structured `multipart/form-data` part specification (`v4.6.1` `VC5`).
+///
+/// Serialized verbatim by the Rust wire client without client-side filename path normalization
+/// so server-side handling of encoded/relative filenames can be deterministically verified.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct MultipartPartSpec {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub value: String,
+    /// Optional Base64-encoded binary payload (e.g. valid PNG/JPEG/PDF bytes or `{{minimal_png_base64}}`).
+    /// When set, decoded raw bytes are emitted verbatim on the wire instead of UTF-8 `value`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_base64: Option<String>,
+}
+
+impl MultipartPartSpec {
+    pub fn validate(&self, prefix: &str) -> Result<()> {
+        let nt = self.name.trim();
+        ensure(
+            !nt.is_empty()
+                && nt.len() <= 128
+                && !self.name.chars().any(|c| matches!(c, '\r' | '\n' | '"')),
+            format!("{prefix}: multipart part `name` must be 1..=128 bytes without CRLF or quotes"),
+        )?;
+        if let Some(ref fname) = self.filename {
+            ensure(
+                fname.len() <= 512 && !fname.chars().any(|c| matches!(c, '\r' | '\n' | '"')),
+                format!(
+                    "{prefix}: multipart part `filename` must be <= 512 bytes without CRLF or quotes"
+                ),
+            )?;
+        }
+        if let Some(ref ct) = self.content_type {
+            ensure(
+                !ct.trim().is_empty()
+                    && ct.len() <= 128
+                    && !ct.chars().any(|c| matches!(c, '\r' | '\n')),
+                format!("{prefix}: multipart part `content_type` must be 1..=128 non-CRLF bytes"),
+            )?;
+        }
+        ensure(
+            self.value.len() <= 256 * 1024,
+            format!("{prefix}: multipart part `value` exceeds 256 KiB cap"),
+        )?;
+        if let Some(ref b64) = self.value_base64 {
+            ensure(
+                b64.len() <= 384 * 1024,
+                format!("{prefix}: multipart part `value_base64` exceeds 384 KiB cap"),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// True iff `raw_url` places `{{random_ipv4}}` or `{{random_ipv4_2}}` inside the URL authority/host
+/// segment, which is strictly forbidden so run-scoped IP macros can never alter target Scope (`VC5`).
+pub fn url_authority_contains_random_ipv4_macro(raw_url: &str) -> bool {
+    let trimmed = raw_url.trim();
+    let after_scheme = match trimmed.find("://") {
+        Some(pos) => &trimmed[pos + 3..],
+        None => trimmed,
+    };
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = after_scheme[..authority_end].to_ascii_lowercase();
+    authority.contains("random_ipv4")
+}
+
+/// Prefix used on `HttpSequenceStep.step_id` when `VC2` prepends upstream `PrependWireSteps`
+/// into a downstream finding's self-contained chained `HttpSequence`.
+pub const CHAIN_PREREQ_STEP_ID_PREFIX: &str = "chain_prereq_";
+
+/// Single HTTP step inside a stateful `VerificationSpec::HttpSequence` (`#88`, `v4.6.1` `VC2/VC5`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct HttpSequenceStep {
-    /// Optional symbolic step identifier (`"s0"`, `"login"`, etc.) bridging `WirePlanSpec` and `HttpSequence` (`v4.5.1` `C1`).
+    /// Optional symbolic step identifier (`"s0"`, `"login"`, `"chain_prereq_0"`, etc.) bridging `WirePlanSpec` and `HttpSequence` (`v4.5.1` `C1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_id: Option<String>,
     pub method: String,
@@ -41,6 +118,8 @@ pub struct HttpSequenceStep {
     pub headers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub multipart_parts: Vec<MultipartPartSpec>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -74,7 +153,7 @@ pub struct HttpSequenceStep {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extract_json_pointers: BTreeMap<String, String>,
     /// Optional RFC 6901 JSON Pointer equality assertions (`"/activated" -> true`, `"/0/roleId" -> 2`).
-    /// String values undergo run-scoped `{{var}}` / `{{random_slug}}` / `{{random_uuid}}` interpolation (`v4.2.3` `P0.3`).
+    /// String values undergo run-scoped `{{var}}` / `{{random_slug}}` / `{{random_uuid}}` / `{{random_ipv4}}` interpolation (`v4.2.3` `P0.3`, `v4.6.1` `VC5`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub expect_json_pointer_equals: BTreeMap<String, serde_json::Value>,
     /// Optional RFC 6901 JSON Pointer differential assertions (`"/activated" -> "before_act"`):
@@ -82,6 +161,14 @@ pub struct HttpSequenceStep {
     /// differs from the variable extracted in an earlier baseline step (`v4.2.3` `P0.3`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub expect_json_pointer_ne_var: BTreeMap<String, String>,
+}
+
+impl HttpSequenceStep {
+    pub fn is_chained_prerequisite(&self) -> bool {
+        self.step_id
+            .as_deref()
+            .is_some_and(|s| s.trim().starts_with(CHAIN_PREREQ_STEP_ID_PREFIX))
+    }
 }
 
 /// Replace `{{var}}` placeholders in an `HttpSequence` step URL with a safe token for URL
@@ -133,6 +220,47 @@ fn default_oob_min_hits() -> u32 {
 
 fn default_oob_sync_wait_secs() -> u64 {
     15
+}
+
+/// Role of an individual source span in a cross-file `StaticCodeProof` trace (`v4.6.4`).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum CodeSpanRole {
+    Source,
+    Propagator,
+    GuardCheck,
+    Sink,
+    Config,
+}
+
+/// One bounded source-code slice in a multi-file `StaticCodeProof` dataflow chain (`v4.6.4`).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash)]
+pub struct CodeProofSpan {
+    pub role: CodeSpanRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_target_id: Option<String>,
+    pub file_path: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Maximum number of supplementary `trace_spans` in a single `StaticCodeProof`.
+pub const MAX_STATIC_CODE_PROOF_SPANS: usize = 8;
+/// Maximum number of deployment/runtime `preconditions` declared on a `StaticCodeProof`.
+pub const MAX_STATIC_CODE_PRECONDITIONS: usize = 8;
+
+/// Verification evidence assurance tier recorded on a `VerificationReceipt` (`v4.6.4`).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationAssurance {
+    /// Confirmed via dynamic replay, offline harness execution, or crash/OOB witness.
+    DynamicReproduced,
+    /// Confirmed via source-code chain reading and adversarial static audit without a live runtime.
+    StaticVerified,
+    /// Source-code path is valid, subject to declared external deployment/runtime preconditions.
+    StaticConditional,
 }
 
 /// Multi-domain, reproducible verification contract required for Truth Gate #2.
@@ -258,6 +386,12 @@ pub enum VerificationSpec {
         dataflow_summary: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         harness_command: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect_harness_stdout_contains: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        trace_spans: Vec<CodeProofSpan>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        preconditions: Vec<String>,
     },
     /// Crash / sanitizer / debugger trace with deterministic reproducer seed.
     CrashTrace {
@@ -330,6 +464,12 @@ fn validate_http_sequence_step(step: &HttpSequenceStep, prefix: &str, idx: usize
         ),
         format!("{prefix} step {idx} method is unsupported"),
     )?;
+    ensure(
+        !url_authority_contains_random_ipv4_macro(&step.url),
+        format!(
+            "{prefix} step {idx} url forbids `{{{{random_ipv4}}}}` in URL host/authority position"
+        ),
+    )?;
     let sanitized_url = sanitize_sequence_template_url(&step.url);
     let parsed = Url::parse(&sanitized_url)
         .map_err(|_| crate::Error::Denied(format!("{prefix} step {idx} url is invalid")))?;
@@ -337,6 +477,21 @@ fn validate_http_sequence_step(step: &HttpSequenceStep, prefix: &str, idx: usize
         matches!(parsed.scheme(), "http" | "https"),
         format!("{prefix} step {idx} url must be http or https"),
     )?;
+    ensure(
+        step.multipart_parts.len() <= 32,
+        format!("{prefix} step {idx} multipart_parts cannot exceed 32 parts"),
+    )?;
+    if !step.multipart_parts.is_empty() {
+        ensure(
+            step.body.as_deref().unwrap_or("").is_empty(),
+            format!(
+                "{prefix} step {idx} cannot set both raw `body` and structured `multipart_parts`"
+            ),
+        )?;
+        for (pidx, part) in step.multipart_parts.iter().enumerate() {
+            part.validate(&format!("{prefix} step {idx} multipart_parts[{pidx}]"))?;
+        }
+    }
     for (var_name, ptr) in &step.extract_json_pointers {
         ensure(
             !var_name.is_empty()
@@ -442,6 +597,33 @@ fn validate_step_lexical_inputs_and_assertions(
     if let Some(ref b) = step.body {
         validate_template_placeholders_in_str(b, prefix, idx, "body", bound)?;
     }
+    for (pidx, part) in step.multipart_parts.iter().enumerate() {
+        if let Some(ref fname) = part.filename {
+            validate_template_placeholders_in_str(
+                fname,
+                prefix,
+                idx,
+                &format!("multipart_parts[{pidx}].filename"),
+                bound,
+            )?;
+        }
+        validate_template_placeholders_in_str(
+            &part.value,
+            prefix,
+            idx,
+            &format!("multipart_parts[{pidx}].value"),
+            bound,
+        )?;
+        if let Some(ref b64) = part.value_base64 {
+            validate_template_placeholders_in_str(
+                b64,
+                prefix,
+                idx,
+                &format!("multipart_parts[{pidx}].value_base64"),
+                bound,
+            )?;
+        }
+    }
     if let Some(ref n) = step.expect_body_contains {
         validate_template_placeholders_in_str(n, prefix, idx, "expect_body_contains", bound)?;
     }
@@ -504,6 +686,9 @@ fn validate_sequence_lexical_bindings(
     let mut bound = initial_bound.clone();
     bound.insert("random_uuid".to_string());
     bound.insert("random_slug".to_string());
+    bound.insert("random_ipv4".to_string());
+    bound.insert("random_ipv4_2".to_string());
+    bound.insert("minimal_png_base64".to_string());
     if allow_race_builtins {
         bound.insert("race_idx".to_string());
         bound.insert("race_uuid".to_string());
@@ -542,6 +727,7 @@ impl VerificationSpec {
                 expect_status,
                 expect_body_contains,
                 expect_header_contains,
+                negative_control_url,
                 object_id_location,
                 sentinel_object_id,
                 ..
@@ -553,7 +739,15 @@ impl VerificationSpec {
                     ),
                     "http_replay method is unsupported",
                 )?;
-                let parsed = Url::parse(url)
+                ensure(
+                    !url_authority_contains_random_ipv4_macro(url)
+                        && negative_control_url
+                            .as_deref()
+                            .is_none_or(|nu| !url_authority_contains_random_ipv4_macro(nu)),
+                    "http_replay url forbids `{{random_ipv4}}` in URL host/authority position",
+                )?;
+                let sanitized_replay_url = sanitize_sequence_template_url(url);
+                let parsed = Url::parse(&sanitized_replay_url)
                     .map_err(|_| crate::Error::Denied("http_replay url is invalid".into()))?;
                 ensure(
                     matches!(parsed.scheme(), "http" | "https"),
@@ -585,10 +779,21 @@ impl VerificationSpec {
                 }
             }
             Self::HttpSequence { steps } => {
-                ensure(
-                    (2..=4).contains(&steps.len()),
-                    "http_sequence requires between 2 and 4 steps",
-                )?;
+                let prereq_count = steps.iter().filter(|s| s.is_chained_prerequisite()).count();
+                let core_count = steps.len().saturating_sub(prereq_count);
+                if prereq_count > 0 {
+                    ensure(
+                        (2..=8).contains(&steps.len())
+                            && prereq_count <= 4
+                            && (1..=4).contains(&core_count),
+                        "chained http_sequence requires 2..=8 total steps (1..=4 chained_prerequisite steps + 1..=4 core steps)",
+                    )?;
+                } else {
+                    ensure(
+                        (2..=4).contains(&steps.len()),
+                        "http_sequence requires between 2 and 4 steps",
+                    )?;
+                }
                 for (idx, step) in steps.iter().enumerate() {
                     validate_http_sequence_step(step, "http_sequence", idx)?;
                 }
@@ -598,7 +803,7 @@ impl VerificationSpec {
                     &BTreeSet::new(),
                     false,
                 )?;
-                let last = steps.last().expect("2..=4 steps checked above");
+                let last = steps.last().expect("2..=8 steps checked above");
                 ensure(
                     step_has_observable_assertion(last),
                     "http_sequence final step must specify at least one observable assertion (expect_status, expect_body_contains, expect_body_not_contains, expect_header_contains, expect_json_pointer_equals, or expect_json_pointer_ne_var)",
@@ -694,6 +899,10 @@ impl VerificationSpec {
                 start_line,
                 end_line,
                 dataflow_summary,
+                harness_command,
+                expect_harness_stdout_contains,
+                trace_spans,
+                preconditions,
                 ..
             } => {
                 ensure(
@@ -712,6 +921,58 @@ impl VerificationSpec {
                     valid_text(dataflow_summary, MAX_TEXT_BYTES),
                     "static_code_proof dataflow_summary is invalid",
                 )?;
+                if let Some(cmd) = harness_command {
+                    ensure(
+                        valid_text(cmd, 1024),
+                        "static_code_proof harness_command must be 1..=1024 bytes",
+                    )?;
+                }
+                if let Some(needle) = expect_harness_stdout_contains {
+                    ensure(
+                        valid_text(needle, 512),
+                        "static_code_proof expect_harness_stdout_contains must be 1..=512 bytes",
+                    )?;
+                }
+                ensure(
+                    trace_spans.len() <= MAX_STATIC_CODE_PROOF_SPANS,
+                    "static_code_proof trace_spans exceeds maximum of 8 entries",
+                )?;
+                for span in trace_spans {
+                    if let Some(ref rid) = span.repo_target_id {
+                        ensure(
+                            valid_id(rid),
+                            "static_code_proof trace_span repo_target_id is invalid",
+                        )?;
+                    }
+                    ensure(
+                        valid_text(&span.file_path, 512)
+                            && !span.file_path.contains("..")
+                            && !span.file_path.contains('\\'),
+                        "static_code_proof trace_span file_path is invalid",
+                    )?;
+                    ensure(
+                        span.start_line >= 1
+                            && span.end_line >= span.start_line
+                            && span.end_line.saturating_sub(span.start_line) < 120,
+                        "static_code_proof trace_span line range is invalid (max 120 lines per span)",
+                    )?;
+                    if let Some(ref note) = span.note {
+                        ensure(
+                            valid_text(note, 200),
+                            "static_code_proof trace_span note must be 1..=200 bytes",
+                        )?;
+                    }
+                }
+                ensure(
+                    preconditions.len() <= MAX_STATIC_CODE_PRECONDITIONS,
+                    "static_code_proof preconditions exceeds maximum of 8 entries",
+                )?;
+                for pre in preconditions {
+                    ensure(
+                        valid_text(pre, 160),
+                        "static_code_proof precondition must be 1..=160 bytes",
+                    )?;
+                }
             }
             Self::CrashTrace {
                 binary_target_id,
@@ -984,7 +1245,7 @@ impl VerificationSpec {
         out
     }
 
-    pub(crate) fn primary_http_url_sanitized(&self) -> Option<String> {
+    pub fn primary_http_url_sanitized(&self) -> Option<String> {
         match self {
             Self::HttpReplay { url, .. } => Some(url.clone()),
             Self::HttpSequence { steps } => steps
@@ -1061,6 +1322,9 @@ pub struct VerificationReceipt {
     /// Optional verifier-adjudicated maximum severity ceiling (`v4.2.3` `P0.4`; `None` = unbounded `Critical`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_severity: Option<SeverityCandidate>,
+    /// Optional evidence assurance tier distinguishing dynamic reproduction from static verification (`v4.6.4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assurance_level: Option<VerificationAssurance>,
     pub artifact_hashes: BTreeSet<String>,
     pub verified_at_ms: u64,
 }
@@ -1490,6 +1754,32 @@ pub struct Finding {
     pub base_severity_candidate: Option<SeverityCandidate>,
 }
 
+impl VerificationSpec {
+    /// True iff this `VerificationSpec` is a chained `HttpSequence` containing a non-idempotent
+    /// (`POST`/`PUT`/`PATCH`/`DELETE`) prepended prerequisite step (`v4.6.2` `CS2` Fail-Fast rule:
+    /// forbids blind auto-retries on `Inconclusive` timeout/transport errors).
+    pub fn has_non_idempotent_chained_prerequisite(&self) -> bool {
+        match self {
+            Self::HttpSequence { steps } => steps.iter().any(|s| {
+                s.is_chained_prerequisite()
+                    && matches!(
+                        s.method.trim().to_ascii_uppercase().as_str(),
+                        "POST" | "PUT" | "PATCH" | "DELETE"
+                    )
+            }),
+            _ => false,
+        }
+    }
+
+    pub fn max_inconclusive_attempts(&self) -> usize {
+        if self.has_non_idempotent_chained_prerequisite() {
+            1
+        } else {
+            2
+        }
+    }
+}
+
 impl Finding {
     pub fn validate_proposal(&self) -> Result<()> {
         ensure(valid_id(&self.id), "finding id is invalid")?;
@@ -1515,8 +1805,11 @@ impl Finding {
                 "finding claim must be non-empty and <= 512 bytes",
             )?;
         }
+        let allow_empty_artifacts =
+            matches!(self.verification, VerificationSpec::StaticCodeProof { .. });
         ensure(
-            !self.artifact_hashes.is_empty() && self.artifact_hashes.len() <= MAX_ARTIFACT_REFS,
+            (allow_empty_artifacts || !self.artifact_hashes.is_empty())
+                && self.artifact_hashes.len() <= MAX_ARTIFACT_REFS,
             "finding must cite between 1 and 64 captured artifact hashes",
         )?;
         for h in &self.artifact_hashes {
@@ -1524,8 +1817,9 @@ impl Finding {
         }
         self.verification.validate()?;
         if let Some(ref key) = self.root_cause_key {
+            let is_repo_key = key.starts_with("repo://");
             let single_origin = extract_single_finding_origin(self);
-            if self.granularity != FindingGranularity::EndpointLogic {
+            if !is_repo_key && self.granularity != FindingGranularity::EndpointLogic {
                 ensure(
                     single_origin.is_some(),
                     "root_cause_key requires a single concrete Web Origin target",
@@ -1611,6 +1905,7 @@ impl Finding {
             return None;
         }
         let h = self.verification.canonical_hash();
+        let max_inc = self.verification.max_inconclusive_attempts();
         match self.verifications.last() {
             None => Some(h),
             Some(last) if !self.receipt_matches_current_contract(last) => Some(h),
@@ -1623,7 +1918,7 @@ impl Finding {
                             && r.outcome == VerificationOutcome::Inconclusive
                     })
                     .count();
-                (count < 2).then_some(h)
+                (count < max_inc).then_some(h)
             }
             Some(_) => None,
         }
@@ -1643,6 +1938,7 @@ impl Finding {
                 && let Some(ref spec) = inst.verification
             {
                 let h = spec.canonical_hash();
+                let max_inc = spec.max_inconclusive_attempts();
                 let needs = match inst.verifications.last() {
                     None => true,
                     Some(last) if last.verification_hash.as_deref() != Some(h.as_str()) => true,
@@ -1655,7 +1951,7 @@ impl Finding {
                                     && r.outcome == VerificationOutcome::Inconclusive
                             })
                             .count();
-                        count < 2
+                        count < max_inc
                     }
                     Some(_) => false,
                 };
@@ -1674,6 +1970,7 @@ impl Finding {
         if matches!(self.status, FindingStatus::Rejected | FindingStatus::Signed) {
             return false;
         }
+        let max_inc = self.verification.max_inconclusive_attempts();
         if self.status == FindingStatus::Candidate
             && self.verifications.last().is_some_and(|last| {
                 self.receipt_matches_current_contract(last)
@@ -1687,7 +1984,7 @@ impl Finding {
                         && r.outcome == VerificationOutcome::Inconclusive
                 })
                 .count()
-                >= 2
+                >= max_inc
         {
             return true;
         }
@@ -1699,6 +1996,7 @@ impl Finding {
                 return false;
             };
             let h = spec.canonical_hash();
+            let inst_max_inc = spec.max_inconclusive_attempts();
             inst.verifications.last().is_some_and(|last| {
                 last.verification_hash.as_deref() == Some(h.as_str())
                     && last.outcome == VerificationOutcome::Inconclusive
@@ -1710,7 +2008,7 @@ impl Finding {
                         && r.outcome == VerificationOutcome::Inconclusive
                 })
                 .count()
-                >= 2
+                >= inst_max_inc
         })
     }
 
@@ -2163,6 +2461,50 @@ pub fn validate_root_cause_key(
         !key.is_empty() && key.len() <= MAX_ROOT_CAUSE_KEY_BYTES,
         "root_cause_key must be 1..=256 bytes",
     )?;
+    if let Some(rest) = key.strip_prefix("repo://") {
+        let Some((repo_part, slug)) = rest.split_once('#') else {
+            return Err(crate::Error::Denied(
+                "repo:// root_cause_key must contain `#<slug>`".into(),
+            ));
+        };
+        ensure(
+            !slug.is_empty()
+                && slug.len() <= 96
+                && !slug.contains('#')
+                && !slug.starts_with('-')
+                && !slug.ends_with('-')
+                && slug.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')
+                }),
+            "root_cause_key slug must be 1..=96 lowercase ASCII [a-z0-9_-] chars",
+        )?;
+        ensure(
+            !repo_part.is_empty()
+                && !repo_part.contains('?')
+                && !repo_part.contains('#')
+                && !repo_part.contains('*')
+                && !repo_part.contains('\\')
+                && !repo_part.contains("..")
+                && !repo_part.contains("//")
+                && !repo_part.chars().any(char::is_whitespace),
+            "repo:// root_cause_key path contains forbidden characters",
+        )?;
+        let (repo_id, opt_rel) = match repo_part.split_once('/') {
+            Some((id, rel)) => (id, Some(rel)),
+            None => (repo_part, None),
+        };
+        ensure(
+            valid_id(repo_id) && !repo_id.starts_with('.'),
+            "repo:// root_cause_key repo_id is invalid",
+        )?;
+        if let Some(rel) = opt_rel {
+            ensure(
+                !rel.is_empty() && !rel.ends_with('/'),
+                "repo:// root_cause_key relative path must be non-empty and without trailing slash",
+            )?;
+        }
+        return Ok(());
+    }
     let (expected_granularity, rest) = if let Some(r) = key.strip_prefix("origin://") {
         (FindingGranularity::OriginConfig, r)
     } else if let Some(r) = key.strip_prefix("ns://") {
@@ -2171,7 +2513,7 @@ pub fn validate_root_cause_key(
         (FindingGranularity::SharedAsset, r)
     } else {
         return Err(crate::Error::Denied(
-            "root_cause_key must start with origin://, ns://, or asset://".into(),
+            "root_cause_key must start with origin://, ns://, asset://, or repo://".into(),
         ));
     };
 

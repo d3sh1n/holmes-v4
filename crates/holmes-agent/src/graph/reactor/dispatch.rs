@@ -1051,6 +1051,60 @@ impl GraphReactor {
             }
         }
 
+        // E7.4: Single-flight deterministic 0-token perimeter recovery reflex & Candidate
+        // `CapabilityContract` single-variable verifier (`v4.6.3` `BP5` & `WCP Stage B`).
+        if !is_quiescent_phase && state.operational_state == CaseOperationalState::Active {
+            for (orig, pstate) in &state.origin_perimeter_states {
+                if let holmes_kernel::OriginPerimeterState::Blocked {
+                    detected_at_revision,
+                    reflex_exhausted: false,
+                    ..
+                } = pstate
+                    && self.e74_inflight_origins.insert(orig.clone())
+                {
+                    let broker = self.broker.clone();
+                    let origin = orig.clone();
+                    let det_rev = *detected_at_revision;
+                    self.spawn_node(
+                        "e7.4_perimeter_reflex",
+                        InflightTaskTag::PerimeterReflex {
+                            origin: origin.clone(),
+                        },
+                        async move {
+                            let _ = broker
+                                .run_deterministic_perimeter_unblock_reflex(&origin, det_rev)
+                                .await;
+                            NodeCompletion::PerimeterReflex { origin }
+                        },
+                    );
+                }
+            }
+            for (pid, cc) in &state.capability_contracts {
+                if cc.effective_stage() == holmes_kernel::CapabilityVerificationStage::Candidate
+                    && cc.bypass_proof.is_some()
+                    && !cc.wire_ops().is_empty()
+                    && !self.e74_inflight_candidates.contains(pid)
+                    && self.e74_checked_candidates.insert(pid.clone())
+                {
+                    self.e74_inflight_candidates.insert(pid.clone());
+                    let broker = self.broker.clone();
+                    let primitive_id = pid.clone();
+                    self.spawn_node(
+                        "e7.4_candidate_cap_verify",
+                        InflightTaskTag::CandidateCapVerify {
+                            primitive_id: primitive_id.clone(),
+                        },
+                        async move {
+                            let _ = broker
+                                .verify_candidate_capability_contract(&primitive_id)
+                                .await;
+                            NodeCompletion::CandidateCapVerify { primitive_id }
+                        },
+                    );
+                }
+            }
+        }
+
         // E7.5: Streaming deterministic EstateChainSynthesizer & MechanismTemplate variant-regression
         // synthesizer (fires independently of `ModuleBatchDrained`, `lead_busy`, or `strategist_busy`).
         if !is_quiescent_phase
@@ -1307,6 +1361,85 @@ impl GraphReactor {
                         );
                     }
                     CompletionGateDecision::MarkCompleted { summary_banner } => {
+                        if state.is_pure_whitebox()
+                            && self.cursors.completion_sweep_runs == 0
+                            && state.intents.len() < 16
+                        {
+                            let cov = self.broker.compute_whitebox_coverage(&state);
+                            if (cov.entrypoint_coverage_ratio() < 0.60
+                                || cov.sink_coverage_ratio() < 0.80)
+                                && let Some(top_repo) = cov.repos.iter().max_by_key(|r| {
+                                    (r.high_risk_sinks_total
+                                        .saturating_sub(r.high_risk_sinks_inspected))
+                                        * 2
+                                        + r.entry_points_total
+                                            .saturating_sub(r.entry_points_inspected)
+                                })
+                                && (!top_repo.uninspected_sinks_sample.is_empty()
+                                    || !top_repo.uninspected_entrypoints_sample.is_empty())
+                            {
+                                self.cursors.completion_sweep_runs = 1;
+                                self.cursors.last_completion_sweep_epoch =
+                                    Some(state.credential_epoch);
+                                self.cursors.last_completion_sweep_rev = Some(state.revision);
+                                let sinks = top_repo
+                                    .uninspected_sinks_sample
+                                    .iter()
+                                    .take(6)
+                                    .map(|f| format!("repo:{}/{f}", top_repo.repo_id))
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                let entries = top_repo
+                                    .uninspected_entrypoints_sample
+                                    .iter()
+                                    .take(6)
+                                    .map(|f| format!("repo:{}/{f}", top_repo.repo_id))
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                let intent = holmes_kernel::Intent {
+                                    id: "int-completion-sweep-wb-1".into(),
+                                    title: format!(
+                                        "[wb_slice_audit] Final coverage sweep on repo:{}",
+                                        top_repo.repo_id
+                                    ),
+                                    description: format!(
+                                        "[Known Facts] White-box coverage before completion: entries={}/{}, high_risk_sinks={}/{}. Uninspected sinks: [{}]. Uninspected entries: [{}]. | \
+                                         [Single Mandate] Audit the highest-risk remaining files (up to 8 files) on `repo:{}` for reachable flaws, file confirmed defects via `propose_finding` (`static_code_proof`), and record checked-safe files via `record_dead_end`.",
+                                        cov.entry_points_inspected,
+                                        cov.entry_points_total,
+                                        cov.high_risk_sinks_inspected,
+                                        cov.high_risk_sinks_total,
+                                        sinks,
+                                        entries,
+                                        top_repo.repo_id
+                                    ),
+                                    kind: holmes_kernel::IntentKind::DeepDive,
+                                    target: Some(format!("repo:{}", top_repo.repo_id)),
+                                    surface_profile: holmes_kernel::SurfaceProfile::WhiteboxCode,
+                                    priority: 150,
+                                    status: IntentStatus::Open,
+                                    system1_origin: Some(
+                                        holmes_kernel::System1IntentOrigin::CompletionSweep,
+                                    ),
+                                    ..Default::default()
+                                };
+                                if let Ok(st) = self.broker.store().upsert_intent(
+                                    holmes_kernel::ActorRole::Runtime,
+                                    "completion-gate",
+                                    intent,
+                                ) {
+                                    self.cursors.last_completion_sweep_rev = Some(st.revision);
+                                    let _ = self.broker.events().send(
+                                        holmes_runtime::RuntimeEvent::CaseUpdated {
+                                            case_id: st.case_id.clone(),
+                                            revision: st.revision,
+                                        },
+                                    );
+                                }
+                                self.flush_cursors_async();
+                                return;
+                            }
+                        }
                         self.cursors.completion_announced_in_cycle = true;
                         self.emit_dispatch_trace("E8:completed", "completion_gate", state.revision);
                         let note = holmes_kernel::CognitionNote {

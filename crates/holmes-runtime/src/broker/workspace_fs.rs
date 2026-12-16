@@ -25,6 +25,19 @@ impl RuntimeBroker {
     /// Resolve workspace-relative paths, `repo:<id>/<rel>`, `binary:<id>`, or
     /// `artifact:<blake3_hash>` / `artifacts/<blake3_hash>` (fail-closed validated).
     fn resolve_readable_path(&self, state: &CaseState, spec: &str) -> Result<PathBuf> {
+        self.resolve_readable_path_with_repo(state, spec)
+            .map(|(path, _)| path)
+    }
+
+    /// Resolve workspace-relative paths, `repo:<id>/<rel>`, authorized absolute paths under a
+    /// `TargetSpec::RepoPath`, `binary:<id>`, or `artifact:<blake3_hash>` / `artifacts/<blake3_hash>`
+    /// (fail-closed validated). Also returns `(repo_id, rel_path)` when targeting a file inside an
+    /// authorized repository so callers can update in-memory white-box coverage (`v4.6.4`).
+    fn resolve_readable_path_with_repo(
+        &self,
+        state: &CaseState,
+        spec: &str,
+    ) -> Result<(PathBuf, Option<(String, String)>)> {
         if let Some(raw_hash) = spec
             .strip_prefix("artifact:")
             .or_else(|| spec.strip_prefix("artifacts/"))
@@ -35,7 +48,7 @@ impl RuntimeBroker {
                 .trim_end_matches('…')
                 .to_ascii_lowercase();
             if clean.len() == 64 && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Ok(self.store.artifacts_dir().join(clean));
+                return Ok((self.store.artifacts_dir().join(clean), None));
             }
             if (8..64).contains(&clean.len()) && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
                 let mut matches: Vec<&str> = state
@@ -45,7 +58,7 @@ impl RuntimeBroker {
                     .map(String::as_str)
                     .collect();
                 if matches.len() == 1 {
-                    return Ok(self.store.artifacts_dir().join(matches[0]));
+                    return Ok((self.store.artifacts_dir().join(matches[0]), None));
                 }
                 if matches.len() > 1 {
                     return Err(RuntimeError::Denied(format!(
@@ -68,7 +81,7 @@ impl RuntimeBroker {
                     }
                 }
                 if disk_matches.len() == 1 {
-                    return Ok(self.store.artifacts_dir().join(&disk_matches[0]));
+                    return Ok((self.store.artifacts_dir().join(&disk_matches[0]), None));
                 }
                 if disk_matches.len() > 1 {
                     return Err(RuntimeError::Denied(format!(
@@ -93,10 +106,12 @@ impl RuntimeBroker {
                 )));
             };
             let base = PathBuf::from(path);
-            return if rel.is_empty() {
-                Ok(base)
+            let rel_clean = rel.trim_start_matches('/');
+            return if rel_clean.is_empty() {
+                Ok((base, None))
             } else {
-                resolve_jailed_path(&base, rel, false)
+                let resolved = resolve_jailed_path(&base, rel_clean, false)?;
+                Ok((resolved, Some((repo_id.to_string(), rel_clean.to_string()))))
             };
         }
         if let Some(bin_id) = spec.strip_prefix("binary:") {
@@ -106,12 +121,48 @@ impl RuntimeBroker {
                     "unknown binary target '{bin_id}'"
                 )));
             };
-            return Ok(PathBuf::from(path));
+            return Ok((PathBuf::from(path), None));
+        }
+        // `v4.6.4`: Map authorized disk absolute paths strictly contained inside a declared
+        // `TargetSpec::RepoPath` root (e.g., paths printed by `shell_exec` or `tier0`) through
+        // `resolve_jailed_path` instead of rejecting them as workspace-relative traversal.
+        let spec_path = Path::new(spec);
+        if spec_path.is_absolute() {
+            for target in state.targets.values() {
+                let TargetSpec::RepoPath { id, path, .. } = target else {
+                    continue;
+                };
+                let base = PathBuf::from(path);
+                let Ok(meta) = fs::symlink_metadata(&base) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    continue;
+                }
+                let Ok(canon_base) = fs::canonicalize(&base) else {
+                    continue;
+                };
+                if let Ok(rel) = spec_path
+                    .strip_prefix(&base)
+                    .or_else(|_| spec_path.strip_prefix(&canon_base))
+                {
+                    let rel_str = rel
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                        .trim_start_matches('/')
+                        .to_string();
+                    if rel_str.is_empty() {
+                        return Ok((canon_base, None));
+                    }
+                    let resolved = resolve_jailed_path(&canon_base, &rel_str, false)?;
+                    return Ok((resolved, Some((id.clone(), rel_str))));
+                }
+            }
         }
         let norm = normalize_workspace_rel_path(spec);
         if norm.is_empty() {
             LocalWorkspaceSandbox::new(self.store.workspace_dir()).prepare()?;
-            return Ok(self.store.workspace_dir());
+            return Ok((self.store.workspace_dir(), None));
         }
         let primary = resolve_jailed_path(&self.store.workspace_dir(), norm, true)?;
         if !primary.exists() {
@@ -123,10 +174,10 @@ impl RuntimeBroker {
                 && let Ok(fallback) = resolve_jailed_path(&legacy_nested_root, norm, false)
                 && fallback.exists()
             {
-                return Ok(fallback);
+                return Ok((fallback, None));
             }
         }
-        Ok(primary)
+        Ok((primary, None))
     }
 
     pub fn fs_read_bytes(&self, path_spec: &str) -> Result<Vec<u8>> {
@@ -182,9 +233,15 @@ impl RuntimeBroker {
             }
         }
         let state = self.store.read_arc()?;
-        let path = self.resolve_readable_path(&state, path_spec)?;
+        let (path, repo_hit) = self.resolve_readable_path_with_repo(&state, path_spec)?;
         let file = open_nofollow_read(&path)?;
-        let declared_len = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
+        let meta = file.metadata().ok();
+        if meta.as_ref().is_some_and(fs::Metadata::is_file)
+            && let Some((ref repo_id, ref rel_path)) = repo_hit
+        {
+            self.record_whitebox_repo_file_read(repo_id, rel_path);
+        }
+        let declared_len = meta.map(|m| m.len() as usize).unwrap_or(0);
         let mut bytes = Vec::with_capacity(declared_len.clamp(256, MAX_READ_BYTES + 1));
         file.take(MAX_READ_BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;
@@ -261,9 +318,15 @@ impl RuntimeBroker {
             }
         }
         let state = self.store.read_arc()?;
-        let path = self.resolve_readable_path(&state, path_spec)?;
+        let (path, repo_hit) = self.resolve_readable_path_with_repo(&state, path_spec)?;
         let file = open_nofollow_read(&path)?;
-        let declared_len = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
+        let meta = file.metadata().ok();
+        if meta.as_ref().is_some_and(fs::Metadata::is_file)
+            && let Some((ref repo_id, ref rel_path)) = repo_hit
+        {
+            self.record_whitebox_repo_file_read(repo_id, rel_path);
+        }
+        let declared_len = meta.map(|m| m.len() as usize).unwrap_or(0);
 
         if !has_window_opts && declared_len <= MAX_READ_BYTES {
             let mut bytes = Vec::with_capacity(declared_len.clamp(256, MAX_READ_BYTES + 1));

@@ -45,6 +45,7 @@ fn mk_wire_obs(
         envelope_verdict: None,
         business_code: None,
         attempt_id: None,
+        explicit_ban_signature: false,
     }
 }
 
@@ -221,6 +222,7 @@ fn v422_static_candidate_grading_and_reversible_nonexistence_with_204_guard() {
         envelope_verdict: None,
         business_code: None,
         attempt_id: None,
+        explicit_ban_signature: false,
     };
 
     // 1. `StaticUnconfirmed` (`source: "discovered"`) stays out of blocking `unprobed_write_endpoints`

@@ -44,6 +44,7 @@ async fn multi_domain_verification_runner_promotes_verified_and_falsifies_fake_f
                 session_slot: None,
                 follow_redirects: false,
                 auth_role: None,
+                suppress_ambient_headers: std::collections::BTreeSet::new(),
             },
         )
         .await
@@ -1711,6 +1712,7 @@ async fn issue_88_tier1_http_sequence_header_assertions_and_scoped_browser_proxy
                     extract_json_pointers: BTreeMap::from([("proj_id".into(), "/id".into())]),
                     expect_json_pointer_equals: Default::default(),
                     expect_json_pointer_ne_var: Default::default(),
+                    ..Default::default()
                 },
                 holmes_kernel::HttpSequenceStep {
                     step_id: None,
@@ -1726,6 +1728,7 @@ async fn issue_88_tier1_http_sequence_header_assertions_and_scoped_browser_proxy
                     extract_json_pointers: BTreeMap::new(),
                     expect_json_pointer_equals: Default::default(),
                     expect_json_pointer_ne_var: Default::default(),
+                    ..Default::default()
                 },
                 holmes_kernel::HttpSequenceStep {
                     step_id: None,
@@ -1741,6 +1744,7 @@ async fn issue_88_tier1_http_sequence_header_assertions_and_scoped_browser_proxy
                     extract_json_pointers: BTreeMap::new(),
                     expect_json_pointer_equals: Default::default(),
                     expect_json_pointer_ne_var: Default::default(),
+                    ..Default::default()
                 },
             ],
         },
@@ -1780,6 +1784,7 @@ async fn issue_88_tier1_http_sequence_header_assertions_and_scoped_browser_proxy
                     extract_json_pointers: BTreeMap::new(),
                     expect_json_pointer_equals: Default::default(),
                     expect_json_pointer_ne_var: Default::default(),
+                    ..Default::default()
                 },
                 holmes_kernel::HttpSequenceStep {
                     step_id: None,
@@ -1795,6 +1800,7 @@ async fn issue_88_tier1_http_sequence_header_assertions_and_scoped_browser_proxy
                     extract_json_pointers: BTreeMap::new(),
                     expect_json_pointer_equals: Default::default(),
                     expect_json_pointer_ne_var: Default::default(),
+                    ..Default::default()
                 },
                 holmes_kernel::HttpSequenceStep {
                     step_id: None,
@@ -1810,6 +1816,7 @@ async fn issue_88_tier1_http_sequence_header_assertions_and_scoped_browser_proxy
                     extract_json_pointers: BTreeMap::new(),
                     expect_json_pointer_equals: Default::default(),
                     expect_json_pointer_ne_var: Default::default(),
+                    ..Default::default()
                 },
             ],
         },
@@ -2490,6 +2497,7 @@ async fn slice_a2_runtime_octet_stream_env_utf8_and_blind_judge() {
                         reason: "Confirmed production credentials in /.env cleartext".into(),
                         repair_hint: None,
                         max_severity: None,
+                        conditional: false,
                     })
                 } else {
                     Ok(BlindJudgeDecision {
@@ -2497,6 +2505,7 @@ async fn slice_a2_runtime_octet_stream_env_utf8_and_blind_judge() {
                         reason: format!("Missing cleartext in body: {body}"),
                         repair_hint: None,
                         max_severity: None,
+                        conditional: false,
                     })
                 }
             })
@@ -2667,6 +2676,7 @@ async fn slice_a2_runtime_verify_finding_falsifies_uniform_origin_500_baseline()
                     reason: "Uniform 500 origin fault baseline".into(),
                     repair_hint: None,
                     max_severity: None,
+                    conditional: false,
                 })
             })
         }
@@ -2847,6 +2857,7 @@ async fn issue_100_blind_judge_needle_slicing_and_unconditional_supporting_wire_
                     reason: "Wire evidence confirmed".into(),
                     repair_hint: None,
                     max_severity: None,
+                    conditional: false,
                 })
             })
         }
@@ -3725,6 +3736,7 @@ async fn v42_stage2_signed_and_rejected_findings_freeze_verification_with_zero_h
                 outcome: VerificationOutcome::Verified,
                 summary: "seed verified".into(),
                 repair_hint: None,
+                assurance_level: None,
                 artifact_hashes: [art.hash.clone()].into(),
                 verified_at_ms: 1,
                 max_severity: None,
@@ -3865,6 +3877,7 @@ async fn v42_stage4_asymmetric_sigma_phys_blind_judge_throttling_and_tier1_pendi
                     reason: format!("mock sigma decision {v:?}"),
                     repair_hint: None,
                     max_severity: None,
+                    conditional: false,
                 })
             })
         }

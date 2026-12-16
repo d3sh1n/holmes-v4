@@ -436,6 +436,7 @@ async fn v43_pillar2_epoch_surface_recon_barrier_skip_and_policy_zero_wire_recov
             envelope_verdict: Some(EnvelopeVerdict::BusinessSuccess),
             business_code: None,
             attempt_id: None,
+            explicit_ban_signature: false,
         };
         store
             .record_execution(ExecutionRecord {
@@ -456,6 +457,7 @@ async fn v43_pillar2_epoch_surface_recon_barrier_skip_and_policy_zero_wire_recov
                 intel_usage: None,
                 denial_kind: None,
                 attempt_id: None,
+                capability_receipts: Vec::new(),
             })
             .unwrap();
     }
@@ -566,6 +568,7 @@ async fn v43_pillar2_starved_origin_intent_clamp_priority_boost_and_census_hygie
             envelope_verdict: Some(EnvelopeVerdict::BusinessSuccess),
             business_code: None,
             attempt_id: None,
+            explicit_ban_signature: false,
         };
         store
             .append_latest(

@@ -153,11 +153,34 @@ export type TargetSpec =
   | { kind: "web_origin"; origin: string; notes?: string }
   | { kind: "host_port"; host: string; port?: number; protocol?: string }
   | { kind: "cidr"; cidr: string; notes?: string }
-  | { kind: "repo_path"; id: string; path: string; commit?: string }
+  | { kind: "repo_path"; id: string; path: string; commit?: string; bound_web_origin?: string }
   | { kind: "binary_file"; id: string; path: string; sha256?: string; format?: string }
   | { kind: "container_lab"; id: string; image: string; network?: string; notes?: string };
 
 export type AssetConfidence = "high" | "medium" | "low";
+
+export interface RepoZipUploadResult {
+  revision?: number;
+  repo_id: string;
+  path: string;
+  target: Extract<TargetSpec, { kind: "repo_path" }>;
+  archive_bytes: number;
+  extracted_files: number;
+  extracted_dirs: number;
+  extracted_bytes: number;
+  skipped_symlinks: number;
+  skipped_special_files: number;
+  skipped_metadata_entries: number;
+  unwrapped_root: string | null;
+  warnings: string[];
+}
+
+export interface RepoZipUploadProgress {
+  loaded: number;
+  total: number;
+  percent: number | null;
+  phase: "uploading" | "extracting";
+}
 export type AssetPromotionStatus = "pending" | "promoted" | "rejected";
 
 export interface DiscoveredAsset {
@@ -469,6 +492,8 @@ export interface Finding {
     expired?: boolean;
     summary: string;
     repair_hint?: string;
+    max_severity?: "critical" | "high" | "medium" | "low" | "info";
+    assurance_level?: VerificationAssurance;
     artifact_hashes: string[];
     verified_at_ms: number;
   }>;
@@ -478,6 +503,65 @@ export interface Finding {
     signed_at_revision: number;
     merged_into?: string;
   };
+}
+
+export type VerificationAssurance =
+  | "dynamic_reproduced"
+  | "static_verified"
+  | "static_conditional";
+
+export interface CodeProofSpan {
+  role: "source" | "propagator" | "guard_check" | "sink" | "config";
+  repo_target_id?: string;
+  file_path: string;
+  start_line: number;
+  end_line: number;
+  note?: string;
+}
+
+export interface WhiteboxRepoCoverage {
+  repo_id: string;
+  indexed_files: number;
+  inspected_files: number;
+  entry_points_total: number;
+  entry_points_inspected: number;
+  high_risk_sinks_total: number;
+  high_risk_sinks_inspected: number;
+  sinks_by_class?: Record<string, [number, number]>;
+  dependencies_total: number;
+  dependencies_inspected: number;
+  shared_core_files_read?: string[];
+  uninspected_entrypoints_sample?: string[];
+  uninspected_sinks_sample?: string[];
+}
+
+export interface WhiteboxSeverityRow {
+  dynamic_reproduced: number;
+  static_verified: number;
+  static_conditional: number;
+  candidate: number;
+  needs_repair: number;
+  falsified: number;
+}
+
+export interface WhiteboxCaseCoverage {
+  case_id: string;
+  revision: number;
+  is_pure_whitebox: boolean;
+  indexed_files: number;
+  inspected_files: number;
+  entry_points_total: number;
+  entry_points_inspected: number;
+  high_risk_sinks_total: number;
+  high_risk_sinks_inspected: number;
+  dependencies_total: number;
+  dependencies_inspected: number;
+  repos: WhiteboxRepoCoverage[];
+  severity_by_assurance?: Record<string, WhiteboxSeverityRow>;
+  total_verified_dynamic: number;
+  total_verified_static: number;
+  total_verified_conditional: number;
+  total_candidate: number;
 }
 
 export interface TokenUsageSnapshot {

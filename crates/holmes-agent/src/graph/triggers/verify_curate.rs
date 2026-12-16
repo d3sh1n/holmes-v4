@@ -240,16 +240,28 @@ pub fn evaluate_e3_pending_verification(
         let finding_eligible = f.proposed_at_revision > cursors.mission_started_rev
             || cursors.dispatched_verifier_specs.contains_key(&f.id)
             || !f.verifications.is_empty();
+        let cap_unlock_rev = state
+            .capability_unlocked_reverify_findings
+            .get(&f.id)
+            .copied()
+            .filter(|_| f.status == FindingStatus::Candidate);
+        let spec_hash_opt = f
+            .needs_verification_for_current_spec()
+            .or_else(|| cap_unlock_rev.map(|_| f.verification.canonical_hash()));
         if finding_eligible
-            && let Some(spec_hash) = f.needs_verification_for_current_spec()
+            && let Some(spec_hash) = spec_hash_opt
             && !inflight.active_verifiers.contains(&f.id)
         {
             let inc_cnt = inconclusive_receipt_count_for_spec(&f.verifications, &spec_hash);
-            let dispatch_token = verifier_dispatch_token(&spec_hash, inc_cnt);
-            let backoff_ready = cursors
-                .verifier_retry_not_before_ms
-                .get(&f.id)
-                .is_none_or(|&due_ms| now_epoch_ms >= due_ms);
+            let dispatch_token = match cap_unlock_rev {
+                Some(rev) => format!("{spec_hash}#cap:{rev}"),
+                None => verifier_dispatch_token(&spec_hash, inc_cnt),
+            };
+            let backoff_ready = cap_unlock_rev.is_some()
+                || cursors
+                    .verifier_retry_not_before_ms
+                    .get(&f.id)
+                    .is_none_or(|&due_ms| now_epoch_ms >= due_ms);
             if cursors.dispatched_verifier_specs.get(&f.id) != Some(&dispatch_token)
                 && backoff_ready
             {

@@ -2819,6 +2819,7 @@ async fn a6_single_point_web_case_scope_vault_cognition_palace_isolation_and_ret
                     summary: "Verified".into(),
                     repair_hint: None,
                     max_severity: None,
+                    assurance_level: None,
                     artifact_hashes: [art_a.hash].into(),
                     verified_at_ms: 1_700_000_000_000,
                     claim_hash: None,

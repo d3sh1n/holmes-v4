@@ -172,13 +172,59 @@ impl ContextCompiler {
             .flatten();
 
         let intel_available = params.ablation.web_intel && state_r.policy.web_intel.enabled;
+        let is_pure_whitebox = state_r.is_pure_whitebox();
 
-        let system = build_worker_static_system_prompt_with_switches(
-            params.ablation.http_batch,
-            intel_available,
-            params.ablation.falsification_gate,
-            params.appendix.filter(|s| !s.trim().is_empty()),
-        );
+        let system = if is_pure_whitebox {
+            crate::prompts::build_worker_whitebox_system_prompt(
+                params.ablation.falsification_gate,
+                params.appendix.filter(|s| !s.trim().is_empty()),
+            )
+        } else {
+            build_worker_static_system_prompt_with_switches(
+                params.ablation.http_batch,
+                intel_available,
+                params.ablation.falsification_gate,
+                params.appendix.filter(|s| !s.trim().is_empty()),
+            )
+        };
+        let (whitebox_profile_block, whitebox_coverage_block) = if is_pure_whitebox {
+            let target_repo = lens_target
+                .strip_prefix("repo:")
+                .map(|r| r.split('/').next().unwrap_or(r).trim().to_string())
+                .filter(|s| !s.is_empty());
+            let profiles = broker.build_or_load_all_whitebox_profiles(state_r);
+            let mut p_text = String::new();
+            let per_repo_budget = if target_repo.is_some() {
+                3_800
+            } else {
+                (3_800 / profiles.len().max(1)).max(800)
+            };
+            for p in &profiles {
+                if let Some(ref tr) = target_repo
+                    && p.repo_id != *tr
+                {
+                    continue;
+                }
+                if !p_text.is_empty() {
+                    p_text.push('\n');
+                }
+                p_text.push_str(&p.render_compact_summary(per_repo_budget));
+            }
+            if p_text.is_empty() && !profiles.is_empty() {
+                let b = (3_800 / profiles.len()).max(800);
+                for p in &profiles {
+                    if !p_text.is_empty() {
+                        p_text.push('\n');
+                    }
+                    p_text.push_str(&p.render_compact_summary(b));
+                }
+            }
+            let cov = broker.compute_whitebox_coverage(state_r);
+            let c_text = cov.render_compact_delta(target_repo.as_deref(), 1_200);
+            (p_text, c_text)
+        } else {
+            (String::new(), String::new())
+        };
 
         let sticky_note = if params.ablation.lineage_capsule
             && let Some(prev) = params.sticky_branch
@@ -210,6 +256,58 @@ impl ContextCompiler {
         };
 
         let origin_findings_block = build_worker_origin_findings_index(state_r, params.intent);
+        let active_capabilities_block = {
+            let now_ts = holmes_kernel::unix_millis();
+            let target_origins =
+                crate::graph::triggers::extract_intent_lease_origins(state_r, params.intent);
+            let mut entries: Vec<String> = Vec::new();
+            let mut seen = std::collections::BTreeSet::new();
+            for orig in &target_origins {
+                for (pid, cc) in
+                    state_r.active_verified_capabilities_for_origin(orig, None, now_ts, 3)
+                {
+                    if cc.family == holmes_kernel::CapabilityFamily::AuthSession
+                        || !seen.insert(pid.to_string())
+                    {
+                        continue;
+                    }
+                    let layer = cc.effective_layer();
+                    let auto_mounted = cc.is_safe_ambient_perimeter();
+                    let recipe = cc
+                        .tactical_recipe
+                        .as_deref()
+                        .map(|r| preview_chars(r, 220))
+                        .unwrap_or_else(|| {
+                            serde_json::to_string(cc.wire_ops())
+                                .map(|s| preview_chars(&s, 220))
+                                .unwrap_or_else(|_| "[]".into())
+                        });
+                    entries.push(format!(
+                        "- `{pid}` ({orig}) layer={layer:?} auto_mounted={auto_mounted} ops/recipe={recipe}"
+                    ));
+                    if entries.len() >= 3 {
+                        break;
+                    }
+                }
+                if entries.len() >= 3 {
+                    break;
+                }
+            }
+            if entries.is_empty() {
+                String::new()
+            } else {
+                let raw = format!(
+                    "\n\n[ACTIVE ORIGIN BYPASSES & CAPABILITY CONTRACTS]\n{}",
+                    entries.join("\n")
+                );
+                if raw.chars().count() > 1_600 {
+                    let clipped: String = raw.chars().take(1_597).collect();
+                    format!("{clipped}...")
+                } else {
+                    raw
+                }
+            }
+        };
 
         let header_block = format!(
             "Worker Slot: `{}`\nExecute intent `{}` ({:?}): {}\nDetails: {}\nIsolated scratch dir: `{}/`\nSource primitives: {:?}\nFills gaps: {:?}",
@@ -298,6 +396,10 @@ impl ContextCompiler {
                 blk.push_str("\n\n");
                 blk.push_str(ep);
             }
+            if !whitebox_profile_block.is_empty() {
+                blk.push_str("\n\n[WHITEBOX REPOSITORY PROFILE]\n");
+                blk.push_str(&whitebox_profile_block);
+            }
             if !ws_s.is_empty() {
                 blk.push_str("\n\nShared Workspace State:\n");
                 blk.push_str(ws_s);
@@ -330,6 +432,10 @@ impl ContextCompiler {
                 out.push_str("\n\n[5-D OBJECTIVE COVERAGE DELTA]\n");
                 out.push_str(&objective_delta_block);
             }
+            if !whitebox_coverage_block.is_empty() {
+                out.push_str("\n\n[WHITEBOX COVERAGE DELTA]\n");
+                out.push_str(&whitebox_coverage_block);
+            }
             if !endpoint_s.is_empty() {
                 out.push_str(
                     "\n\nEndpoint coverage ledger (structured, costs no tokens to build):\n",
@@ -342,6 +448,7 @@ impl ContextCompiler {
             }
             out.push_str(&sticky_note);
             out.push_str(&origin_findings_block);
+            out.push_str(&active_capabilities_block);
             out
         };
 
@@ -565,16 +672,41 @@ impl ContextCompiler {
             .map(|r| compile_scoped_recon_excerpt(r.trim(), &state_r.focus_targets, 10_000))
             .unwrap_or_default();
         let war_board = state_r.war_board_summary();
-        let system = build_strategist_system_prompt(ablation, appendix);
-        let risk_section = if risk_briefing.is_empty() {
+        let mut system = build_strategist_system_prompt(ablation, appendix);
+        let mut risk_section = if risk_briefing.is_empty() {
             String::new()
         } else {
             format!("\n\n{risk_briefing}")
         };
+        if state_r.is_pure_whitebox() {
+            system.push_str("\n\n");
+            system.push_str(crate::prompts::STRATEGIST_WHITEBOX_ADDENDUM);
+            let cov = broker.compute_whitebox_coverage(state_r);
+            let delta = cov.render_compact_delta(None, 1_400);
+            if !delta.is_empty() {
+                risk_section.push_str("\n\n");
+                risk_section.push_str(&delta);
+            }
+        }
         let estate_section =
             compile_estate_neighborhood_prior(state_r, broker, &state_r.focus_targets, 3_200)
                 .map(|brief| format!("\n\n--- Cross-Case Estate Graph Prior ---\n{brief}"))
                 .unwrap_or_default();
+        let backward_subgoals =
+            state_r.project_backward_missing_subgoals(holmes_kernel::unix_millis(), 3);
+        let backward_section = if backward_subgoals.is_empty() {
+            String::new()
+        } else {
+            let lines: Vec<String> = backward_subgoals
+                .iter()
+                .enumerate()
+                .map(|(idx, sg)| format!("{}. {}", idx + 1, sg.formatted_hint))
+                .collect();
+            format!(
+                "\n\n[BACKWARD SEARCH MISSING SUBGOALS]\n{}",
+                lines.join("\n")
+            )
+        };
         let cap = crate::graph::triggers::compute_planner_capacity_snapshot(state_r);
         let zero_slot_banner = if cap.remaining_new_intent_slots == 0 {
             format!(
@@ -586,7 +718,7 @@ impl ContextCompiler {
         };
         let initial_messages = vec![LlmMessage::User {
             content: format!(
-                "{zero_slot_banner}--- RECON_STATE.md ---\n{lean_recon}\n\n--- Live War-Board ---\n{war_board}\n\n--- Compact Case Digest ---\n{compact_digest}{risk_section}{estate_section}"
+                "{zero_slot_banner}--- RECON_STATE.md ---\n{lean_recon}\n\n--- Live War-Board ---\n{war_board}\n\n--- Compact Case Digest ---\n{compact_digest}{risk_section}{backward_section}{estate_section}"
             ),
         }];
 

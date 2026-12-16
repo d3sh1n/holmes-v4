@@ -6,4 +6,5 @@ mod settlement_audit;
 mod state_replay;
 mod v4_2_2_systemic_pillars;
 mod v4_2_3_kernel_contracts;
+mod v4_6_4_whitebox_contracts;
 mod wave1_cognitive_architecture;

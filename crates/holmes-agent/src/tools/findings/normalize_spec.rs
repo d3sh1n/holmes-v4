@@ -191,6 +191,7 @@ pub(super) fn normalize_verification_spec_json(
         .get("repo_target_id")
         .and_then(Value::as_str)
         .is_some_and(|s| !s.trim().is_empty());
+    let is_pure_whitebox = cur_state.is_pure_whitebox();
     let inferred_kind = match obj.get("kind").and_then(Value::as_str).map(str::trim) {
         Some(k) if !k.is_empty() => k.to_string(),
         _ if obj.contains_key("race_requests") => "http_race".to_string(),
@@ -205,13 +206,37 @@ pub(super) fn normalize_verification_spec_json(
         {
             "browser_check".to_string()
         }
-        _ if has_explicit_repo_id || (obj.contains_key("file_path") && has_repo_target) => {
+        _ if has_explicit_repo_id
+            || obj.contains_key("repo")
+            || obj.contains_key("repo_id")
+            || ((obj.contains_key("file_path")
+                || obj.contains_key("path")
+                || obj.contains_key("file"))
+                && has_repo_target) =>
+        {
             "static_code_proof".to_string()
         }
         _ if obj.contains_key("runner_command") => "crash_trace".to_string(),
+        _ if is_pure_whitebox => "static_code_proof".to_string(),
         _ => "http_replay".to_string(),
     };
     obj.insert("kind".into(), json!(inferred_kind));
+
+    if is_pure_whitebox
+        && matches!(
+            inferred_kind.as_str(),
+            "http_replay"
+                | "http_sequence"
+                | "http_race"
+                | "browser_check"
+                | "async_oob"
+                | "async_state_poll"
+        )
+    {
+        return Err(format!(
+            "Rejected by Truth Gate #2 (PureWhitebox): `verification.kind=\"{inferred_kind}\"` requires a live network/Web target, which is absent in this pure white-box Case. Submit `kind=\"static_code_proof\"` (with `repo_target_id`, `file_path`, `start_line`, `end_line`, `dataflow_summary`, optional `trace_spans` / `preconditions` / `harness_command`) or offline `kind=\"command_poc\"` instead."
+        ));
+    }
 
     match inferred_kind.as_str() {
         "http_replay" => {
@@ -457,6 +482,9 @@ pub(super) fn normalize_verification_spec_json(
                 obj.insert("args".into(), json!([]));
             }
         }
+        "static_code_proof" => {
+            normalize_static_code_proof_object(cur_state, obj, target_raw);
+        }
         _ => {}
     }
     let mut spec: VerificationSpec =
@@ -465,6 +493,154 @@ pub(super) fn normalize_verification_spec_json(
     spec.validate()
         .map_err(|e| format!("invalid verification spec: {e}"))?;
     Ok(spec)
+}
+
+fn normalize_static_code_proof_object(
+    cur_state: &holmes_kernel::CaseState,
+    obj: &mut serde_json::Map<String, Value>,
+    target_raw: &str,
+) {
+    let rename_if_missing = |map: &mut serde_json::Map<String, Value>, from: &str, to: &str| {
+        if !map.contains_key(to)
+            && let Some(val) = map.remove(from)
+        {
+            map.insert(to.to_string(), val);
+        }
+    };
+    rename_if_missing(obj, "path", "file_path");
+    rename_if_missing(obj, "file", "file_path");
+    rename_if_missing(obj, "line", "start_line");
+    rename_if_missing(obj, "line_start", "start_line");
+    rename_if_missing(obj, "end", "end_line");
+    rename_if_missing(obj, "line_end", "end_line");
+    rename_if_missing(obj, "repo", "repo_target_id");
+    rename_if_missing(obj, "repo_id", "repo_target_id");
+    rename_if_missing(obj, "summary", "dataflow_summary");
+    rename_if_missing(obj, "dataflow", "dataflow_summary");
+
+    let repos: Vec<(String, String)> = cur_state
+        .targets
+        .values()
+        .filter_map(|t| match t {
+            TargetSpec::RepoPath { id, path, .. } => Some((id.clone(), path.clone())),
+            _ => None,
+        })
+        .collect();
+
+    // Strip `repo:` prefix or recover `repo_target_id` from `file_path` / `target_raw` / sole repo.
+    let mut resolved_rid = obj
+        .get("repo_target_id")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().trim_start_matches("repo:").to_string())
+        .filter(|s| !s.is_empty());
+    if resolved_rid.is_none()
+        && let Some(fp) = obj.get("file_path").and_then(Value::as_str)
+        && let Some(rest) = fp.trim().strip_prefix("repo:")
+        && let Some((rid, _)) = rest.split_once('/')
+        && !rid.is_empty()
+    {
+        resolved_rid = Some(rid.to_string());
+    }
+    if resolved_rid.is_none()
+        && let Some(rest) = target_raw.trim().strip_prefix("repo:")
+    {
+        let rid = rest.split('/').next().unwrap_or("").trim();
+        if !rid.is_empty() {
+            resolved_rid = Some(rid.to_string());
+        }
+    }
+    if resolved_rid.is_none() && repos.len() == 1 {
+        resolved_rid = Some(repos[0].0.clone());
+    }
+    if let Some(ref rid) = resolved_rid {
+        obj.insert("repo_target_id".into(), json!(rid));
+    }
+
+    let clean_repo_rel_path = |raw: &str, rid_hint: Option<&str>| -> String {
+        let mut s = raw.trim().replace('\\', "/");
+        if let Some(rest) = s.strip_prefix("repo:")
+            && let Some((_, tail)) = rest.split_once('/')
+        {
+            s = tail.to_string();
+        }
+        if let Some(rid) = rid_hint
+            && let Some((_, root)) = repos.iter().find(|(id, _)| id == rid)
+        {
+            let root_norm = root.replace('\\', "/");
+            if let Some(tail) = s.strip_prefix(&root_norm) {
+                s = tail.to_string();
+            } else if let Ok(canon) = std::fs::canonicalize(root) {
+                let c_norm = canon.to_string_lossy().replace('\\', "/");
+                if let Some(tail) = s.strip_prefix(&c_norm) {
+                    s = tail.to_string();
+                }
+            }
+        }
+        s.trim_start_matches("./")
+            .trim_start_matches('/')
+            .to_string()
+    };
+
+    if let Some(fp) = obj
+        .get("file_path")
+        .and_then(Value::as_str)
+        .map(|s| clean_repo_rel_path(s, resolved_rid.as_deref()))
+    {
+        obj.insert("file_path".into(), json!(fp));
+    }
+    if !obj.contains_key("end_line")
+        && let Some(sl) = obj.get("start_line").cloned()
+    {
+        obj.insert("end_line".into(), sl);
+    }
+    if let Some(Value::Array(spans)) = obj.get_mut("trace_spans") {
+        for item in spans.iter_mut() {
+            let Some(sm) = item.as_object_mut() else {
+                continue;
+            };
+            rename_if_missing(sm, "path", "file_path");
+            rename_if_missing(sm, "file", "file_path");
+            rename_if_missing(sm, "line", "start_line");
+            rename_if_missing(sm, "end", "end_line");
+            rename_if_missing(sm, "repo", "repo_target_id");
+            rename_if_missing(sm, "repo_id", "repo_target_id");
+            if let Some(role) = sm
+                .get("role")
+                .and_then(Value::as_str)
+                .map(|r| r.trim().to_ascii_lowercase())
+            {
+                let norm_role = match role.as_str() {
+                    "guard" | "check" | "sanitizer" | "filter" | "auth" => "guard_check",
+                    "prop" | "transform" | "helper" => "propagator",
+                    "entry" | "input" | "entrypoint" => "source",
+                    "configuration" | "schema" => "config",
+                    other => other,
+                };
+                sm.insert("role".into(), json!(norm_role));
+            }
+            let span_rid = sm
+                .get("repo_target_id")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().trim_start_matches("repo:").to_string())
+                .filter(|s| !s.is_empty());
+            if let Some(ref srid) = span_rid {
+                sm.insert("repo_target_id".into(), json!(srid));
+            }
+            let eff_rid = span_rid.as_deref().or(resolved_rid.as_deref());
+            if let Some(fp) = sm
+                .get("file_path")
+                .and_then(Value::as_str)
+                .map(|s| clean_repo_rel_path(s, eff_rid))
+            {
+                sm.insert("file_path".into(), json!(fp));
+            }
+            if !sm.contains_key("end_line")
+                && let Some(sl) = sm.get("start_line").cloned()
+            {
+                sm.insert("end_line".into(), sl);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

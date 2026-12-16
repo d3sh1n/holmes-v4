@@ -467,6 +467,7 @@ pub(super) fn mutating_post(origin: &str, query: &str) -> HttpProbeRequest {
         session_slot: None,
         follow_redirects: false,
         auth_role: None,
+        suppress_ambient_headers: std::collections::BTreeSet::new(),
     }
 }
 

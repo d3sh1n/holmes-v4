@@ -547,7 +547,12 @@ pub fn is_meaningful_endpoint_outcome(
     true
 }
 
-fn evaluate(state: &CaseState, store: &CaseStore, cached_probes: &[(String, u64)]) -> Verdict {
+fn evaluate(
+    state: &CaseState,
+    store: &CaseStore,
+    cached_probes: &[(String, u64)],
+    whitebox_new_read_ts: &[u64],
+) -> Verdict {
     let mut views = store
         .query_events(&EventQuery {
             event_types: Some(VIEWED.iter().map(|s| s.to_string()).collect()),
@@ -915,11 +920,43 @@ fn evaluate(state: &CaseState, store: &CaseStore, cached_probes: &[(String, u64)
                 ) && in_window(cov.updated_at_revision)
             })
             .count();
+        let whitebox_progress = if state.is_pure_whitebox() {
+            let notes_in_window = state
+                .notes
+                .values()
+                .filter(|n| {
+                    matches!(
+                        n.kind,
+                        holmes_kernel::NoteKind::Modeling
+                            | holmes_kernel::NoteKind::Strategy
+                            | holmes_kernel::NoteKind::Learning
+                    ) && in_window(n.recorded_at_revision)
+                })
+                .count();
+            let dead_ends_in_window = state
+                .dead_ends
+                .values()
+                .filter(|d| in_window(d.recorded_at_revision))
+                .count();
+            let hyps_in_window = state
+                .hypotheses
+                .values()
+                .filter(|h| in_window(h.updated_at_revision))
+                .count();
+            let new_reads_in_window = whitebox_new_read_ts
+                .iter()
+                .filter(|&&ts| ts >= attempt.claim_ts && ts <= attempt.settle_ts)
+                .count();
+            notes_in_window + dead_ends_in_window + hyps_in_window + new_reads_in_window
+        } else {
+            0
+        };
         let security_progress = findings_in_window
             + primitives_in_window
             + supported_hypotheses_in_window
             + refuted_hypotheses_in_window
-            + workflow_transitions_in_window;
+            + workflow_transitions_in_window
+            + whitebox_progress;
         let yield_count = security_progress + new_meaningful_endpoints + newly_exercised_roles;
         if streak_active {
             if yield_count > 0 {
@@ -1117,7 +1154,8 @@ fn stall_reason(streak: usize, low_value_streak: usize) -> String {
 pub fn pre_trip_stall_streak(broker: &RuntimeBroker) -> Option<usize> {
     let state = broker.store().read_arc().ok()?;
     let cached_probes = broker.dedup_cached_probe_timestamps();
-    let verdict = evaluate(&state, broker.store(), &cached_probes);
+    let wb_reads = broker.whitebox_new_read_timestamps();
+    let verdict = evaluate(&state, broker.store(), &cached_probes, &wb_reads);
     if verdict.tripped {
         return None;
     }
@@ -1145,7 +1183,8 @@ pub fn guard_before_claim(broker: &RuntimeBroker, cache: &mut GuardCache) -> Gua
         };
     }
     let cached_probes = broker.dedup_cached_probe_timestamps();
-    let verdict = evaluate(&state, broker.store(), &cached_probes);
+    let wb_reads = broker.whitebox_new_read_timestamps();
+    let verdict = evaluate(&state, broker.store(), &cached_probes, &wb_reads);
     let action = match verdict {
         Verdict {
             tripped: true,
@@ -1239,7 +1278,8 @@ pub fn guard_while_idle(broker: &RuntimeBroker) -> GuardAction {
         return GuardAction::Proceed;
     }
     let cached_probes = broker.dedup_cached_probe_timestamps();
-    match evaluate(&state, broker.store(), &cached_probes) {
+    let wb_reads = broker.whitebox_new_read_timestamps();
+    match evaluate(&state, broker.store(), &cached_probes, &wb_reads) {
         Verdict {
             tripped: true,
             release: Some(evidence),
@@ -1375,6 +1415,9 @@ pub fn detect_and_notify_stalled_workstreams(
 
     let mut buckets: BTreeMap<String, WorkstreamBucket> = BTreeMap::new();
     for intent in state.intents.values() {
+        if state.is_intent_out_of_focus(intent) {
+            continue;
+        }
         let (def_id, workstream, target_label, is_cve) = classify_intent_workstream(&state, intent);
         let bucket = buckets
             .entry(def_id.clone())

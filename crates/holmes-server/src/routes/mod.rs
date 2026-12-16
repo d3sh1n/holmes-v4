@@ -10,12 +10,14 @@ mod programs;
 mod settings_proxy_mcp;
 mod telemetry;
 mod traffic;
+mod uploads;
 mod workspace;
 
 pub use telemetry::{V41TelemetrySummary, is_policy_denial_trace};
 
 use std::sync::Arc;
 
+use axum::extract::DefaultBodyLimit;
 use axum::http::{StatusCode, Uri, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
@@ -62,8 +64,9 @@ use self::settings_proxy_mcp::{
 use self::telemetry::get_case_trace;
 use self::traffic::{
     get_artifact, get_case_endpoints, get_case_risk_coverage, get_case_traffic,
-    import_case_traffic, run_http_replay, run_shell,
+    get_case_whitebox_coverage, import_case_traffic, run_http_replay, run_shell,
 };
+use self::uploads::{create_case_from_repo_zip, upload_case_repo_zip};
 use self::workspace::{list_workspace, read_workspace_file, write_workspace_file};
 use crate::auth::{require_operator_auth, security_headers, verify_host_header};
 use crate::{AppState, VERSION};
@@ -91,6 +94,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/programs/{program_id}/report", get(export_program_report))
         .route("/cases", get(list_cases).post(create_case))
+        .route(
+            "/cases/from-repo-zip",
+            post(create_case_from_repo_zip).layer(DefaultBodyLimit::disable()),
+        )
         .route("/cases/{id}", get(get_case).delete(delete_case))
         .route("/cases/{id}/program", post(bind_case_program))
         .route("/cases/{id}/events", get(get_case_events))
@@ -99,6 +106,10 @@ pub fn router(state: AppState) -> Router {
         .route("/cases/{id}/traffic", get(get_case_traffic))
         .route("/cases/{id}/traffic/import", post(import_case_traffic))
         .route("/cases/{id}/risk-coverage", get(get_case_risk_coverage))
+        .route(
+            "/cases/{id}/whitebox-coverage",
+            get(get_case_whitebox_coverage),
+        )
         .route("/cases/{id}/trace", get(get_case_trace))
         .route("/cases/{id}/artifacts/{hash}", get(get_artifact))
         .route("/cases/{id}/workspace", get(list_workspace))
@@ -127,6 +138,10 @@ pub fn router(state: AppState) -> Router {
             post(release_case_hold),
         )
         .route("/cases/{id}/targets", post(post_targets))
+        .route(
+            "/cases/{id}/targets/upload-repo",
+            post(upload_case_repo_zip).layer(DefaultBodyLimit::disable()),
+        )
         .route("/cases/{id}/goals", post(upsert_case_goal))
         .route(
             "/cases/{id}/assets/{asset_id}/decision",

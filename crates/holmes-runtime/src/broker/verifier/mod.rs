@@ -10,6 +10,10 @@ pub use crypto_facts::{
     JwtCryptoFacts, detect_unkeyed_or_empty_secret_jwt, extract_jwt_identity_claims,
     inspect_credential_header_crypto_facts,
 };
+pub use http_sequence::{
+    MINIMAL_VALID_1X1_PNG_BASE64, expand_run_scoped_macros_in_multipart_parts,
+    generate_fresh_public_test_ipv4,
+};
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -139,6 +143,7 @@ impl RuntimeBroker {
             summary,
             repair_hint: None,
             max_severity: None,
+            assurance_level: None,
             artifact_hashes: [report_meta.hash].into(),
             verified_at_ms: now_ms(),
         };

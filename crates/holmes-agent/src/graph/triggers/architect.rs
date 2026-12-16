@@ -479,7 +479,10 @@ pub fn is_semantic_estate_event(event: &holmes_kernel::Event) -> bool {
         | Event::WorkflowStateGraphUpserted { .. }
         | Event::CapabilityContractBound { .. }
         | Event::PrerequisiteSetBound { .. }
-        | Event::CrossOriginTrustEdgeUpserted { .. } => true,
+        | Event::CrossOriginTrustEdgeUpserted { .. }
+        | Event::FindingChainBound { .. }
+        | Event::OriginTransportProfileUpserted { .. }
+        | Event::OriginPerimeterStateUpdated { .. } => true,
         Event::ExecutionRecorded { record } => record.endpoint.is_some(),
         Event::IntentUpserted { intent } => is_recon_intent_settled(intent),
         _ => false,
@@ -1199,15 +1202,772 @@ pub fn plan_e75_estate_chain_synthesis(
         }
     }
 
+    // --- 3. VC3 / v4.6.3 Wave-Scoped Perimeter Unblock Diagnostic Intents (`priority: 245`, `PerimeterCircuitBreaker`) ---
+    let now_epoch_ms = holmes_kernel::unix_millis();
+    for (norm_origin, pstate) in &state.origin_perimeter_states {
+        let (
+            detected_rev,
+            status_code,
+            sample_artifact_hash,
+            affected_paths,
+            reason,
+            is_cooldown_retry,
+        ) = match pstate {
+            holmes_kernel::OriginPerimeterState::Blocked {
+                detected_at_revision,
+                status_code,
+                sample_artifact_hash,
+                affected_paths,
+                reason,
+                reflex_exhausted: true,
+            }
+            | holmes_kernel::OriginPerimeterState::Diagnosing {
+                detected_at_revision,
+                status_code,
+                sample_artifact_hash,
+                affected_paths,
+                reason,
+                reflex_exhausted: true,
+                ..
+            } => (
+                *detected_at_revision,
+                *status_code,
+                sample_artifact_hash,
+                affected_paths,
+                reason,
+                false,
+            ),
+            holmes_kernel::OriginPerimeterState::HardBlocked {
+                detected_at_revision,
+                status_code,
+                sample_artifact_hash,
+                affected_paths,
+                reason,
+                cooldown_until_ms,
+            } if *cooldown_until_ms > 0 && now_epoch_ms >= *cooldown_until_ms => (
+                *detected_at_revision,
+                *status_code,
+                sample_artifact_hash,
+                affected_paths,
+                reason,
+                true,
+            ),
+            _ => continue,
+        };
+        if !holmes_kernel::origin_authorized_by_case_targets(norm_origin, &state.targets) {
+            continue;
+        }
+        let orig_hash =
+            &blake3::hash(format!("perimeter-unblock:{norm_origin}").as_bytes()).to_hex()[..10];
+        let wave_prefix = if is_cooldown_retry {
+            format!("int-perimeter-unblock-{orig_hash}-r{detected_rev}-c")
+        } else {
+            format!("int-perimeter-unblock-{orig_hash}-r{detected_rev}")
+        };
+        let already_active = state.intents.values().any(|i| {
+            i.id.starts_with("int-perimeter-unblock-")
+                && matches!(i.status, IntentStatus::Open | IntentStatus::Claimed)
+                && i.target.as_deref() == Some(norm_origin.as_str())
+        }) || planned.iter().any(|p| p.id.starts_with(&wave_prefix));
+        if already_active {
+            continue;
+        }
+        // If an attempt was already actually executed (`attempt_count >= 1`) and terminated for this
+        // wave, do NOT respawn (the runner transitions the origin into `HardBlocked` cooldown).
+        if !is_cooldown_retry
+            && state.intents.values().any(|i| {
+                i.id.starts_with(&wave_prefix)
+                    && !i.id.contains("-c")
+                    && i.status.is_terminal()
+                    && i.attempt_count >= 1
+            })
+        {
+            continue;
+        }
+        // Pick the first unused wave-scoped ID so a legacy/operator `Pruned` (`attempt_count == 0`)
+        // rescue intent can never deadlock future respawns via `contains_key`.
+        let diag_id = if is_cooldown_retry {
+            let mut n = 1usize;
+            loop {
+                let cand = format!("{wave_prefix}{n}");
+                if !state.intents.contains_key(&cand) {
+                    break cand;
+                }
+                n += 1;
+            }
+        } else if !state.intents.contains_key(&wave_prefix) {
+            wave_prefix.clone()
+        } else {
+            let mut n = 2usize;
+            loop {
+                let cand = format!("{wave_prefix}-w{n}");
+                if !state.intents.contains_key(&cand) {
+                    break cand;
+                }
+                n += 1;
+            }
+        };
+        let sample_note = sample_artifact_hash
+            .as_deref()
+            .map(|h| format!(" Sample blocked artifact: `{h}`."))
+            .unwrap_or_default();
+        let paths_preview: Vec<String> = affected_paths.iter().take(4).cloned().collect();
+        let reason_str = reason
+            .as_deref()
+            .unwrap_or("cross-route homogeneous perimeter block");
+        let diag_intent = Intent {
+            id: diag_id,
+            title: format!(
+                "Perimeter Unblock & Browser Wire Diff on {norm_origin} (HTTP {status_code})"
+            ),
+            description: format!(
+                "Cross-route perimeter circuit-breaker tripped on `{norm_origin}` ({reason_str}; affected paths: {:?}) and deterministic 0-token `E7.4` reflex did not clear the gate.{sample_note} \
+                 1) Call `diff_browser_wire_headers` against the blocked artifact hash to compare raw HTTP headers vs real Chromium `BrowserSlot` headers (`User-Agent`, `Origin`, `Sec-Fetch-*`). \
+                 2) Use a `burner_probe` identity or unauthenticated probe (`>= 2` consecutive verification probes) to distinguish ambient browser-header requirements from server-side client-IP trust flaws (`X-Forwarded-For`, `X-Real-IP`, `X-Original-URL`). \
+                 3) If ambient browser headers resolve the block, call `upsert_origin_transport_profile` citing the non-blocked `anchor_artifact_hash` to resume all suspended workers; if the server mistakenly trusts client-controlled headers to bypass rate-limits/bans/ACLs, submit `propose_finding` with `{{{{random_ipv4}}}}` so the kernel promotes it into a verified `ExploitPrimitive`.",
+                paths_preview
+            ),
+            kind: IntentKind::Verify,
+            target: Some(norm_origin.clone()),
+            priority: 245,
+            status: IntentStatus::Open,
+            escalation_tier: 1,
+            created_by_role: Some(holmes_kernel::ActorRole::Runtime),
+            system1_origin: Some(holmes_kernel::System1IntentOrigin::PerimeterCircuitBreaker),
+            tactical_phase: holmes_kernel::TacticalPhase::default(),
+            ..Intent::default()
+        };
+        planned.push(diag_intent);
+    }
+
+    // --- 4. VC2 Intra-Origin Compositional Chaining (`Blocked ⋈ ExploitPrimitive` + Forward Escalation + State Producer->Consumer) ---
+    plan_intra_origin_compositional_chains(state, &mut planned);
+
     planned
+}
+
+const MAX_E75_INTRA_ORIGIN_CHAINS_PER_CASE: usize = 8;
+
+fn plan_intra_origin_compositional_chains(state: &CaseState, planned: &mut Vec<Intent>) {
+    use holmes_kernel::{
+        BypassLayer, CapabilityFamily, Intent, IntentKind, IntentStatus, SurfaceGateKind,
+        System1IntentOrigin, TacticalPhase,
+    };
+    use std::collections::BTreeSet;
+    let now_ts = holmes_kernel::unix_millis();
+
+    let existing_intra_count = state
+        .intents
+        .keys()
+        .filter(|id| {
+            id.starts_with("int-e75-unblock-")
+                || id.starts_with("int-e75-trust-esc-")
+                || id.starts_with("int-e75-state-chain-")
+                || id.starts_with("int-e75-and2-chain-")
+        })
+        .count();
+    let mut remaining = MAX_E75_INTRA_ORIGIN_CHAINS_PER_CASE.saturating_sub(existing_intra_count);
+    if remaining == 0 {
+        return;
+    }
+
+    for (pid, cc) in &state.capability_contracts {
+        if remaining == 0 {
+            break;
+        }
+        if !cc.is_usable_at(state.credential_epoch, now_ts)
+            || state
+                .primitives
+                .get(pid)
+                .is_none_or(|p| !p.verified || p.invalidated)
+        {
+            continue;
+        }
+        let eff_layer = cc.effective_layer();
+        let src_finding_note = cc
+            .attributes
+            .get("source_finding_id")
+            .map(|fid| format!(" (promoted from verified finding `{fid}`)"))
+            .unwrap_or_default();
+        let origins = extract_origins_from_target_scope(&cc.target_scope);
+
+        for orig in origins {
+            if remaining == 0 {
+                break;
+            }
+            if !holmes_kernel::origin_authorized_by_case_targets(&orig, &state.targets) {
+                continue;
+            }
+
+            let mounted_globally_on_profile = eff_layer == BypassLayer::AmbientPerimeter
+                && cc.is_safe_ambient_perimeter()
+                && state
+                    .origin_transport_profiles
+                    .get(&orig)
+                    .is_some_and(|p| p.bound_primitive_id.as_deref() == Some(pid.as_str()));
+
+            match (eff_layer, &cc.family) {
+                (BypassLayer::ParserAndFilter, _) => {
+                    let mut blocked_surfaces: Vec<&holmes_kernel::SurfaceBlockRecord> = state
+                        .surface_block_records
+                        .values()
+                        .filter(|rec| {
+                            rec.origin.eq_ignore_ascii_case(&orig)
+                                && (rec.gate_kind == SurfaceGateKind::FilterOrValidatorGate
+                                    || matches!(rec.status_code, 400 | 405 | 415 | 422))
+                        })
+                        .collect();
+                    blocked_surfaces.sort_by(|a, b| {
+                        b.last_blocked_revision
+                            .cmp(&a.last_blocked_revision)
+                            .then_with(|| a.path_template.cmp(&b.path_template))
+                    });
+                    let mut seen_prefixes: BTreeSet<String> = BTreeSet::new();
+                    for rec in blocked_surfaces {
+                        if remaining == 0 || seen_prefixes.len() >= 3 {
+                            break;
+                        }
+                        let prefix_key = canonical_route_group_prefix(&rec.path_template);
+                        if !seen_prefixes.insert(prefix_key.clone()) {
+                            continue;
+                        }
+                        let target_url = format!("{orig}{}", rec.path_template);
+                        if state.has_capability_failed_on_target(pid, &target_url) {
+                            continue;
+                        }
+                        let h = &blake3::hash(
+                            format!("e75-unblock:{pid}:{orig}:{prefix_key}").as_bytes(),
+                        )
+                        .to_hex()[..10];
+                        let iid = format!("int-e75-unblock-{h}");
+                        let already_chained = state.intents.contains_key(&iid)
+                            || planned.iter().any(|p| p.id == iid)
+                            || state.intents.values().any(|ex| {
+                                ex.status != IntentStatus::Pruned
+                                    && ex.source_primitive_ids.contains(pid)
+                                    && ex
+                                        .target
+                                        .as_deref()
+                                        .is_some_and(|t| t.contains(&prefix_key))
+                            });
+                        if already_chained {
+                            continue;
+                        }
+                        planned.push(Intent {
+                            id: iid,
+                            title: format!(
+                                "E7.5 Parser/Filter Re-test [{pid}]: revive {} on {orig}",
+                                rec.path_template
+                            ),
+                            description: format!(
+                                "Retroactive Intra-Origin E7.5 join combining verified `ParserAndFilter` primitive `{pid}`{src_finding_note} onto previously HTTP-{}-filtered surface `{target_url}`.",
+                                rec.status_code
+                            ),
+                            kind: IntentKind::Chain,
+                            target: Some(target_url),
+                            priority: 182,
+                            status: IntentStatus::Open,
+                            source_primitive_ids: BTreeSet::from([pid.clone()]),
+                            escalation_tier: 1,
+                            created_by_role: Some(holmes_kernel::ActorRole::Runtime),
+                            system1_origin: Some(System1IntentOrigin::VerifiedBypassChain),
+                            tactical_phase: TacticalPhase::Phase2CoreImpact,
+                            ..Intent::default()
+                        });
+                        remaining -= 1;
+                    }
+                }
+                (
+                    _,
+                    CapabilityFamily::ClientIdentityOrFilterBypass
+                    | CapabilityFamily::PathNormalizationBypass,
+                )
+                | (BypassLayer::RoutingAndAcl, _) => {
+                    // (A) Retroactive Unblock Join (`SurfaceBlockRecord ⋈ ExploitPrimitive`)
+                    let mut blocked_surfaces: Vec<&holmes_kernel::SurfaceBlockRecord> = state
+                        .surface_block_records
+                        .values()
+                        .filter(|rec| {
+                            if !rec.origin.eq_ignore_ascii_case(&orig) {
+                                return false;
+                            }
+                            match eff_layer {
+                                BypassLayer::RoutingAndAcl => {
+                                    matches!(
+                                        rec.gate_kind,
+                                        SurfaceGateKind::RoleOrAclGate
+                                            | SurfaceGateKind::AuthSessionGate
+                                    ) || matches!(rec.status_code, 401 | 403)
+                                }
+                                _ => {
+                                    rec.gate_kind == SurfaceGateKind::IpOrRateGate
+                                        || matches!(rec.status_code, 403 | 429)
+                                }
+                            }
+                        })
+                        .collect();
+                    blocked_surfaces.sort_by(|a, b| {
+                        let a_high = a.path_template.contains("file")
+                            || a.path_template.contains("upload")
+                            || !a.blocked_finding_ids.is_empty();
+                        let b_high = b.path_template.contains("file")
+                            || b.path_template.contains("upload")
+                            || !b.blocked_finding_ids.is_empty();
+                        b_high
+                            .cmp(&a_high)
+                            .then_with(|| b.last_blocked_revision.cmp(&a.last_blocked_revision))
+                            .then_with(|| a.path_template.cmp(&b.path_template))
+                    });
+
+                    let mut seen_prefixes: BTreeSet<String> = BTreeSet::new();
+                    for rec in blocked_surfaces {
+                        if remaining == 0 || seen_prefixes.len() >= 3 {
+                            break;
+                        }
+                        let prefix_key = canonical_route_group_prefix(&rec.path_template);
+                        if !seen_prefixes.insert(prefix_key.clone()) {
+                            continue;
+                        }
+                        let h = &blake3::hash(
+                            format!("e75-unblock:{pid}:{orig}:{prefix_key}").as_bytes(),
+                        )
+                        .to_hex()[..10];
+                        let iid = format!("int-e75-unblock-{h}");
+                        let already_chained = state.intents.contains_key(&iid)
+                            || planned.iter().any(|p| p.id == iid)
+                            || state.intents.values().any(|ex| {
+                                ex.status != IntentStatus::Pruned
+                                    && ex.source_primitive_ids.contains(pid)
+                                    && ex
+                                        .target
+                                        .as_deref()
+                                        .is_some_and(|t| t.contains(&prefix_key))
+                            });
+                        if already_chained {
+                            continue;
+                        }
+                        let target_url = format!("{orig}{}", rec.path_template);
+                        if state.has_capability_failed_on_target(pid, &target_url) {
+                            continue;
+                        }
+                        if mounted_globally_on_profile
+                            && state.intents.values().any(|ex| {
+                                matches!(ex.status, IntentStatus::Open | IntentStatus::Claimed)
+                                    && ex
+                                        .target
+                                        .as_deref()
+                                        .is_some_and(|t| t.contains(&prefix_key))
+                            })
+                        {
+                            continue;
+                        }
+                        let blocked_fids_note = if rec.blocked_finding_ids.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                " Previously gate-blocked candidate findings on this surface: {:?}.",
+                                rec.blocked_finding_ids
+                            )
+                        };
+                        planned.push(Intent {
+                            id: iid,
+                            title: format!(
+                                "E7.5 Compositional Unblock [{pid}]: revive {} on {orig}",
+                                rec.path_template
+                            ),
+                            description: format!(
+                                "Retroactive Intra-Origin E7.5 join combining verified bypass primitive `{pid}`{src_finding_note} onto previously HTTP-{}-blocked surface `{target_url}` (route group `{prefix_key}`).{blocked_fids_note} `RuntimeBroker` automatically layers `{pid}`'s `WireTransform` onto your `http_request` / `http_batch` / `http_workflow` calls and compiles a self-contained chained `VerificationSpec` when you call `propose_finding`.",
+                                rec.status_code
+                            ),
+                            kind: IntentKind::Chain,
+                            target: Some(target_url),
+                            priority: 185,
+                            status: IntentStatus::Open,
+                            source_primitive_ids: BTreeSet::from([pid.clone()]),
+                            escalation_tier: 1,
+                            created_by_role: Some(holmes_kernel::ActorRole::Runtime),
+                            system1_origin: Some(System1IntentOrigin::VerifiedBypassChain),
+                            tactical_phase: TacticalPhase::Phase2CoreImpact,
+                            ..Intent::default()
+                        });
+                        remaining -= 1;
+                    }
+
+                    // (B) Forward Internal-Trust Privilege Escalation against `403` admin/role routes
+                    if cc.family == CapabilityFamily::ClientIdentityOrFilterBypass && remaining > 0
+                    {
+                        let mut priv_routes: Vec<String> = state
+                            .endpoints
+                            .values()
+                            .filter(|ep| {
+                                ep.origin.eq_ignore_ascii_case(&orig)
+                                    && (is_privileged_or_internal_route(&ep.path_template)
+                                        || ep.methods.values().any(|m| m.statuses.contains(&403)))
+                            })
+                            .map(|ep| ep.path_template.clone())
+                            .collect();
+                        priv_routes.sort();
+                        priv_routes.dedup();
+                        if !priv_routes.is_empty() {
+                            let h = &blake3::hash(format!("e75-trust-esc:{pid}:{orig}").as_bytes())
+                                .to_hex()[..10];
+                            let iid = format!("int-e75-trust-esc-{h}");
+                            if !state.intents.contains_key(&iid)
+                                && !planned.iter().any(|p| p.id == iid)
+                            {
+                                let primary_route = &priv_routes[0];
+                                let sample_routes: Vec<&String> =
+                                    priv_routes.iter().take(5).collect();
+                                let spoof_hdr = cc
+                                    .attributes
+                                    .get("spoof_header")
+                                    .map(String::as_str)
+                                    .unwrap_or("X-Forwarded-For");
+                                planned.push(Intent {
+                                    id: iid,
+                                    title: format!(
+                                        "E7.5 Internal-Trust Escalation [{pid}]: test {spoof_hdr} internal IP ACLs on {orig}"
+                                    ),
+                                    description: format!(
+                                        "Forward Intra-Origin E7.5 privilege-escalation chain from `{pid}`{src_finding_note}: test whether `403` / privileged routes ({sample_routes:?}) trust `{spoof_hdr}: 127.0.0.1` (or RFC1918 gateway addresses `10.0.0.1`, `172.17.0.1`, `192.168.1.1`) as internal/admin authority. Verify any differential unlock with explicit negative control (`propose_finding`)."
+                                    ),
+                                    kind: IntentKind::Chain,
+                                    target: Some(format!("{orig}{primary_route}")),
+                                    priority: 180,
+                                    status: IntentStatus::Open,
+                                    source_primitive_ids: BTreeSet::from([pid.clone()]),
+                                    escalation_tier: 1,
+                                    created_by_role: Some(holmes_kernel::ActorRole::Runtime),
+                                    system1_origin: Some(System1IntentOrigin::VerifiedBypassChain),
+                                    tactical_phase: TacticalPhase::Phase2CoreImpact,
+                                    ..Intent::default()
+                                });
+                                remaining -= 1;
+                            }
+                        }
+                    }
+                }
+
+                (_, CapabilityFamily::CrossTenantStateWrite) => {
+                    // (C) Second-Order Producer -> Consumer State Chaining
+                    let producer_tpl = cc
+                        .attributes
+                        .get("producer_path_template")
+                        .cloned()
+                        .unwrap_or_default();
+                    let producer_prefix = canonical_route_group_prefix(&producer_tpl);
+                    let mut consumer_routes: Vec<String> = state
+                        .endpoints
+                        .values()
+                        .filter(|ep| {
+                            ep.origin.eq_ignore_ascii_case(&orig)
+                                && !holmes_kernel::is_static_asset_path(&ep.path_template)
+                                && ((ep.path_template != producer_tpl
+                                    && !producer_prefix.is_empty()
+                                    && ep.path_template.starts_with(&producer_prefix))
+                                    || is_second_order_consumer_route(&ep.path_template))
+                        })
+                        .map(|ep| ep.path_template.clone())
+                        .collect();
+                    consumer_routes.sort();
+                    consumer_routes.dedup();
+                    if !consumer_routes.is_empty() {
+                        let h = &blake3::hash(format!("e75-state-chain:{pid}:{orig}").as_bytes())
+                            .to_hex()[..10];
+                        let iid = format!("int-e75-state-chain-{h}");
+                        if !state.intents.contains_key(&iid) && !planned.iter().any(|p| p.id == iid)
+                        {
+                            let primary_consumer = &consumer_routes[0];
+                            let preview_consumers: Vec<&String> =
+                                consumer_routes.iter().take(5).collect();
+                            planned.push(Intent {
+                                id: iid,
+                                title: format!(
+                                    "E7.5 Second-Order State Chain [{pid}]: trigger consumer routes on {orig}"
+                                ),
+                                description: format!(
+                                    "Intra-Origin E7.5 producer->consumer chain from verified cross-tenant write `{pid}`{src_finding_note} (producer=`{producer_tpl}`): inspect and trigger downstream consumer endpoints ({preview_consumers:?}) as victim/consumer role to test second-order SSRF, stored script/template execution, or cross-tenant workflow hijacking."
+                                ),
+                                kind: IntentKind::Chain,
+                                target: Some(format!("{orig}{primary_consumer}")),
+                                priority: 180,
+                                status: IntentStatus::Open,
+                                source_primitive_ids: BTreeSet::from([pid.clone()]),
+                                escalation_tier: 1,
+                                created_by_role: Some(holmes_kernel::ActorRole::Runtime),
+                                system1_origin: Some(System1IntentOrigin::VerifiedBypassChain),
+                                tactical_phase: TacticalPhase::Phase2CoreImpact,
+                                ..Intent::default()
+                            });
+                            remaining -= 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // (D) `AND-2` Compatibility-Gated Conjunctive Synthesis (`P1 ∧ P2 -> C`, `v4.6.2` `CS2`):
+    // Combine a verified `ClientIdentityOrFilterBypass` / `PathNormalizationBypass` (`P1`) with a
+    // verified `CrossTenantStateWrite` (`P2`) on the same authorized Origin ONLY when the 5-dim
+    // `check_primitive_composition_compatibility` gate passes cleanly!
+    if remaining == 0 {
+        return;
+    }
+    let now_epoch_ms = holmes_kernel::unix_millis();
+    let bypass_prims: Vec<(&String, &holmes_kernel::CapabilityContract)> = state
+        .capability_contracts
+        .iter()
+        .filter(|(pid, cc)| {
+            cc.verified
+                && matches!(
+                    cc.family,
+                    CapabilityFamily::ClientIdentityOrFilterBypass
+                        | CapabilityFamily::PathNormalizationBypass
+                )
+                && state
+                    .primitives
+                    .get(*pid)
+                    .is_some_and(|p| p.verified && !p.invalidated)
+        })
+        .collect();
+    let state_write_prims: Vec<(&String, &holmes_kernel::CapabilityContract)> = state
+        .capability_contracts
+        .iter()
+        .filter(|(pid, cc)| {
+            cc.verified
+                && cc.family == CapabilityFamily::CrossTenantStateWrite
+                && state
+                    .primitives
+                    .get(*pid)
+                    .is_some_and(|p| p.verified && !p.invalidated)
+        })
+        .collect();
+
+    for (p1_id, p1_cc) in &bypass_prims {
+        if remaining == 0 {
+            break;
+        }
+        for (p2_id, p2_cc) in &state_write_prims {
+            if remaining == 0 || p1_id == p2_id {
+                continue;
+            }
+            let p1_origins = extract_origins_from_target_scope(&p1_cc.target_scope);
+            let p2_origins = extract_origins_from_target_scope(&p2_cc.target_scope);
+            for orig in p1_origins.iter().filter(|o| p2_origins.contains(o)) {
+                if remaining == 0
+                    || !holmes_kernel::origin_authorized_by_case_targets(orig, &state.targets)
+                {
+                    continue;
+                }
+                let producer_tpl = p2_cc
+                    .attributes
+                    .get("producer_path_template")
+                    .cloned()
+                    .unwrap_or_default();
+                let producer_prefix = canonical_route_group_prefix(&producer_tpl);
+                let mut consumer_routes: Vec<String> = state
+                    .endpoints
+                    .values()
+                    .filter(|ep| {
+                        ep.origin.eq_ignore_ascii_case(orig)
+                            && !holmes_kernel::is_static_asset_path(&ep.path_template)
+                            && ((ep.path_template != producer_tpl
+                                && !producer_prefix.is_empty()
+                                && ep.path_template.starts_with(&producer_prefix))
+                                || is_second_order_consumer_route(&ep.path_template))
+                    })
+                    .map(|ep| ep.path_template.clone())
+                    .collect();
+                consumer_routes.sort();
+                consumer_routes.dedup();
+                let Some(primary_consumer) = consumer_routes.first() else {
+                    continue;
+                };
+                let target_url = format!("{orig}{primary_consumer}");
+                if state.has_capability_failed_on_target(p1_id, &target_url)
+                    || state.has_capability_failed_on_target(p2_id, &target_url)
+                {
+                    continue;
+                }
+                let pair_ids = vec![(*p1_id).clone(), (*p2_id).clone()];
+                if holmes_kernel::check_primitive_composition_compatibility(
+                    &pair_ids,
+                    &state.primitives,
+                    &state.capability_contracts,
+                    &state.targets,
+                    &state.cross_origin_trust_edges,
+                    &target_url,
+                    "GET",
+                    state.credential_epoch,
+                    now_epoch_ms,
+                )
+                .is_err()
+                {
+                    continue;
+                }
+                let h = &blake3::hash(
+                    format!("e75-and2:{}:{}:{orig}:{primary_consumer}", p1_id, p2_id).as_bytes(),
+                )
+                .to_hex()[..10];
+                let iid = format!("int-e75-and2-chain-{h}");
+                if state.intents.contains_key(&iid) || planned.iter().any(|p| p.id == iid) {
+                    continue;
+                }
+                planned.push(Intent {
+                    id: iid,
+                    title: format!(
+                        "E7.5 AND-2 Conjunctive Chain [{p1_id} ∧ {p2_id}]: {primary_consumer} on {orig}"
+                    ),
+                    description: format!(
+                        "Compatibility-verified E7.5 `AND-2` conjunctive chain (`{p1_id}` ∧ `{p2_id}`) targeting `{target_url}`: combines verified perimeter/identity bypass `{p1_id}` with cross-tenant state write `{p2_id}` (producer=`{producer_tpl}`) across consumer routes {:?}. `RuntimeBroker` and `propose_finding` compile both primitives into a single end-to-end `HttpSequence` for clean `Verifier` replay.",
+                        consumer_routes.iter().take(4).collect::<Vec<_>>()
+                    ),
+                    kind: IntentKind::Chain,
+                    target: Some(target_url),
+                    priority: 188,
+                    status: IntentStatus::Open,
+                    source_primitive_ids: BTreeSet::from([(*p1_id).clone(), (*p2_id).clone()]),
+                    escalation_tier: 1,
+                    created_by_role: Some(holmes_kernel::ActorRole::Runtime),
+                    system1_origin: Some(System1IntentOrigin::VerifiedBypassChain),
+                    tactical_phase: TacticalPhase::Phase2CoreImpact,
+                    ..Intent::default()
+                });
+                remaining -= 1;
+            }
+        }
+    }
+}
+
+fn canonical_route_group_prefix(path_template: &str) -> String {
+    let segs: Vec<&str> = path_template
+        .trim()
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    match segs.as_slice() {
+        [] => "/".to_string(),
+        [a] => format!("/{a}"),
+        [a, b, ..] if matches!(*a, "api" | "v1" | "v2" | "v3" | "rest") => {
+            if matches!(*b, "v1" | "v2" | "v3") && segs.len() >= 3 {
+                format!("/{a}/{b}/{}", segs[2])
+            } else {
+                format!("/{a}/{b}")
+            }
+        }
+        [a, b, ..] => format!("/{a}/{b}"),
+    }
+}
+
+fn is_privileged_or_internal_route(path_template: &str) -> bool {
+    let lc = path_template.to_ascii_lowercase();
+    [
+        "/admin",
+        "/role",
+        "/internal",
+        "/manage",
+        "/debug",
+        "/system",
+        "/metrics",
+        "/actuator",
+        "/staff",
+    ]
+    .iter()
+    .any(|kw| lc.contains(kw))
+}
+
+fn is_second_order_consumer_route(path_template: &str) -> bool {
+    let lc = path_template.to_ascii_lowercase();
+    [
+        "chat", "conv", "agent", "assist", "export", "render", "preview", "webhook", "plugin",
+        "execute", "run", "prompt",
+    ]
+    .iter()
+    .any(|kw| lc.contains(kw))
 }
 
 /// Execute `plan_e75_estate_chain_synthesis` and persist any newly synthesized `int-e75-chain-*`
 /// and `int-e75-mech-*` intents onto `CaseStore`, returning the spawned intent IDs.
 pub fn run_e75_estate_chain_synthesizer(broker: &holmes_runtime::RuntimeBroker) -> Vec<String> {
-    let Ok(state) = broker.store().read_arc() else {
+    let Ok(mut state) = broker.store().read_arc() else {
         return Vec::new();
     };
+    // `v4.6.3` `BP5`: Transition any exhausted `Blocked`/`Diagnosing` wave whose single-flight
+    // rescue intent executed (`attempt_count >= 1`) and reached a terminal state without clearing
+    // the block into `HardBlocked` cooldown (`5m`) so no infinite retry storm can occur.
+    let now_ts = holmes_kernel::unix_millis();
+    let hard_block_transitions: Vec<(String, holmes_kernel::OriginPerimeterState)> = state
+        .origin_perimeter_states
+        .iter()
+        .filter_map(|(orig, pstate)| {
+            let (detected_rev, status_code, sample_artifact_hash, affected_paths) = match pstate {
+                holmes_kernel::OriginPerimeterState::Blocked {
+                    detected_at_revision,
+                    status_code,
+                    sample_artifact_hash,
+                    affected_paths,
+                    reflex_exhausted: true,
+                    ..
+                }
+                | holmes_kernel::OriginPerimeterState::Diagnosing {
+                    detected_at_revision,
+                    status_code,
+                    sample_artifact_hash,
+                    affected_paths,
+                    reflex_exhausted: true,
+                    ..
+                } => (
+                    *detected_at_revision,
+                    *status_code,
+                    sample_artifact_hash.clone(),
+                    affected_paths.clone(),
+                ),
+                _ => return None,
+            };
+            let orig_hash =
+                &blake3::hash(format!("perimeter-unblock:{orig}").as_bytes()).to_hex()[..10];
+            let wave_prefix = format!("int-perimeter-unblock-{orig_hash}-r{detected_rev}");
+            let has_active = state.intents.values().any(|i| {
+                i.id.starts_with(&wave_prefix)
+                    && matches!(i.status, IntentStatus::Open | IntentStatus::Claimed)
+            });
+            let has_terminal_attempt = state.intents.values().any(|i| {
+                i.id.starts_with(&wave_prefix)
+                    && !i.id.contains("-c")
+                    && i.status.is_terminal()
+                    && i.attempt_count >= 1
+            });
+            (!has_active && has_terminal_attempt).then(|| {
+                (
+                    orig.clone(),
+                    holmes_kernel::OriginPerimeterState::HardBlocked {
+                        detected_at_revision: detected_rev,
+                        status_code,
+                        sample_artifact_hash,
+                        affected_paths,
+                        reason: Some(
+                            "perimeter rescue wave completed without clearing block; entering cooldown"
+                                .into(),
+                        ),
+                        cooldown_until_ms: now_ts.saturating_add(300_000),
+                    },
+                )
+            })
+        })
+        .collect();
+    for (orig, hb) in hard_block_transitions {
+        if let Ok(st) = broker.store().update_origin_perimeter_state(
+            holmes_kernel::ActorRole::Runtime,
+            "e7.5-perimeter-hardblock",
+            &orig,
+            hb,
+        ) {
+            state = st;
+        }
+    }
+
     let to_upsert = plan_e75_estate_chain_synthesis(&state, broker);
     if to_upsert.is_empty() {
         return Vec::new();

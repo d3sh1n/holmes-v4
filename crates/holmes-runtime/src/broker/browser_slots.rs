@@ -93,6 +93,7 @@ impl RuntimeBroker {
                 intel_usage: None,
                 denial_kind: Some(DenialKind::HardDenyRule),
                 attempt_id: None,
+                capability_receipts: Vec::new(),
             });
             return Err(err);
         }
@@ -128,6 +129,7 @@ impl RuntimeBroker {
                 intel_usage: None,
                 denial_kind: Some(DenialKind::PendingChatHold),
                 attempt_id: None,
+                capability_receipts: Vec::new(),
             });
             return Err(err);
         }
@@ -287,6 +289,7 @@ impl RuntimeBroker {
                     intel_usage: None,
                     denial_kind: Some(denial_kind),
                     attempt_id: None,
+                    capability_receipts: Vec::new(),
                 });
                 return Err(err);
             }
@@ -327,6 +330,7 @@ impl RuntimeBroker {
             intel_usage: None,
             denial_kind: None,
             attempt_id: None,
+            capability_receipts: Vec::new(),
         })?;
         let _ = self.events.send(RuntimeEvent::ExecutionFinished {
             case_id: updated.case_id.clone(),
@@ -406,6 +410,7 @@ impl RuntimeBroker {
                         "browser_{}",
                         crate::browser::sanitize_slot_name(slot_name)
                     )),
+                    suppress_ambient_headers: std::collections::BTreeSet::new(),
                 },
             )
             .await?;
@@ -513,6 +518,7 @@ impl RuntimeBroker {
                         "browser_{}",
                         crate::browser::sanitize_slot_name(slot_a_name)
                     )),
+                    suppress_ambient_headers: std::collections::BTreeSet::new(),
                 },
             )
             .await?;
@@ -538,6 +544,7 @@ impl RuntimeBroker {
                             crate::browser::sanitize_slot_name(slot_b_name)
                         )
                     }),
+                    suppress_ambient_headers: std::collections::BTreeSet::new(),
                 },
             )
             .await?;
@@ -566,6 +573,203 @@ impl RuntimeBroker {
                 "identical_preview": resp_a.body_preview == resp_b.body_preview,
             }
         }))
+    }
+
+    /// Compare wire request headers of a blocked raw HTTP artifact (`blocked_artifact_hash`)
+    /// against live CDP Chromium `Network.requestWillBeSent` headers on the same in-scope Origin
+    /// (`v4.6.1` `VC3`). Falls back gracefully to canonical desktop Chromium 131 headers if
+    /// no local browser binary is installed on the host.
+    pub async fn diff_browser_wire_headers(
+        &self,
+        actor: ActorRole,
+        actor_id: &str,
+        blocked_artifact_hash: &str,
+        browser_probe_url: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        let state = self.ensure_runnable(actor)?;
+        let raw_bytes = self.store.read_artifact(blocked_artifact_hash).map_err(|_| {
+            RuntimeError::Denied(format!(
+                "diff_browser_wire_headers: unknown blocked_artifact_hash '{blocked_artifact_hash}'"
+            ))
+        })?;
+        let blocked_json: serde_json::Value = serde_json::from_slice(&raw_bytes).map_err(|e| {
+            RuntimeError::Denied(format!(
+                "diff_browser_wire_headers: artifact '{blocked_artifact_hash}' is not valid http+json: {e}"
+            ))
+        })?;
+        let blocked_url = blocked_json
+            .get("request")
+            .and_then(|r| r.get("url"))
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                RuntimeError::Denied(
+                    "diff_browser_wire_headers: artifact missing request.url".into(),
+                )
+            })?
+            .to_string();
+        let blocked_status = blocked_json
+            .get("response")
+            .and_then(|r| r.get("status"))
+            .and_then(serde_json::Value::as_u64)
+            .map(|c| c as u16);
+        let mut raw_headers: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(hmap) = blocked_json
+            .get("request")
+            .and_then(|r| r.get("headers"))
+            .and_then(serde_json::Value::as_object)
+        {
+            for (k, v) in hmap {
+                if let Some(s) = v.as_str() {
+                    raw_headers.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+
+        let target_url_str = browser_probe_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&blocked_url);
+        let validated_url = self
+            .validate_effective_url_target(&state, target_url_str)
+            .await?;
+        let host = validated_url
+            .host_str()
+            .ok_or_else(|| RuntimeError::Denied("URL is missing host".into()))?;
+        if let Some(rule) = state.policy.denied_by(host, validated_url.path()) {
+            return Err(operator_ban_error(rule));
+        }
+        if let Some(hold) = state.policy.held_by(host, validated_url.path()) {
+            return Err(pending_chat_hold_error(hold));
+        }
+        let norm_origin = holmes_kernel::normalize_web_origin_url(validated_url.as_str())
+            .unwrap_or_else(|| validated_url.origin().ascii_serialization());
+
+        // Attempt live CDP Chromium capture via ephemeral slot; fall back to canonical Chromium 131
+        // baseline headers when headless browser binary is absent on minimal hosts.
+        let mut browser_headers: BTreeMap<String, String> = BTreeMap::new();
+        let mut browser_status: Option<u16> = None;
+        let mut capture_source = "canonical_chromium_131_baseline_fallback";
+
+        if let Ok(egress_proxy_url) = self.ensure_proxy().await
+            && let Ok(slot) = self
+                .browser_manager
+                .create_ephemeral_slot("header-diff", &egress_proxy_url, BTreeMap::new())
+                .await
+        {
+            let _ = slot.navigate(validated_url.as_str(), 2_500).await;
+            let dump = slot.dump_network(Some(&norm_origin), None, None, 16);
+            let _ = slot.close().await;
+            if let Some(entries) = dump.get("exchanges").and_then(serde_json::Value::as_array)
+                && let Some(first) = entries.first()
+            {
+                if let Some(rh) = first
+                    .get("request_headers")
+                    .and_then(serde_json::Value::as_object)
+                {
+                    for (k, v) in rh {
+                        if let Some(s) = v.as_str() {
+                            browser_headers.insert(k.clone(), s.to_string());
+                        }
+                    }
+                }
+                browser_status = first
+                    .get("status")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|c| c as u16);
+                if !browser_headers.is_empty() {
+                    capture_source = "live_cdp_chromium";
+                }
+            }
+        }
+
+        if browser_headers.is_empty() {
+            browser_headers.insert(
+                "User-Agent".into(),
+                super::DEFAULT_BROWSER_USER_AGENT.to_string(),
+            );
+            browser_headers.insert("Accept".into(), "application/json, text/plain, */*".into());
+            browser_headers.insert("Accept-Language".into(), "en-US,en;q=0.9".into());
+            browser_headers.insert("Origin".into(), norm_origin.clone());
+            browser_headers.insert("Referer".into(), format!("{norm_origin}/"));
+            browser_headers.insert("Sec-Fetch-Dest".into(), "empty".into());
+            browser_headers.insert("Sec-Fetch-Mode".into(), "cors".into());
+            browser_headers.insert("Sec-Fetch-Site".into(), "same-origin".into());
+        } else if let Some((_, ua)) = browser_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+        {
+            self.session_bus
+                .pin_slot_user_agent(&norm_origin, "default", ua);
+        }
+
+        let mut missing_in_raw_client: BTreeMap<String, String> = BTreeMap::new();
+        let mut mismatched_values: Vec<serde_json::Value> = Vec::new();
+        let mut recommended_transport_headers: BTreeMap<String, String> = BTreeMap::new();
+
+        for (bk, bv) in &browser_headers {
+            let bk_trim = bk.trim();
+            if bk_trim.starts_with(':')
+                || matches!(
+                    bk_trim.to_ascii_lowercase().as_str(),
+                    "host" | "content-length" | "content-type" | "connection" | "accept-encoding"
+                )
+                || holmes_kernel::is_sensitive_header_name(bk_trim)
+            {
+                continue;
+            }
+            match raw_headers
+                .iter()
+                .find(|(rk, _)| rk.eq_ignore_ascii_case(bk_trim))
+            {
+                None => {
+                    missing_in_raw_client.insert(bk_trim.to_string(), bv.clone());
+                    recommended_transport_headers.insert(bk_trim.to_string(), bv.clone());
+                }
+                Some((_, rv)) if rv.trim() != bv.trim() => {
+                    mismatched_values.push(serde_json::json!({
+                        "header": bk_trim,
+                        "raw_client_value": rv,
+                        "browser_value": bv,
+                    }));
+                    if bk_trim.eq_ignore_ascii_case("user-agent")
+                        || bk_trim.eq_ignore_ascii_case("origin")
+                        || bk_trim.to_ascii_lowercase().starts_with("sec-")
+                    {
+                        recommended_transport_headers.insert(bk_trim.to_string(), bv.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let report = serde_json::json!({
+            "ok": true,
+            "origin": norm_origin,
+            "blocked_artifact_hash": blocked_artifact_hash,
+            "blocked_url": blocked_url,
+            "blocked_status": blocked_status,
+            "browser_probe_url": validated_url.as_str(),
+            "browser_capture_source": capture_source,
+            "browser_status": browser_status,
+            "missing_in_raw_client": missing_in_raw_client,
+            "mismatched_values": mismatched_values,
+            "recommended_transport_headers": recommended_transport_headers,
+        });
+        let meta = self.store.store_artifact(
+            ActorRole::Runtime,
+            actor_id,
+            "application/json",
+            format!("diff_browser_wire_headers {norm_origin}"),
+            &serde_json::to_vec_pretty(&report)?,
+        )?;
+        let mut out = report;
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert(
+                "diff_artifact_hash".into(),
+                serde_json::Value::String(meta.hash),
+            );
+        }
+        Ok(out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -772,6 +976,7 @@ impl RuntimeBroker {
             intel_usage: None,
             denial_kind: None,
             attempt_id: None,
+            capability_receipts: Vec::new(),
         })?;
         let _ = self.sync_traffic_index();
         let _ = self.events.send(RuntimeEvent::TrafficCaptured {

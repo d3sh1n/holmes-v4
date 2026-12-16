@@ -733,7 +733,15 @@ pub(crate) async fn run_curator_pass_scoped_with_mode(
         .fs_read("RECON_STATE.md", None, None)
         .ok()
         .filter(|r| !r.starts_with(holmes_kernel::RECON_VIEW_WATERMARK_PREFIX));
-    let curator_system = build_curator_system_prompt();
+    let mut curator_system = build_curator_system_prompt();
+    if broker
+        .store()
+        .read_arc()
+        .ok()
+        .is_some_and(|s| s.is_pure_whitebox())
+    {
+        curator_system.push_str(crate::prompts::CURATOR_WHITEBOX_ADDENDUM);
+    }
     let focus_block = focus_instructions
         .as_deref()
         .filter(|s| !s.trim().is_empty())

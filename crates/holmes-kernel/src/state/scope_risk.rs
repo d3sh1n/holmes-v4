@@ -124,6 +124,14 @@ impl CaseState {
         }) {
             return true;
         }
+        if let Some((repo_id, _)) = crate::projection::parse_repo_target_atom(ft)
+            && self.targets.values().any(|t| match t {
+                TargetSpec::RepoPath { id, .. } => id.eq_ignore_ascii_case(repo_id),
+                _ => false,
+            })
+        {
+            return true;
+        }
         let stripped = ft
             .strip_prefix("domain:")
             .or_else(|| ft.strip_prefix("web:"))
@@ -189,6 +197,17 @@ impl CaseState {
                 .trim_end_matches('/');
             if ft_stripped.eq_ignore_ascii_case(cand_stripped) {
                 return true;
+            }
+            if let (Some((fid, frel)), Some((cid, crel))) = (
+                crate::projection::parse_repo_target_atom(ft),
+                crate::projection::parse_repo_target_atom(cand),
+            ) {
+                if cid.eq_ignore_ascii_case(fid)
+                    && crate::projection::lens::repo_rel_path_within(crel, frel)
+                {
+                    return true;
+                }
+                continue;
             }
             let ft_lc = ft_stripped.to_ascii_lowercase();
             if ft_lc.starts_with("*.") {

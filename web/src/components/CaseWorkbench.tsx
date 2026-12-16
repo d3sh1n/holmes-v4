@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { api, downloadTextFile, subscribeCaseStream } from "../api";
+import {
+  MAX_REPO_ZIP_BYTES,
+  api,
+  downloadTextFile,
+  formatByteSize,
+  subscribeCaseStream,
+} from "../api";
 import { t, type Lang } from "../i18n";
 import {
   formatTargetLabel,
@@ -21,11 +27,15 @@ import {
   type GoalStatus,
   type MissionMode,
   type ProviderConfig,
+  type RepoZipUploadProgress,
   type RiskCoverageResponse,
   type RiskTier,
   type TargetSpec,
   type TokenUsageSnapshot,
   type TrafficSearchResult,
+  type VerificationAssurance,
+  type WhiteboxCaseCoverage,
+  type CodeProofSpan,
 } from "../types";
 import { ArtifactDrawer } from "./ArtifactDrawer";
 import { AttackGraph } from "./AttackGraph";
@@ -59,6 +69,7 @@ import {
   IconSparkles,
   IconSquare,
   IconTerminal,
+  IconUpload,
   IconX,
   Switch,
 } from "./Icons";
@@ -287,6 +298,42 @@ function formatGoalRoleBadge(role?: string): { label: string; cls: string } | nu
   };
 }
 
+function resolveFindingAssurance(f: Finding): VerificationAssurance | null {
+  if (f.status !== "verified" && f.status !== "signed") return null;
+  const verifs = f.verifications || [];
+  for (let i = verifs.length - 1; i >= 0; i -= 1) {
+    if (verifs[i].outcome === "verified") {
+      if (verifs[i].assurance_level) return verifs[i].assurance_level!;
+      break;
+    }
+  }
+  return (f.verification as Record<string, unknown>)?.kind === "static_code_proof"
+    ? "static_verified"
+    : "dynamic_reproduced";
+}
+
+function assuranceBadgeLabel(level: VerificationAssurance): string {
+  switch (level) {
+    case "dynamic_reproduced":
+      return "Dynamic";
+    case "static_verified":
+      return "Static";
+    case "static_conditional":
+      return "Static (Conditional)";
+  }
+}
+
+function assuranceBadgeClass(level: VerificationAssurance): string {
+  switch (level) {
+    case "dynamic_reproduced":
+      return "b-green";
+    case "static_verified":
+      return "";
+    case "static_conditional":
+      return "b-amber";
+  }
+}
+
 export function CaseWorkbench({
   caseId,
   providers,
@@ -330,6 +377,7 @@ export function CaseWorkbench({
   const [streamingText, setStreamingText] = useState<string>("");
   const [activeTool, setActiveTool] = useState<string | null>(null);
   const [showRejectedFindings, setShowRejectedFindings] = useState(false);
+  const [findingSev, setFindingSev] = useState<string>("all");
   const [selectedFindingId, setSelectedFindingId] = useState<string | null>(
     focusFindingId || null
   );
@@ -484,6 +532,17 @@ export function CaseWorkbench({
   const [addOrgAliases, setAddOrgAliases] = useState("");
   const [addOrgIcp, setAddOrgIcp] = useState("");
   const [addWildcardExcl, setAddWildcardExcl] = useState("");
+  const repoZipInputRef = useRef<HTMLInputElement | null>(null);
+  const wsRepoZipInputRef = useRef<HTMLInputElement | null>(null);
+  const repoZipAbortRef = useRef<AbortController | null>(null);
+  const [repoZipUploading, setRepoZipUploading] = useState(false);
+  const [repoZipDragOver, setRepoZipDragOver] = useState(false);
+  const [repoZipBoundOrigin, setRepoZipBoundOrigin] = useState("");
+  const [repoZipPassword, setRepoZipPassword] = useState("");
+  const [repoZipUnwrapRoot, setRepoZipUnwrapRoot] = useState(true);
+  const [wsShowZipUpload, setWsShowZipUpload] = useState(false);
+  const [repoZipProgress, setRepoZipProgress] = useState<RepoZipUploadProgress | null>(null);
+  const [repoZipName, setRepoZipName] = useState("");
   const [goalTitle, setGoalTitle] = useState("");
   const [goalParentId, setGoalParentId] = useState("");
   const [goalPriority, setGoalPriority] = useState(70);
@@ -662,6 +721,115 @@ export function CaseWorkbench({
   );
 
   useEffect(() => {
+    setRepoZipBoundOrigin("");
+    setRepoZipPassword("");
+    setWsShowZipUpload(false);
+    return () => {
+      repoZipAbortRef.current?.abort();
+    };
+  }, [caseId]);
+
+  const handleUploadRepoZip = useCallback(
+    async (file: File) => {
+      if (repoZipUploading) return;
+      if (!file.name.toLowerCase().endsWith(".zip")) {
+        setError(
+          lang === "zh"
+            ? `仅支持 .zip 格式压缩包（当前文件：${file.name}）。`
+            : `Only .zip archives are supported (got: ${file.name}).`
+        );
+        return;
+      }
+      if (file.size <= 0) {
+        setError(lang === "zh" ? `文件 ${file.name} 为空。` : `File ${file.name} is empty.`);
+        return;
+      }
+      if (file.size > MAX_REPO_ZIP_BYTES) {
+        setError(
+          lang === "zh"
+            ? `文件超过 5 GiB 上限（当前 ${formatByteSize(file.size)}）。`
+            : `File exceeds the 5 GiB limit (got ${formatByteSize(file.size)}).`
+        );
+        return;
+      }
+      const trimmedId = addTargetId.trim();
+      if (trimmedId && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(trimmedId)) {
+        setError(
+          lang === "zh"
+            ? "仓库 ID 需为 1–64 位 ASCII 字母、数字、- 或 _，且不能以 - 开头。"
+            : "Repo ID must be 1–64 ASCII letters, digits, '-' or '_', not starting with '-'."
+        );
+        return;
+      }
+      const reqCaseId = caseId;
+      const ctrl = new AbortController();
+      repoZipAbortRef.current = ctrl;
+      setRepoZipUploading(true);
+      setRepoZipName(file.name);
+      setRepoZipProgress({ loaded: 0, total: file.size, percent: 0, phase: "uploading" });
+      try {
+        const res = await api.uploadCaseRepoZip(reqCaseId, {
+          file,
+          id: trimmedId || undefined,
+          bound_web_origin: repoZipBoundOrigin.trim() || undefined,
+          unwrap_single_root: repoZipUnwrapRoot,
+          password: repoZipPassword || undefined,
+          onProgress: (p) => {
+            if (activeCaseRef.current === reqCaseId) setRepoZipProgress(p);
+          },
+          signal: ctrl.signal,
+        });
+        if (activeCaseRef.current !== reqCaseId) return;
+        setAddTargetId("");
+        setAddTargetVal("");
+        setRepoZipPassword("");
+        setWsShowZipUpload(false);
+        const skipNote =
+          res.skipped_symlinks > 0
+            ? lang === "zh"
+              ? `，跳过 ${res.skipped_symlinks} 个符号链接`
+              : `, skipped ${res.skipped_symlinks} symlink(s)`
+            : "";
+        flashNotice(
+          lang === "zh"
+            ? `已上传并挂载 repo:${res.repo_id}（${res.extracted_files} 个文件，${formatByteSize(res.extracted_bytes)}${skipNote}）`
+            : `Uploaded & mounted repo:${res.repo_id} (${res.extracted_files} files, ${formatByteSize(res.extracted_bytes)}${skipNote})`
+        );
+        await refresh();
+      } catch (e) {
+        if (activeCaseRef.current === reqCaseId) {
+          if (e instanceof DOMException && e.name === "AbortError") {
+            flashNotice(lang === "zh" ? "已取消上传" : "Upload cancelled");
+          } else {
+            setError((e as Error).message);
+          }
+        }
+      } finally {
+        if (activeCaseRef.current === reqCaseId) {
+          setRepoZipUploading(false);
+          setRepoZipProgress(null);
+          setRepoZipName("");
+        }
+        repoZipAbortRef.current = null;
+        if (repoZipInputRef.current) {
+          repoZipInputRef.current.value = "";
+        }
+      }
+    },
+    [
+      addTargetId,
+      caseId,
+      flashNotice,
+      lang,
+      refresh,
+      repoZipBoundOrigin,
+      repoZipPassword,
+      repoZipUnwrapRoot,
+      repoZipUploading,
+    ]
+  );
+
+  useEffect(() => {
     if (initialTab) {
       setTabState(initialTab);
     }
@@ -736,6 +904,7 @@ export function CaseWorkbench({
     setWsScope("");
     setWsFiles([]);
     setWsFileQuery("");
+    setFindingSev("all");
     setTraceData(null);
     setTraceLoaded(false);
     setReconText("");
@@ -1029,6 +1198,67 @@ export function CaseWorkbench({
     };
   }, [snap, tokenUsage, traceData]);
 
+  // `v4.6.4`: Pure white-box coverage state & span navigation (strictly above `if (!snap)`).
+  const [wbCoverage, setWbCoverage] = useState<WhiteboxCaseCoverage | null>(null);
+  const isPureWhitebox = useMemo(() => {
+    const targets = Object.values(snap?.state.targets || {});
+    const hasRepo = targets.some((tgt) => tgt.kind === "repo_path");
+    const hasNet = targets.some((tgt) =>
+      tgt.kind === "organization" ||
+      tgt.kind === "domain_wildcard" ||
+      tgt.kind === "web_origin" ||
+      tgt.kind === "host_port" ||
+      tgt.kind === "cidr" ||
+      tgt.kind === "container_lab"
+    );
+    return hasRepo && !hasNet;
+  }, [snap?.state.targets]);
+  const snapRevForWb = snap?.overview.revision ?? -1;
+  useEffect(() => {
+    if (!isPureWhitebox || snapRevForWb < 0) {
+      setWbCoverage(null);
+      return;
+    }
+    const reqCaseId = caseId;
+    let cancelled = false;
+    api
+      .getWhiteboxCoverage(reqCaseId)
+      .then((cov) => {
+        if (!cancelled && activeCaseRef.current === reqCaseId) {
+          setWbCoverage(cov);
+        }
+      })
+      .catch(() => {
+        // Ignore transient fetch errors during mission shutdown.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [caseId, isPureWhitebox, snapRevForWb]);
+  const openCodeSpanInWorkspace = useCallback(
+    async (repoId: string, filePath: string) => {
+      const reqCaseId = caseId;
+      const cleanRepo = repoId.replace(/^repo:/, "").trim();
+      const cleanPath = filePath.replace(/^\/+/, "").trim();
+      if (!cleanRepo || !cleanPath) return;
+      const fullPath = `repo:${cleanRepo}/${cleanPath}`;
+      setWsScope(`repo:${cleanRepo}`);
+      selectTab("workspace");
+      try {
+        const r = await api.readWorkspaceFile(reqCaseId, fullPath);
+        if (activeCaseRef.current !== reqCaseId) return;
+        setWsPreview(r);
+        setWsEditing(false);
+        setWsEditText(r.content);
+      } catch (err) {
+        if (activeCaseRef.current === reqCaseId) {
+          setError((err as Error).message);
+        }
+      }
+    },
+    [caseId, selectTab]
+  );
+
   if (!snap) {
     return (
       <div className="content">
@@ -1110,6 +1340,10 @@ export function CaseWorkbench({
   const activeFindings = allCaseFindings.filter((f) => f.status !== "rejected");
   const rejectedFindings = allCaseFindings.filter((f) => f.status === "rejected");
   const findings = showRejectedFindings ? allCaseFindings : activeFindings;
+  const filteredFindings =
+    findingSev === "all"
+      ? findings
+      : findings.filter((f) => f.severity_candidate === findingSev);
   const repoTargets = Object.entries(snap.state.targets).filter(
     ([, tSpec]) => tSpec.kind === "repo_path"
   );
@@ -3918,8 +4152,108 @@ export function CaseWorkbench({
                         </option>
                       ))}
                     </select>
+                    <button
+                      type="button"
+                      className="btn btn-sm td-nowrap"
+                      onClick={() => setWsShowZipUpload((v) => !v)}
+                    >
+                      <IconUpload size={13} />
+                      {lang === "zh" ? "上传 .zip" : "Upload .zip"}
+                    </button>
                   </div>
                 </h3>
+                {wsShowZipUpload && (
+                  <div
+                    className={`zip-dropzone${repoZipDragOver ? " is-dragover" : ""}${repoZipUploading ? " is-disabled" : ""}`}
+                    style={{ marginTop: 0, marginBottom: 10 }}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      if (!repoZipUploading) setRepoZipDragOver(true);
+                    }}
+                    onDragLeave={() => setRepoZipDragOver(false)}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      setRepoZipDragOver(false);
+                      const f = e.dataTransfer.files?.[0];
+                      if (!repoZipUploading && f) void handleUploadRepoZip(f);
+                    }}
+                  >
+                    <div className="zip-dropzone-row">
+                      <span style={{ fontSize: 12 }}>
+                        {lang === "zh"
+                          ? "拖拽或选择源码 .zip（≤ 5 GiB），自动安全解压并挂载为本 Case 的 repo_path"
+                          : "Drag & drop or choose a source .zip (≤ 5 GiB) to mount as a repo_path target"}
+                      </span>
+                      <div className="row" style={{ gap: 6 }}>
+                        <input
+                          className="input input-compact mono"
+                          type="password"
+                          autoComplete="new-password"
+                          style={{ width: 220 }}
+                          value={repoZipPassword}
+                          disabled={repoZipUploading}
+                          onChange={(e) => setRepoZipPassword(e.target.value)}
+                          placeholder={lang === "zh" ? "解压密码（可选）" : "Password (optional)"}
+                        />
+                        <input
+                          ref={wsRepoZipInputRef}
+                          type="file"
+                          accept=".zip,application/zip"
+                          style={{ display: "none" }}
+                          disabled={repoZipUploading}
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            if (f) void handleUploadRepoZip(f);
+                            e.target.value = "";
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm td-nowrap"
+                          disabled={repoZipUploading}
+                          onClick={() => wsRepoZipInputRef.current?.click()}
+                        >
+                          <IconUpload size={13} />
+                          {repoZipUploading
+                            ? lang === "zh"
+                              ? "处理中…"
+                              : "Working…"
+                            : lang === "zh"
+                              ? "选择文件"
+                              : "Browse"}
+                        </button>
+                      </div>
+                    </div>
+                    {repoZipUploading && repoZipProgress && (
+                      <div>
+                        <div className="zip-dropzone-row">
+                          <span className="mono" style={{ fontSize: 11 }}>
+                            {repoZipProgress.phase === "extracting"
+                              ? lang === "zh"
+                                ? `${repoZipName} 上传完成，正在安全解压并登记目标…`
+                                : `${repoZipName} uploaded — safely extracting & registering…`
+                              : lang === "zh"
+                                ? `上传 ${repoZipName}：${repoZipProgress.percent ?? 0}%（${formatByteSize(repoZipProgress.loaded)} / ${formatByteSize(repoZipProgress.total)}）`
+                                : `Uploading ${repoZipName}: ${repoZipProgress.percent ?? 0}% (${formatByteSize(repoZipProgress.loaded)} / ${formatByteSize(repoZipProgress.total)})`}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => repoZipAbortRef.current?.abort()}
+                          >
+                            {lang === "zh" ? "取消" : "Cancel"}
+                          </button>
+                        </div>
+                        <div className="curator-progress-track">
+                          <div
+                            className="curator-progress-fill"
+                            style={{ width: `${repoZipProgress.percent ?? 100}%` }}
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
                 <div className="ws-split-grid">
                   <div className="ws-file-list">
                     {filteredWsFiles.length === 0 ? (
@@ -4905,6 +5239,87 @@ export function CaseWorkbench({
                   )}
                 </div>
 
+                {isPureWhitebox && wbCoverage && (
+                  <div className="panel">
+                    <h3>
+                      <span>{lang === "zh" ? "白盒代码覆盖进度" : "White-Box Code Coverage"}</span>
+                      <span className="row" style={{ gap: 6 }}>
+                        <span className="badge mono b-green">
+                          Dynamic {wbCoverage.total_verified_dynamic}
+                        </span>
+                        <span className="badge mono">
+                          Static {wbCoverage.total_verified_static}
+                        </span>
+                        {wbCoverage.total_verified_conditional > 0 && (
+                          <span className="badge mono b-amber">
+                            Conditional {wbCoverage.total_verified_conditional}
+                          </span>
+                        )}
+                      </span>
+                    </h3>
+                    {(() => {
+                      const epPct =
+                        wbCoverage.entry_points_total > 0
+                          ? Math.round(
+                              (wbCoverage.entry_points_inspected / wbCoverage.entry_points_total) *
+                                100
+                            )
+                          : 0;
+                      const sinkPct =
+                        wbCoverage.high_risk_sinks_total > 0
+                          ? Math.round(
+                              (wbCoverage.high_risk_sinks_inspected /
+                                wbCoverage.high_risk_sinks_total) *
+                                100
+                            )
+                          : 0;
+                      return (
+                        <div className="col" style={{ gap: 8 }}>
+                          <div className="row" style={{ justifyContent: "space-between", fontSize: 12 }}>
+                            <span className="mono muted">
+                              {lang === "zh" ? "入口文件" : "Entry points"}:{" "}
+                              {wbCoverage.entry_points_inspected}/{wbCoverage.entry_points_total} ({epPct}%)
+                            </span>
+                            <span className="mono muted">
+                              {lang === "zh" ? "高危 Sink" : "High-risk sinks"}:{" "}
+                              {wbCoverage.high_risk_sinks_inspected}/{wbCoverage.high_risk_sinks_total} ({sinkPct}%)
+                            </span>
+                            <span className="mono muted">
+                              {lang === "zh" ? "已审文件" : "Files"}:{" "}
+                              {wbCoverage.inspected_files}/{wbCoverage.indexed_files}
+                            </span>
+                            <span className="mono muted">
+                              {lang === "zh" ? "依赖" : "Deps"}:{" "}
+                              {wbCoverage.dependencies_inspected}/{wbCoverage.dependencies_total}
+                            </span>
+                          </div>
+                          <div className="endpoint-progress-track">
+                            <div className="endpoint-progress-probed" style={{ width: `${epPct}%` }} />
+                          </div>
+                          {wbCoverage.repos.length > 1 && (
+                            <div className="col" style={{ gap: 4, fontSize: 11.5 }}>
+                              {wbCoverage.repos.map((r) => (
+                                <div key={r.repo_id} className="row mono muted" style={{ gap: 10 }}>
+                                  <span>repo:{r.repo_id}</span>
+                                  <span>
+                                    entries {r.entry_points_inspected}/{r.entry_points_total}
+                                  </span>
+                                  <span>
+                                    sinks {r.high_risk_sinks_inspected}/{r.high_risk_sinks_total}
+                                  </span>
+                                  <span>
+                                    files {r.inspected_files}/{r.indexed_files}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+                  </div>
+                )}
+
                 <div className="panel">
                   <h3>
                     <span>{t(lang, "endpointsTitle")}</span>
@@ -4924,7 +5339,14 @@ export function CaseWorkbench({
             {tab === "findings" && (
               <div className="panel">
                 <h3>
-                  <span>{t(lang, "findingsTitle")}</span>
+                  <span>
+                    {t(lang, "findingsTitle")}
+                    {findings.length > 0
+                      ? findingSev === "all"
+                        ? ` (${findings.length})`
+                        : ` (${filteredFindings.length} / ${findings.length})`
+                      : ""}
+                  </span>
                   <div className="row" style={{ gap: 6 }}>
                     {(activeFindings.length > 0 || Boolean(snap.curator_status?.running)) && (
                       <button
@@ -5162,7 +5584,9 @@ export function CaseWorkbench({
                     const navPool =
                       focusedFinding.status === "rejected" && !showRejectedFindings
                         ? allCaseFindings
-                        : findings;
+                        : filteredFindings.some((item) => item.id === focusedFinding.id)
+                          ? filteredFindings
+                          : findings;
                     const curIdx = navPool.findIndex((item) => item.id === focusedFinding.id);
                     const prevF = curIdx > 0 ? navPool[curIdx - 1] : null;
                     const nextF =
@@ -5177,9 +5601,13 @@ export function CaseWorkbench({
                               onClick={() => selectFinding(null)}
                             >
                               <IconArrowLeft size={13} />
-                              {lang === "zh"
-                                ? `查看本案全部漏洞 (${findings.length})`
-                                : `All Case Findings (${findings.length})`}
+                              {findingSev !== "all"
+                                ? lang === "zh"
+                                  ? `返回筛选列表 (${filteredFindings.length} / ${findings.length})`
+                                  : `Filtered Findings (${filteredFindings.length} / ${findings.length})`
+                                : lang === "zh"
+                                  ? `查看本案全部漏洞 (${findings.length})`
+                                  : `All Case Findings (${findings.length})`}
                             </button>
                             <span className="badge mono">{focusedFinding.id}</span>
                             <span className="mono muted" style={{ fontSize: 12 }}>
@@ -5228,6 +5656,15 @@ export function CaseWorkbench({
                               >
                                 {focusedFinding.status.toUpperCase()}
                               </span>
+                              {(() => {
+                                const a = resolveFindingAssurance(focusedFinding);
+                                if (!a) return null;
+                                return (
+                                  <span className={`badge mono ${assuranceBadgeClass(a)}`}>
+                                    {assuranceBadgeLabel(a)}
+                                  </span>
+                                );
+                              })()}
                               <span className="sev-indicator">
                                 <span
                                   className={`sev-dot ${severityDotClass(
@@ -5475,6 +5912,82 @@ export function CaseWorkbench({
                             </div>
                           )}
 
+                          {focusedFinding.verification?.kind === "static_code_proof" && (() => {
+                            const spec = focusedFinding.verification as Record<string, unknown>;
+                            const primaryRepo = String(spec.repo_target_id || "");
+                            const primaryFile = String(spec.file_path || "");
+                            const primaryStart = Number(spec.start_line || 1);
+                            const primaryEnd = Number(spec.end_line || primaryStart);
+                            const spans = Array.isArray(spec.trace_spans)
+                              ? (spec.trace_spans as CodeProofSpan[])
+                              : [];
+                            const preconds = Array.isArray(spec.preconditions)
+                              ? (spec.preconditions as string[])
+                              : [];
+                            return (
+                              <div style={{ marginTop: 12 }}>
+                                <strong style={{ display: "block", marginBottom: 6 }}>
+                                  {lang === "zh"
+                                    ? "跨文件代码证据链 (StaticCodeProof)"
+                                    : "Code Trace (StaticCodeProof)"}
+                                </strong>
+                                <div className="col" style={{ gap: 4, fontSize: 12 }}>
+                                  {primaryRepo && primaryFile && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm mono"
+                                      style={{ justifyContent: "flex-start" }}
+                                      onClick={() =>
+                                        void openCodeSpanInWorkspace(primaryRepo, primaryFile)
+                                      }
+                                    >
+                                      <span className="badge">primary</span>
+                                      <span>
+                                        repo:{primaryRepo}/{primaryFile}:{primaryStart}-{primaryEnd}
+                                      </span>
+                                    </button>
+                                  )}
+                                  {spans.map((sp, idx) => {
+                                    const rid = sp.repo_target_id || primaryRepo;
+                                    return (
+                                      <button
+                                        key={`${sp.file_path}:${sp.start_line}:${idx}`}
+                                        type="button"
+                                        className="btn btn-sm mono"
+                                        style={{ justifyContent: "flex-start" }}
+                                        onClick={() =>
+                                          void openCodeSpanInWorkspace(rid, sp.file_path)
+                                        }
+                                      >
+                                        <span className="badge">{sp.role}</span>
+                                        <span>
+                                          repo:{rid}/{sp.file_path}:{sp.start_line}-{sp.end_line}
+                                        </span>
+                                        {sp.note && (
+                                          <span className="muted" style={{ marginLeft: 6 }}>
+                                            — {sp.note}
+                                          </span>
+                                        )}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                                {preconds.length > 0 && (
+                                  <div className="row" style={{ gap: 6, marginTop: 6, flexWrap: "wrap" }}>
+                                    <span className="muted" style={{ fontSize: 12 }}>
+                                      {lang === "zh" ? "前置条件:" : "Preconditions:"}
+                                    </span>
+                                    {preconds.map((p, i) => (
+                                      <span key={`${p}-${i}`} className="badge mono b-amber">
+                                        {p}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
+
                           <div style={{ marginTop: 12 }}>
                             <strong style={{ display: "block", marginBottom: 6 }}>
                               {lang === "zh"
@@ -5501,7 +6014,17 @@ export function CaseWorkbench({
                                     }`}
                                   >
                                     {v.outcome}
-                                  </span>{" "}
+                                  </span>
+                                  {v.assurance_level && (
+                                    <>
+                                      {" "}
+                                      <span
+                                        className={`badge mono ${assuranceBadgeClass(v.assurance_level)}`}
+                                      >
+                                        {assuranceBadgeLabel(v.assurance_level)}
+                                      </span>
+                                    </>
+                                  )}{" "}
                                   <span className="mono">{v.verifier_id}</span>: {v.summary}
                                   {v.repair_hint && (
                                     <div
@@ -5526,10 +6049,67 @@ export function CaseWorkbench({
                     );
                   }
 
-                  return findings.length === 0 ? (
-                    <div className="empty">{t(lang, "noFindingsYet")}</div>
-                  ) : (
-                    findings.map((f) => (
+                  const sevCounts: Record<string, number> = {
+                    critical: 0,
+                    high: 0,
+                    medium: 0,
+                    low: 0,
+                    info: 0,
+                  };
+                  for (const item of findings) {
+                    const k = (item.severity_candidate || "info").toLowerCase();
+                    if (k in sevCounts) sevCounts[k] += 1;
+                  }
+                  const sevFilterBar = findings.length > 0 && (
+                    <div className="panel-toolbar" role="group" aria-label={t(lang, "colSeverity")}>
+                      <span className="muted" style={{ fontSize: 12, marginRight: 2 }}>
+                        {t(lang, "colSeverity")}:
+                      </span>
+                      {(["all", "critical", "high", "medium", "low", "info"] as const).map((sev) => {
+                        const cnt = sev === "all" ? findings.length : sevCounts[sev] ?? 0;
+                        return (
+                          <button
+                            key={sev}
+                            type="button"
+                            className={`filter-chip ${findingSev === sev ? "active" : ""}`}
+                            onClick={() => setFindingSev(sev)}
+                          >
+                            {sev !== "all" && (
+                              <span className={`sev-dot ${severityDotClass(sev)}`} />
+                            )}
+                            {sev === "all" ? t(lang, "all") : sev}
+                            <span className="mono muted" style={{ fontSize: 11, marginLeft: 4 }}>
+                              {cnt}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  );
+
+                  if (findings.length === 0) {
+                    return <div className="empty">{t(lang, "noFindingsYet")}</div>;
+                  }
+                  return (
+                    <>
+                      {sevFilterBar}
+                      {filteredFindings.length === 0 ? (
+                        <div className="empty">
+                          <div style={{ marginBottom: 8 }}>
+                            {lang === "zh"
+                              ? `当前「${findingSev}」等级下暂无漏洞`
+                              : `No ${findingSev} findings in this view`}
+                          </div>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => setFindingSev("all")}
+                          >
+                            {lang === "zh" ? "显示全部等级" : "Show All Severities"}
+                          </button>
+                        </div>
+                      ) : (
+                        filteredFindings.map((f) => (
                       <div key={f.id} id={`finding-${f.id}`} className="panel panel-elevated">
                         <h3>
                           <span
@@ -5551,6 +6131,15 @@ export function CaseWorkbench({
                             >
                               {f.status.toUpperCase()}
                             </span>
+                            {(() => {
+                              const a = resolveFindingAssurance(f);
+                              if (!a) return null;
+                              return (
+                                <span className={`badge mono ${assuranceBadgeClass(a)}`}>
+                                  {assuranceBadgeLabel(a)}
+                                </span>
+                              );
+                            })()}
                             <span className="sev-indicator">
                               <span
                                 className={`sev-dot ${severityDotClass(f.severity_candidate)}`}
@@ -5708,14 +6297,26 @@ export function CaseWorkbench({
                                   }`}
                                 >
                                   {v.outcome}
-                                </span>{" "}
+                                </span>
+                                {v.assurance_level && (
+                                  <>
+                                    {" "}
+                                    <span
+                                      className={`badge mono ${assuranceBadgeClass(v.assurance_level)}`}
+                                    >
+                                      {assuranceBadgeLabel(v.assurance_level)}
+                                    </span>
+                                  </>
+                                )}{" "}
                                 <span className="mono">{v.verifier_id}</span>: {v.summary}
                               </div>
                             ))}
                           </div>
                         )}
                       </div>
-                    ))
+                        ))
+                      )}
+                    </>
                   );
                 })()}
               </div>
@@ -5995,6 +6596,139 @@ export function CaseWorkbench({
                       />
                     </div>
                   )}
+                  {addTargetKind === "repo_path" && (() => {
+                    const webOrigins = Object.values(snap.state.targets)
+                      .filter(
+                        (spec): spec is Extract<TargetSpec, { kind: "web_origin" }> =>
+                          spec.kind === "web_origin" && Boolean(spec.origin)
+                      )
+                      .map((spec) => spec.origin);
+                    return (
+                      <div
+                        className={`zip-dropzone${repoZipDragOver ? " is-dragover" : ""}${repoZipUploading ? " is-disabled" : ""}`}
+                        onDragOver={(e) => {
+                          e.preventDefault();
+                          if (!repoZipUploading) setRepoZipDragOver(true);
+                        }}
+                        onDragLeave={() => setRepoZipDragOver(false)}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          setRepoZipDragOver(false);
+                          const f = e.dataTransfer.files?.[0];
+                          if (!repoZipUploading && f) void handleUploadRepoZip(f);
+                        }}
+                      >
+                        <input
+                          ref={repoZipInputRef}
+                          type="file"
+                          accept=".zip,application/zip"
+                          style={{ display: "none" }}
+                          disabled={repoZipUploading}
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            if (f) void handleUploadRepoZip(f);
+                          }}
+                        />
+                        <div className="zip-dropzone-row">
+                          <span style={{ fontSize: 12 }}>
+                            {lang === "zh"
+                              ? "或直接上传源码 .zip 压缩包（拖拽或点击选择，≤ 5 GiB，自动解压并注册为 repo_path）"
+                              : "Or upload a source .zip archive directly (drag & drop or browse, ≤ 5 GiB)"}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-sm td-nowrap"
+                            disabled={repoZipUploading}
+                            onClick={() => repoZipInputRef.current?.click()}
+                          >
+                            <IconUpload size={13} />
+                            {repoZipUploading
+                              ? lang === "zh"
+                                ? "处理中…"
+                                : "Working…"
+                              : lang === "zh"
+                                ? "上传 .zip"
+                                : "Upload .zip"}
+                          </button>
+                        </div>
+                        <div className="row" style={{ gap: 12, flexWrap: "wrap", fontSize: 12 }}>
+                          <input
+                            className="input input-compact mono"
+                            type="password"
+                            autoComplete="new-password"
+                            style={{ flex: "0 1 240px" }}
+                            value={repoZipPassword}
+                            disabled={repoZipUploading}
+                            onChange={(e) => setRepoZipPassword(e.target.value)}
+                            placeholder={
+                              lang === "zh"
+                                ? "解压密码（加密 ZIP 必填，可选）"
+                                : "ZIP password (optional)"
+                            }
+                          />
+                          <label className="row" style={{ gap: 6, cursor: "pointer" }}>
+                            <input
+                              type="checkbox"
+                              checked={repoZipUnwrapRoot}
+                              disabled={repoZipUploading}
+                              onChange={(e) => setRepoZipUnwrapRoot(e.target.checked)}
+                            />
+                            <span className="muted">
+                              {lang === "zh" ? "自动剥离顶层单目录" : "Unwrap single top-level folder"}
+                            </span>
+                          </label>
+                          {webOrigins.length > 0 && (
+                            <select
+                              className="select mono"
+                              style={{ flex: "0 1 280px", height: 26, fontSize: 11 }}
+                              value={repoZipBoundOrigin}
+                              disabled={repoZipUploading}
+                              onChange={(e) => setRepoZipBoundOrigin(e.target.value)}
+                            >
+                              <option value="">
+                                {lang === "zh"
+                                  ? "绑定 Web 源站（可选，灰盒映射）"
+                                  : "Bind web origin (optional, grey-box)"}
+                              </option>
+                              {webOrigins.map((origin) => (
+                                <option key={origin} value={origin}>
+                                  {origin}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                        </div>
+                        {repoZipUploading && repoZipProgress && (
+                          <div>
+                            <div className="zip-dropzone-row">
+                              <span className="mono" style={{ fontSize: 11 }}>
+                                {repoZipProgress.phase === "extracting"
+                                  ? lang === "zh"
+                                    ? `${repoZipName} 上传完成，正在安全解压并登记目标…`
+                                    : `${repoZipName} uploaded — safely extracting & registering…`
+                                  : lang === "zh"
+                                    ? `上传 ${repoZipName}：${repoZipProgress.percent ?? 0}%（${formatByteSize(repoZipProgress.loaded)} / ${formatByteSize(repoZipProgress.total)}）`
+                                    : `Uploading ${repoZipName}: ${repoZipProgress.percent ?? 0}% (${formatByteSize(repoZipProgress.loaded)} / ${formatByteSize(repoZipProgress.total)})`}
+                              </span>
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() => repoZipAbortRef.current?.abort()}
+                              >
+                                {lang === "zh" ? "取消" : "Cancel"}
+                              </button>
+                            </div>
+                            <div className="curator-progress-track">
+                              <div
+                                className="curator-progress-fill"
+                                style={{ width: `${repoZipProgress.percent ?? 100}%` }}
+                              />
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {/* Interactive Boundary Risk Policy Editor */}

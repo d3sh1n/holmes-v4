@@ -2647,6 +2647,7 @@ async fn slice_a1_save_auth_profile_guard_64_instance_fallback_signed_dedup_orig
                 outcome: VerificationOutcome::Verified,
                 summary: "ok".into(),
                 repair_hint: None,
+                assurance_level: None,
                 artifact_hashes: [res_me_ok.artifact_hash.clone()].into(),
                 verified_at_ms: 1,
                 max_severity: None,
@@ -3517,6 +3518,7 @@ async fn slice_a2_agent_reactive_micro_curator_repairs_while_worker_inflight_and
                 session_slot: None,
                 follow_redirects: false,
                 auth_role: None,
+                suppress_ambient_headers: std::collections::BTreeSet::new(),
             },
         )
         .await
@@ -3536,6 +3538,7 @@ async fn slice_a2_agent_reactive_micro_curator_repairs_while_worker_inflight_and
                 session_slot: None,
                 follow_redirects: false,
                 auth_role: None,
+                suppress_ambient_headers: std::collections::BTreeSet::new(),
             },
         )
         .await

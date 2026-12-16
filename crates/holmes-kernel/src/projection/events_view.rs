@@ -789,6 +789,33 @@ pub(crate) fn extract_event_record_view(entry: &LedgerEntry) -> EventRecordView 
             None,
             format!("cross-origin trust edge `{edge_id}` upserted"),
         ),
+        Event::FindingChainBound {
+            finding_id,
+            chained_from_finding_ids,
+            yields_capability,
+        } => (
+            finding_id.clone(),
+            None,
+            format!(
+                "finding `{finding_id}` chain metadata bound (parents={}, yields_capability={})",
+                chained_from_finding_ids.len(),
+                yields_capability.is_some()
+            ),
+        ),
+        Event::OriginTransportProfileUpserted { profile } => (
+            profile.origin.clone(),
+            Some(profile.origin.clone()),
+            format!(
+                "origin transport profile upserted for `{}` ({} default headers)",
+                profile.origin,
+                profile.default_headers.len()
+            ),
+        ),
+        Event::OriginPerimeterStateUpdated { origin, state } => (
+            origin.clone(),
+            Some(origin.clone()),
+            format!("origin `{origin}` perimeter posture -> {state:?}"),
+        ),
         Event::Unknown => (
             String::new(),
             None,

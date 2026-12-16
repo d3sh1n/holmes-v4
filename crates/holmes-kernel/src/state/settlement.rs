@@ -1301,6 +1301,39 @@ impl CaseState {
             false
         };
 
+        let target_orig_opt: Option<String> = sk_parsed.as_ref().map(|(o, _)| o.clone());
+        let latest_bypass_or_transport_rev: u64 = target_orig_opt
+            .as_ref()
+            .map(|orig| {
+                let otp_rev = self
+                    .origin_transport_profiles
+                    .get(orig)
+                    .map(|p| p.updated_at_revision)
+                    .unwrap_or(0);
+                let prim_rev = self
+                    .primitives
+                    .values()
+                    .filter(|p| {
+                        p.verified
+                            && !p.invalidated
+                            && normalize_web_origin_url(&p.target).as_deref()
+                                == Some(orig.as_str())
+                            && self.capability_contracts.get(&p.id).is_some_and(|cc| {
+                                cc.verified
+                                    && matches!(
+                                        cc.family,
+                                        crate::capability::CapabilityFamily::ClientIdentityOrFilterBypass
+                                            | crate::capability::CapabilityFamily::PathNormalizationBypass
+                                    )
+                            })
+                    })
+                    .map(|p| p.recorded_at_revision)
+                    .max()
+                    .unwrap_or(0);
+                otp_rev.max(prim_rev)
+            })
+            .unwrap_or(0);
+
         let mut count = 0u32;
         for intent in self.intents.values() {
             if !matches!(
@@ -1319,6 +1352,40 @@ impl CaseState {
             };
             if blocker.is_transient() {
                 continue;
+            }
+            // VC2/VC3: Pre-breakthrough Opaque walls settled before a verified bypass primitive or
+            // OriginTransportProfile was recorded, OR caused by perimeter/IP rate-gate blocks, do not
+            // permanently burn the surface retry quota!
+            if latest_bypass_or_transport_rev > 0
+                && intent.updated_at_revision < latest_bypass_or_transport_rev
+            {
+                continue;
+            }
+            if !raw_hashes.is_empty() {
+                let matching_obs: Vec<EndpointObservation> = raw_hashes
+                    .iter()
+                    .filter_map(|h| self.resolve_observation_by_artifact(h))
+                    .filter(&obs_matches)
+                    .collect();
+                if !matching_obs.is_empty()
+                    && matching_obs.iter().all(|obs| {
+                        matches!(obs.status, Some(403 | 429))
+                            && (self
+                                .origin_perimeter_states
+                                .get(&obs.origin)
+                                .is_some_and(|s| {
+                                    s.is_blocked_or_diagnosing() || s.is_hard_blocked()
+                                })
+                                || self.surface_block_records.values().any(|r| {
+                                    r.origin == obs.origin
+                                        && r.path_template == obs.path_template
+                                        && r.gate_kind
+                                            == crate::model::SurfaceGateKind::IpOrRateGate
+                                }))
+                    })
+                {
+                    continue;
+                }
             }
             let matched = if !raw_hashes.is_empty() {
                 raw_hashes

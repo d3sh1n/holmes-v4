@@ -358,8 +358,113 @@ impl ToolExecutor {
                     .as_ref()
                     .map(|e| e.affinity.clone())
                     .unwrap_or(IntentAffinity::Stateless);
-                let resolved_target = opt_str(&args, "target")
+                let mut resolved_target = opt_str(&args, "target")
                     .or_else(|| existing.as_ref().and_then(|e| e.target.clone()));
+                let mut normalized_target_from: Option<String> = None;
+                if let Some(ref st) = cur_state_opt
+                    && st.is_pure_whitebox()
+                    && status == IntentStatus::Open
+                    && ctx.actor != ActorRole::Operator
+                    && let Some(raw_t) = resolved_target.clone()
+                {
+                    let t_trim = raw_t.trim();
+                    let t_lc = t_trim.to_ascii_lowercase();
+                    let has_placeholder = (t_lc.starts_with("http://")
+                        || t_lc.starts_with("https://"))
+                        && (t_trim.contains('<')
+                            || t_trim.contains('>')
+                            || t_lc.contains("replace-deployed-host")
+                            || t_lc.contains("unbound-origin")
+                            || t_lc.contains("cms-host"));
+                    if has_placeholder
+                        || t_lc.starts_with("http://")
+                        || t_lc.starts_with("https://")
+                    {
+                        return Err(format!(
+                            "PureWhitebox `upsert_intent` rejected network/placeholder target '{t_trim}'. Anchor every intent to an authorized `repo:<repo_id>[/rel_path]` (or `binary:<id>`) target."
+                        ));
+                    }
+                    let atoms = holmes_kernel::projection::split_target_spec_atoms(t_trim);
+                    let has_repo_atom = atoms
+                        .iter()
+                        .any(|a| a.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("repo:")));
+                    if has_repo_atom {
+                        let mut cleaned_repos: Vec<String> = Vec::new();
+                        for atom in atoms {
+                            if !atom
+                                .get(..5)
+                                .is_some_and(|p| p.eq_ignore_ascii_case("repo:"))
+                            {
+                                continue;
+                            }
+                            let Some((rid, rel)) =
+                                holmes_kernel::projection::parse_repo_target_atom(atom)
+                            else {
+                                let valid: Vec<String> = st
+                                    .targets
+                                    .keys()
+                                    .filter(|k| k.starts_with("repo:"))
+                                    .cloned()
+                                    .collect();
+                                return Err(format!(
+                                    "PureWhitebox `upsert_intent` rejected invalid repository target '{t_trim}'. Authorized repo targets: [{}].",
+                                    valid.join(", ")
+                                ));
+                            };
+                            let repo_key = format!("repo:{rid}");
+                            if !st.targets.contains_key(&repo_key) {
+                                let valid: Vec<String> = st
+                                    .targets
+                                    .keys()
+                                    .filter(|k| k.starts_with("repo:"))
+                                    .cloned()
+                                    .collect();
+                                return Err(format!(
+                                    "PureWhitebox `upsert_intent` rejected unknown repository target '{t_trim}'. Authorized repo targets: [{}].",
+                                    valid.join(", ")
+                                ));
+                            }
+                            let clean_rel = rel
+                                .split_once('{')
+                                .map(|(before, _)| before.trim_end_matches('/'))
+                                .unwrap_or(rel);
+                            let canonical = if clean_rel.is_empty() {
+                                repo_key
+                            } else {
+                                format!("{repo_key}/{clean_rel}")
+                            };
+                            if !cleaned_repos.contains(&canonical) {
+                                cleaned_repos.push(canonical);
+                            }
+                        }
+                        if !cleaned_repos.is_empty() {
+                            let joined = cleaned_repos.join(", ");
+                            if joined != t_trim {
+                                normalized_target_from = Some(t_trim.to_string());
+                                resolved_target = Some(joined);
+                            }
+                        }
+                    } else if !t_trim.is_empty()
+                        && t_trim != "*"
+                        && !t_lc.starts_with("binary:")
+                        && !t_lc.starts_with("container:")
+                    {
+                        let valid: Vec<String> = st
+                            .targets
+                            .keys()
+                            .filter(|k| {
+                                k.starts_with("repo:")
+                                    || k.starts_with("binary:")
+                                    || k.starts_with("container:")
+                            })
+                            .cloned()
+                            .collect();
+                        return Err(format!(
+                            "PureWhitebox `upsert_intent` rejected unanchored target '{t_trim}'. Anchor every intent to an authorized `repo:<repo_id>[/rel_path]` (or `binary:<id>`) target: [{}].",
+                            valid.join(", ")
+                        ));
+                    }
+                }
                 let resolved_source_primitive_ids = if args.get("source_primitive_ids").is_some() {
                     opt_str_set(&args, "source_primitive_ids")
                 } else {
@@ -422,6 +527,17 @@ impl ToolExecutor {
                             detect_retest_promote_churn_intent(&intent_id, &title, &description)
                     {
                         return Err(reason);
+                    }
+                    if ctx.actor == ActorRole::Strategist
+                        && existing.is_none()
+                        && matches!(
+                            kind,
+                            IntentKind::DeepDive | IntentKind::DeepStrike | IntentKind::Chain
+                        )
+                        && let Some(sizing_err) =
+                            detect_omnibus_exploitation_intent(&title, &description)
+                    {
+                        return Err(sizing_err);
                     }
                     if ctx.actor == ActorRole::Strategist
                         && existing.is_none()
@@ -616,50 +732,77 @@ impl ToolExecutor {
                         }
                     }
                     if let Some(ref st) = cur_state_opt {
-                        for surf_key in candidate_surface_keys_for_intent(
-                            st,
-                            resolved_target.as_deref(),
-                            &title,
-                        ) {
-                            if st.opaque_pivot_count_for_surface(&surf_key)
-                                >= tuning.max_opaque_pivots_per_surface
-                            {
-                                let now = holmes_kernel::unix_millis();
-                                let def_id =
-                                    format!("def-opaque-{}", sanitize_slug_id(&surf_key, "surf"));
-                                let deferral = holmes_kernel::DeferredDirection {
-                                    id: def_id,
-                                    workstream: clip_utf8_bytes(
-                                        &format!("Opaque surface retry cap on {surf_key}"),
-                                        240,
-                                    ),
-                                    kind: holmes_kernel::DeferralKind::Deferred,
-                                    reason: clip_utf8_bytes(
-                                        &format!(
-                                            "Surface '{surf_key}' reached max_opaque_pivots_per_surface ({}); external prerequisite or operator guidance needed before spawning another retry.",
-                                            tuning.max_opaque_pivots_per_surface
+                        let mounts_verified_bypass =
+                            resolved_source_primitive_ids.iter().any(|pid| {
+                                st.primitives
+                                    .get(pid)
+                                    .is_some_and(|p| p.verified && !p.invalidated)
+                            });
+                        if !mounts_verified_bypass {
+                            for surf_key in candidate_surface_keys_for_intent(
+                                st,
+                                resolved_target.as_deref(),
+                                &title,
+                            ) {
+                                if st.opaque_pivot_count_for_surface(&surf_key)
+                                    >= tuning.max_opaque_pivots_per_surface
+                                {
+                                    let now = holmes_kernel::unix_millis();
+                                    let def_id = format!(
+                                        "def-opaque-{}",
+                                        sanitize_slug_id(&surf_key, "surf")
+                                    );
+                                    let deferral = holmes_kernel::DeferredDirection {
+                                        id: def_id,
+                                        workstream: clip_utf8_bytes(
+                                            &format!("Opaque surface retry cap on {surf_key}"),
+                                            240,
                                         ),
-                                        480,
-                                    ),
-                                    affected_scope: clip_utf8_bytes(&surf_key, 480),
-                                    related_intent_ids: vec![intent_id.clone()],
-                                    actor: ActorRole::Runtime,
-                                    created_at_ms: now,
-                                    updated_at_ms: now,
-                                    resolved: false,
-                                };
-                                let _ = store.record_deferred_direction(
-                                    ActorRole::Runtime,
-                                    "convergence-guard",
-                                    deferral,
-                                );
-                                return Err(format!(
-                                    "surface '{surf_key}' reached max_opaque_pivots_per_surface ({}); recorded DeferredDirection instead of spawning a 3rd blind retry intent",
-                                    tuning.max_opaque_pivots_per_surface
-                                ));
+                                        kind: holmes_kernel::DeferralKind::Deferred,
+                                        reason: clip_utf8_bytes(
+                                            &format!(
+                                                "Surface '{surf_key}' reached max_opaque_pivots_per_surface ({}); external prerequisite or operator guidance needed before spawning another retry.",
+                                                tuning.max_opaque_pivots_per_surface
+                                            ),
+                                            480,
+                                        ),
+                                        affected_scope: clip_utf8_bytes(&surf_key, 480),
+                                        related_intent_ids: vec![intent_id.clone()],
+                                        actor: ActorRole::Runtime,
+                                        created_at_ms: now,
+                                        updated_at_ms: now,
+                                        resolved: false,
+                                    };
+                                    let _ = store.record_deferred_direction(
+                                        ActorRole::Runtime,
+                                        "convergence-guard",
+                                        deferral,
+                                    );
+                                    return Err(format!(
+                                        "surface '{surf_key}' reached max_opaque_pivots_per_surface ({}); recorded DeferredDirection instead of spawning a 3rd blind retry intent",
+                                        tuning.max_opaque_pivots_per_surface
+                                    ));
+                                }
                             }
                         }
                     }
+                }
+                if let Some(ref ex) = existing
+                    && let Some(ref st) = cur_state_opt
+                    && matches!(ctx.actor, ActorRole::Strategist | ActorRole::Lead)
+                    && matches!(
+                        status,
+                        IntentStatus::Pruned
+                            | IntentStatus::HoldDeferred
+                            | IntentStatus::Parked
+                            | IntentStatus::Merged
+                    )
+                    && st.is_protected_active_perimeter_rescue_intent(ex)
+                {
+                    return Err(format!(
+                        "Perimeter Sovereignty Guard: {:?} cannot transition active PerimeterCircuitBreaker intent '{}' to {:?} while its target Origin remains Blocked/Diagnosing",
+                        ctx.actor, ex.id, status
+                    ));
                 }
                 if let Some(ref ex) = existing
                     && ex.status == IntentStatus::Claimed
@@ -840,13 +983,25 @@ impl ToolExecutor {
                             .map(|e| e.depends_on_intent_ids.clone())
                             .unwrap_or_default()
                     },
-                    required_capabilities: if args.get("required_capabilities").is_some() {
-                        opt_str_set(&args, "required_capabilities")
-                    } else {
-                        existing
-                            .as_ref()
-                            .map(|e| e.required_capabilities.clone())
-                            .unwrap_or_default()
+                    required_capabilities: {
+                        let mut caps = if args.get("required_capabilities").is_some() {
+                            opt_str_set(&args, "required_capabilities")
+                        } else {
+                            existing
+                                .as_ref()
+                                .map(|e| e.required_capabilities.clone())
+                                .unwrap_or_default()
+                        };
+                        if ctx.actor != ActorRole::Operator
+                            && cur_state_opt
+                                .as_ref()
+                                .is_some_and(|st| st.has_repo_target())
+                        {
+                            caps.retain(|cap| {
+                                !holmes_kernel::CaseState::is_builtin_whitebox_capability(cap)
+                            });
+                        }
+                        caps
                     },
                     source_primitive_ids: resolved_source_primitive_ids,
                     fills_gap_ids: if args.get("fills_gap_ids").is_some() {
@@ -945,6 +1100,11 @@ impl ToolExecutor {
                         .and_then(|v| serde_json::from_value(v.clone()).ok())
                         .or_else(|| existing.as_ref().map(|e| e.prerequisites.clone()))
                         .unwrap_or_default(),
+                    expected_yields: args
+                        .get("expected_yields")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .or_else(|| existing.as_ref().map(|e| e.expected_yields.clone()))
+                        .unwrap_or_default(),
                     active_attempt_id: None,
                 };
                 if let Some(ref st) = cur_state_opt {
@@ -982,6 +1142,24 @@ impl ToolExecutor {
                 }
                 if let Some(h) = spilled_brief_hash {
                     out_obj["spilled_brief_artifact_hash"] = Value::String(h);
+                }
+                if let Some(orig_t) = normalized_target_from {
+                    out_obj["normalized_target_from"] = Value::String(orig_t);
+                    out_obj["target"] = json!(intent.target);
+                }
+                if ctx.actor != ActorRole::Operator
+                    && cur_state_opt
+                        .as_ref()
+                        .is_some_and(|st| st.has_repo_target())
+                    && args.get("required_capabilities").is_some()
+                {
+                    let stripped: Vec<String> = opt_str_set(&args, "required_capabilities")
+                        .into_iter()
+                        .filter(|cap| holmes_kernel::CaseState::is_builtin_whitebox_capability(cap))
+                        .collect();
+                    if !stripped.is_empty() {
+                        out_obj["stripped_builtin_capabilities"] = json!(stripped);
+                    }
                 }
                 Ok((out_obj, None))
             }
@@ -1026,6 +1204,21 @@ impl ToolExecutor {
                     );
                 }
                 let mut status = explicit_status.unwrap_or(ex.status);
+                if matches!(ctx.actor, ActorRole::Strategist | ActorRole::Lead)
+                    && matches!(
+                        status,
+                        IntentStatus::Pruned
+                            | IntentStatus::HoldDeferred
+                            | IntentStatus::Parked
+                            | IntentStatus::Merged
+                    )
+                    && cur_state.is_protected_active_perimeter_rescue_intent(&ex)
+                {
+                    return Err(format!(
+                        "Perimeter Sovereignty Guard: {:?} cannot transition active PerimeterCircuitBreaker intent '{}' to {:?} while its target Origin remains Blocked/Diagnosing",
+                        ctx.actor, ex.id, status
+                    ));
+                }
                 if matches!(
                     ex.status,
                     IntentStatus::Completed | IntentStatus::Pruned | IntentStatus::Merged
@@ -1760,4 +1953,75 @@ fn link_anomaly_leads_for_upserted_intent(
         }
     }
     linked_ids
+}
+
+/// Rejects overly coarse "omnibus" Strategist exploitation intents (`>= 4` distinct `/api/<module>`
+/// resource collections or `>= 4` slash/comma-listed collection nouns in `title`) so Workers do not
+/// exhaust their turn budget on read-list checks before reaching write-body mass-assignment / mutations (`VC4.1`).
+pub(crate) fn detect_omnibus_exploitation_intent(title: &str, description: &str) -> Option<String> {
+    const IGNORED_META_MODULES: &[&str] = &[
+        "auth",
+        "login",
+        "signin",
+        "signup",
+        "register",
+        "refresh",
+        "logout",
+        "config",
+        "health",
+        "status",
+        "ping",
+        "user",
+        "me",
+        "endpoints",
+        "v1",
+        "v2",
+        "v3",
+    ];
+    let combined = format!("{title} {description}").to_ascii_lowercase();
+    let mut distinct_modules = BTreeSet::new();
+    let mut rest = combined.as_str();
+    while let Some(pos) = rest.find("/api/") {
+        let after = &rest[pos + 5..];
+        let mut segs = after.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+        if let Some(first) = segs.next().filter(|s| !s.is_empty()) {
+            let candidate = if matches!(first, "v1" | "v2" | "v3") {
+                segs.next().unwrap_or("")
+            } else {
+                first
+            };
+            if candidate.len() >= 3 && !IGNORED_META_MODULES.contains(&candidate) {
+                distinct_modules.insert(candidate.to_string());
+            }
+        }
+        rest = after;
+    }
+    if distinct_modules.len() >= 4 {
+        return Some(format!(
+            "Intent sizing guard: exploitation intent bundles {} distinct API resource modules ({:?}) into one turn budget. Split into focused intents covering <= 2 resource modules each, and separate Read/Delete Object IDOR (`GET`/`DELETE /:id`) from Write-Body Ownership / Mass-Assignment (`POST`/`PUT`/`PATCH` body `user`/`userId`/`owner`/`orgId`/`role` injection).",
+            distinct_modules.len(),
+            distinct_modules
+        ));
+    }
+
+    // Also check `title` for `A/B/C/D/E` or `A、B、C、D、E` collection lists (`>= 4` list separators
+    // outside `http(s)://...` URLs and `/path/subpath` tokens).
+    let stripped_tokens: Vec<&str> = title
+        .split_whitespace()
+        .filter(|tok| {
+            let t =
+                tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '`' | '"' | '\''));
+            !t.starts_with("http://") && !t.starts_with("https://") && !t.starts_with('/')
+        })
+        .collect();
+    let non_url_title = stripped_tokens.join(" ");
+    let slash_seps = non_url_title.chars().filter(|c| *c == '/').count();
+    let cjk_list_seps = non_url_title.chars().filter(|c| *c == '、').count();
+    if slash_seps >= 4 || cjk_list_seps >= 4 {
+        return Some(
+            "Intent sizing guard: exploitation intent title packs >= 5 slash/list-separated targets into a single worker turn budget. Split into focused intents covering <= 2 resource modules each, and separate Read/Delete Object IDOR from Write-Body Ownership / Mass-Assignment (`POST`/`PUT`/`PATCH` body `user`/`userId`/`owner`/`orgId`/`role` injection)."
+                .into(),
+        );
+    }
+    None
 }

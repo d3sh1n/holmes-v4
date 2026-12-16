@@ -41,6 +41,8 @@ pub mod store;
 pub mod wire_plan;
 pub mod workflow_state;
 
+pub use state::backward_subgoals::BackwardMissingSubgoal;
+
 #[cfg(test)]
 mod tests;
 
@@ -50,8 +52,14 @@ pub use attempt::{
 };
 pub use cache::{RevisionCallback, RevisionSubscription};
 pub use capability::{
-    CapabilityContract, CapabilityFamily, CapabilityMaterialRef, CapabilityPredicate,
-    CrossOriginTrustEdge, LegacyTokenCompatibilityContract, PrerequisiteSet, TargetScope,
+    BypassLayer, BypassProofSpec, CapabilityConsumptionReceipt, CapabilityContract,
+    CapabilityFamily, CapabilityMaterialRef, CapabilityPredicate, CapabilityProofKind,
+    CapabilityVerificationStage, CapabilityYieldSpec, CompositionConflict, ConsumptionOutcome,
+    CrossOriginTrustEdge, FindingCapabilityYield, LegacyTokenCompatibilityContract,
+    PathRewriteMode, PrerequisiteSet, TargetScope, WireTransformMaterial, WireTransformOp,
+    check_primitive_composition_compatibility, compute_capability_context_fingerprint,
+    compute_wire_transform_hash, contains_reserved_or_private_ip_literal, extract_scope_origins,
+    is_client_ip_header_name, is_routing_or_override_header_name,
     origin_authorized_by_case_targets, validate_trust_edge_within_case_scope,
 };
 pub use cognition::{
@@ -104,25 +112,28 @@ pub use mind_palace::{
 };
 pub use model::{
     ActorRole, ApprovalDecision, ApprovalRequest, ApprovalStatus, ArtifactMeta, AssetConfidence,
-    AssetPromotionStatus, BoundaryPolicy, COMPLETION_GATE_SETTLED_NOTE_ID,
-    CRITIC_INCONCLUSIVE_NOTE_ID, CalibrationSource, CaseExecutionPhase, CaseOperationalState,
-    ChatMessage, ChatRole, CrystallizedTool, DeferralKind, DeferredDirection, DenialKind, DenyRule,
-    DiscoveredAsset, DomainFixture, DomainFixtureBag, EndpointCoverageNode, EndpointMethodCoverage,
+    AssetPromotionStatus, BoundaryPolicy, CHAIN_PREREQ_STEP_ID_PREFIX,
+    COMPLETION_GATE_SETTLED_NOTE_ID, CRITIC_INCONCLUSIVE_NOTE_ID, CalibrationSource,
+    CaseExecutionPhase, CaseOperationalState, ChatMessage, ChatRole, CodeProofSpan, CodeSpanRole,
+    CrystallizedTool, DeferralKind, DeferredDirection, DenialKind, DenyRule, DiscoveredAsset,
+    DomainFixture, DomainFixtureBag, EndpointCoverageNode, EndpointMethodCoverage,
     EndpointObservation, EndpointRoleOutcome, EndpointSignal, EndpointVectorCoverage,
     EnvelopeVerdict, ErrorOracleClassification, ErrorOracleTier, ExecutionRecord, ExecutionStatus,
     Finding, FindingClaimKind, FindingClass, FindingCurationPatch, FindingGranularity,
     FindingInstance, FindingSignoff, FindingStatus, FiveDimOperationKey, HttpRaceMode,
-    HttpSequenceStep, ImportedTrafficSummary, InstanceVerificationStatus,
+    HttpSequenceStep, ImportedTrafficSummary, InstanceVerificationStatus, IpHeaderRotationMode,
     MAX_ACTIVE_FIXTURES_PER_ENTITY_ROLE, MAX_ENDPOINT_NODES, MAX_ENDPOINT_OBSERVATIONS_PER_EVENT,
     MAX_FINDING_INSTANCES, MAX_IMPORTED_TRAFFIC_ENTRIES, MAX_INSTANCE_ARTIFACTS,
     MAX_OPERATION_VECTORS_PER_METHOD, MAX_RISK_COVERAGE_ENTRIES, MAX_ROOT_CAUSE_KEY_BYTES,
-    MissionMode, OPERATION_VECTOR_OVERFLOW_KEY, OobCanaryRecord, OobDaemonCapability,
-    OobHitSummary, OperationExtractorRule, OperationPenetrationRecord, OriginEnvelopeCalibration,
-    OriginFaultSignature, OriginProtocolExtractors, OuterGateEquivalenceClass,
-    PARTIAL_COMPLETION_GATE_NOTE_ID, PendingChatHold, PenetrationDepth, RequiredAxis,
-    ResolvedObjectIdSlot, RiskActionClass, RiskCoverageEntry, RiskCoverageOutcome, RiskTier,
-    SandboxMode, SeverityCandidate, TargetSpec, UpstreamProxyAuthMode, UpstreamProxyConfig,
-    VerificationOutcome, VerificationReceipt, VerificationSpec, WebIntelPolicy, WebIntelUsage,
+    MAX_STATIC_CODE_PRECONDITIONS, MAX_STATIC_CODE_PROOF_SPANS, MissionMode, MultipartPartSpec,
+    OPERATION_VECTOR_OVERFLOW_KEY, OobCanaryRecord, OobDaemonCapability, OobHitSummary,
+    OperationExtractorRule, OperationPenetrationRecord, OriginEnvelopeCalibration,
+    OriginFaultSignature, OriginPerimeterState, OriginProtocolExtractors, OriginTransportProfile,
+    OuterGateEquivalenceClass, PARTIAL_COMPLETION_GATE_NOTE_ID, PendingChatHold, PenetrationDepth,
+    RequiredAxis, ResolvedObjectIdSlot, RiskActionClass, RiskCoverageEntry, RiskCoverageOutcome,
+    RiskTier, SandboxMode, SeverityCandidate, SurfaceBlockRecord, SurfaceGateKind, TargetSpec,
+    UpstreamProxyAuthMode, UpstreamProxyConfig, VerificationAssurance, VerificationOutcome,
+    VerificationReceipt, VerificationSpec, WebIntelPolicy, WebIntelUsage,
     can_auto_append_to_primary, can_auto_append_to_primary_in_state, canonical_origin_dedup_key,
     classify_error_oracle, compute_request_shape_hash, default_intel_fetch_allowed_hosts,
     default_osint_allowed_hosts, derive_physical_required_axes, derive_required_axes,
@@ -162,7 +173,9 @@ pub use redact::{
     redact_inline_credentials_in_text, redact_secrets_in_text, redact_with_extra_secrets,
     scrub_extra_secrets, scrub_extra_secrets_in_value,
 };
-pub use state::{CaseState, clamp_campaign_role_intent_priority, is_session_mutating_intent};
+pub use state::{
+    CaseDomainProfile, CaseState, clamp_campaign_role_intent_priority, is_session_mutating_intent,
+};
 pub use store::CaseStore;
 pub use wire_plan::{
     AttemptWireReceipt, DifferentialExperiment, DifferentialExperimentRecord, ExperimentVerdict,

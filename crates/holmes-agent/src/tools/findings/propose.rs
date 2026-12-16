@@ -567,7 +567,180 @@ impl ToolExecutor {
                 return Err(mismatch_msg);
             }
         }
-        let verification = derived_verification.unwrap_or_else(|| dedup_only_probe(&target_raw));
+        let mut explicit_primitive_ids = opt_str_set(&args, "primitive_ids");
+        let mut chained_from_finding_ids = opt_str_set(&args, "chained_from_finding_ids");
+        let yields_capability: Option<holmes_kernel::FindingCapabilityYield> =
+            match args.get("yields_capability").cloned() {
+                Some(v) if !v.is_null() => {
+                    let parsed: holmes_kernel::FindingCapabilityYield =
+                        serde_json::from_value(v)
+                            .map_err(|e| format!("invalid yields_capability: {e}"))?;
+                    parsed
+                        .validate()
+                        .map_err(|e| format!("invalid yields_capability: {e}"))?;
+                    Some(parsed)
+                }
+                _ => None,
+            };
+
+        // VC1/VC2: Collect active verified `source_primitive_ids` from the claiming Intent (plus
+        // explicit `primitive_ids`), automatically recording `chained_from_finding_ids` and
+        // compiling upstream `WireTransform`s into a self-contained `VerificationSpec`!
+        let mut active_chain_prims: Vec<String> = Vec::new();
+        if let Some(iid) = ctx.active_intent_id.as_deref()
+            && let Some(intent) = cur_state.intents.get(iid)
+        {
+            for pid in &intent.source_primitive_ids {
+                if !active_chain_prims.contains(pid) {
+                    active_chain_prims.push(pid.clone());
+                }
+                explicit_primitive_ids.insert(pid.clone());
+            }
+        }
+        for pid in &explicit_primitive_ids {
+            if !active_chain_prims.contains(pid) {
+                active_chain_prims.push(pid.clone());
+            }
+        }
+        // `v4.6.3` `BP4`: when proposing a downstream finding on a surface gated by `IpOrRateGate`
+        // while an active verified `AmbientPerimeter` bypass primitive `P` exists, auto-link `P`
+        // so `chained_from` and the standalone `VerificationSpec` preserve full `AND-2` provenance.
+        let is_self_ip_bypass = opt_str(&args, "cwe")
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case("CWE-290"))
+            || finding_title
+                .to_ascii_lowercase()
+                .contains("client-ip perimeter");
+        if !is_self_ip_bypass
+            && active_chain_prims.len() < 2
+            && let Some(probe_url) = derived_verification
+                .as_ref()
+                .and_then(|v| v.primary_http_url_sanitized())
+                .or_else(|| Some(target_raw.clone()))
+            && let Some(norm_orig) = holmes_kernel::normalize_web_origin_url(&probe_url)
+            && let Some(amb_pid) = cur_state
+                .has_active_ambient_perimeter_bypass(&norm_orig, holmes_kernel::unix_millis())
+            && !active_chain_prims.contains(&amb_pid)
+        {
+            let probe_path_tpl = url::Url::parse(&probe_url)
+                .ok()
+                .map(|u| holmes_kernel::endpoint_path_template(u.path()));
+            let on_ip_gated_surface = cur_state.surface_block_records.values().any(|rec| {
+                rec.origin.eq_ignore_ascii_case(&norm_orig)
+                    && rec.gate_kind == holmes_kernel::SurfaceGateKind::IpOrRateGate
+                    && probe_path_tpl
+                        .as_deref()
+                        .is_none_or(|tp| rec.path_template == tp || rec.path_template == "/")
+            });
+            let not_self_origin = cur_state
+                .capability_contracts
+                .get(&amb_pid)
+                .and_then(|cc| cc.attributes.get("source_finding_id"))
+                .is_none_or(|sf| sf != &finding_id);
+            if on_ip_gated_surface && not_self_origin {
+                active_chain_prims.push(amb_pid.clone());
+                explicit_primitive_ids.insert(amb_pid);
+            }
+        }
+
+        let mut derived_verification = derived_verification;
+        let caller_supplied_explicit_prims = args
+            .get("primitive_ids")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        let consumer_method_hint: String = match &derived_verification {
+            Some(VerificationSpec::HttpReplay { method, .. }) => method.clone(),
+            Some(VerificationSpec::HttpSequence { steps }) => steps
+                .last()
+                .map(|s| s.method.clone())
+                .unwrap_or_else(|| "GET".to_string()),
+            _ => "GET".to_string(),
+        };
+        let consumer_url_hint = derived_verification
+            .as_ref()
+            .and_then(|v| v.primary_http_url_sanitized())
+            .unwrap_or_else(|| target_raw.clone());
+
+        let candidate_comp_prims: Vec<String> = active_chain_prims
+            .iter()
+            .filter(|pid| {
+                let Some(cc) = cur_state.capability_contracts.get(*pid) else {
+                    return false;
+                };
+                if cc.attributes.get("source_finding_id") == Some(&finding_id) {
+                    return false;
+                }
+                matches!(
+                    cc.material_ref,
+                    Some(holmes_kernel::CapabilityMaterialRef::WireTransform { .. })
+                ) || cc.attributes.contains_key("source_finding_id")
+                    || cc.attributes.get("fixture_ownership").map(String::as_str)
+                        == Some("foreign_read_only")
+                    || caller_supplied_explicit_prims
+            })
+            .cloned()
+            .collect();
+
+        if !candidate_comp_prims.is_empty() {
+            match holmes_kernel::check_primitive_composition_compatibility(
+                &candidate_comp_prims,
+                &cur_state.primitives,
+                &cur_state.capability_contracts,
+                &cur_state.targets,
+                &cur_state.cross_origin_trust_edges,
+                &consumer_url_hint,
+                &consumer_method_hint,
+                cur_state.credential_epoch,
+                holmes_kernel::unix_millis(),
+            ) {
+                Ok(composed_ops) => {
+                    for pid in &candidate_comp_prims {
+                        if let Some(cc) = cur_state.capability_contracts.get(pid) {
+                            if let Some(src_fid) = cc.attributes.get("source_finding_id")
+                                && src_fid != &finding_id
+                            {
+                                chained_from_finding_ids.insert(src_fid.clone());
+                            }
+                            if let Some(holmes_kernel::CapabilityMaterialRef::WireTransform {
+                                ref material,
+                            }) = cc.material_ref
+                                && material.source_finding_id != finding_id
+                            {
+                                chained_from_finding_ids.insert(material.source_finding_id.clone());
+                            }
+                        }
+                    }
+                    if !composed_ops.is_empty()
+                        && let Some(cur_spec) = derived_verification.take()
+                    {
+                        derived_verification = Some(compile_upstream_wire_transform_into_spec(
+                            cur_spec,
+                            class,
+                            &composed_ops,
+                        ));
+                    }
+                }
+                Err(conflict) => {
+                    if caller_supplied_explicit_prims {
+                        return Err(format!(
+                            "Rejected by CompositionCompatibilityChecker (v4.6.2 CS2): {conflict}"
+                        ));
+                    }
+                }
+            }
+        }
+        chained_from_finding_ids.remove(&finding_id);
+
+        let verification = match derived_verification {
+            Some(spec) => spec,
+            None if cur_state.is_pure_whitebox() => {
+                return Err(
+                    "PureWhitebox `propose_finding` requires an explicit `verification` spec (`kind=\"static_code_proof\"` with `repo_target_id`, `file_path`, `start_line`, `end_line`, `dataflow_summary`, or offline `kind=\"command_poc\"`)."
+                        .into(),
+                );
+            }
+            None => dedup_only_probe(&target_raw),
+        };
         let explicit_granularity: Option<holmes_kernel::FindingGranularity> =
             match args.get("granularity").cloned() {
                 Some(v) if !v.is_null() => Some(
@@ -646,7 +819,7 @@ impl ToolExecutor {
             impact: clip_utf8_bytes(&req_str(&args, "impact")?, 4000),
             remediation: opt_str(&args, "remediation").map(|r| clip_utf8_bytes(&r, 4000)),
             hypothesis_id: opt_str(&args, "hypothesis_id"),
-            primitive_ids: opt_str_set(&args, "primitive_ids"),
+            primitive_ids: explicit_primitive_ids,
             artifact_hashes: resolved_hashes,
             verification,
             status: FindingStatus::Candidate,
@@ -681,11 +854,13 @@ impl ToolExecutor {
                     }
                 }
             }
-            if finding.granularity != holmes_kernel::FindingGranularity::EndpointLogic
+            let is_repo_rck = raw_k.trim().starts_with("repo://");
+            if !is_repo_rck
+                && finding.granularity != holmes_kernel::FindingGranularity::EndpointLogic
                 && single_orig.is_none()
             {
                 return Err(
-                    "root_cause_key requires a single concrete Web Origin target (`target` cannot be `*`, a bare path, `org:`, `cidr:`, `repo:`, `binary:`, or a multi-host list)."
+                    "root_cause_key requires a single concrete Web Origin target (`target` cannot be `*`, a bare path, `org:`, `cidr:`, `repo:`, `binary:`, or a multi-host list). For source repositories use `repo://<repo_id>[/rel_path]#<slug>`."
                         .into(),
                 );
             }
@@ -928,6 +1103,17 @@ impl ToolExecutor {
         let mut state = store
             .propose_finding(ctx.actor, &ctx.actor_id, finding)
             .map_err(|e| e.to_string())?;
+        if (!chained_from_finding_ids.is_empty() || yields_capability.is_some())
+            && let Ok(st_chain) = store.bind_finding_chain_metadata(
+                ctx.actor,
+                &ctx.actor_id,
+                &finding_id,
+                chained_from_finding_ids.clone(),
+                yields_capability,
+            )
+        {
+            state = st_chain;
+        }
         let mut preflight_json: Option<Value> = None;
         if let Some(ref wpe) = source_wire_plan_exec {
             let ok = wpe.status == holmes_kernel::WirePlanExecutionStatus::Succeeded;
@@ -977,6 +1163,7 @@ impl ToolExecutor {
                 repair_hint: (!pf.get("ok").and_then(Value::as_bool).unwrap_or(false))
                     .then(|| pf_summary.to_string()),
                 max_severity: None,
+                assurance_level: None,
                 artifact_hashes: pf_hashes,
                 verified_at_ms: holmes_kernel::unix_millis(),
             };
@@ -996,7 +1183,202 @@ impl ToolExecutor {
         if let Some(pf) = preflight_json {
             resp_json["tier1_preflight"] = pf;
         }
+        if !chained_from_finding_ids.is_empty() {
+            resp_json["chained_from_finding_ids"] = json!(chained_from_finding_ids);
+        }
         Ok((resp_json, Some(finding_id)))
+    }
+}
+
+fn compile_upstream_wire_transform_into_spec(
+    spec: VerificationSpec,
+    finding_class: FindingClass,
+    ops: &[holmes_kernel::WireTransformOp],
+) -> VerificationSpec {
+    let mut candidate = spec.clone();
+    for op in ops {
+        match op {
+            holmes_kernel::WireTransformOp::InjectHeaders { headers: th } => match &mut candidate {
+                VerificationSpec::HttpReplay {
+                    headers,
+                    negative_control_headers,
+                    ..
+                } => {
+                    for (tk, tv) in th {
+                        if holmes_kernel::is_sensitive_header_name(tk) {
+                            continue;
+                        }
+                        if !headers.keys().any(|ek| ek.eq_ignore_ascii_case(tk)) {
+                            headers.insert(tk.clone(), tv.clone());
+                        }
+                        if finding_class != FindingClass::AuthenticationBypass
+                            && !negative_control_headers.is_empty()
+                            && !negative_control_headers
+                                .keys()
+                                .any(|ek| ek.eq_ignore_ascii_case(tk))
+                        {
+                            negative_control_headers.insert(
+                                tk.clone(),
+                                tv.replace("{{random_ipv4}}", "{{random_ipv4_2}}"),
+                            );
+                        }
+                    }
+                }
+                VerificationSpec::HttpSequence { steps } => {
+                    for st in steps.iter_mut() {
+                        for (tk, tv) in th {
+                            if !holmes_kernel::is_sensitive_header_name(tk)
+                                && !st.headers.keys().any(|ek| ek.eq_ignore_ascii_case(tk))
+                            {
+                                st.headers.insert(tk.clone(), tv.clone());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            holmes_kernel::WireTransformOp::PrependWireSteps { steps: pre_steps } => {
+                if pre_steps.is_empty() {
+                    continue;
+                }
+                let tagged_pre: Vec<holmes_kernel::HttpSequenceStep> = pre_steps
+                    .iter()
+                    .enumerate()
+                    .take(4)
+                    .map(|(idx, s)| {
+                        let mut c = s.clone();
+                        c.step_id = Some(format!(
+                            "{}{idx}",
+                            holmes_kernel::CHAIN_PREREQ_STEP_ID_PREFIX
+                        ));
+                        c
+                    })
+                    .collect();
+                match &candidate {
+                    VerificationSpec::HttpReplay {
+                        method,
+                        url,
+                        headers,
+                        body,
+                        expect_status,
+                        expect_body_contains,
+                        expect_header_contains,
+                        ..
+                    } => {
+                        if tagged_pre[0].url == *url && tagged_pre[0].method == *method {
+                            continue;
+                        }
+                        let mut combined = tagged_pre;
+                        combined.push(holmes_kernel::HttpSequenceStep {
+                            step_id: None,
+                            method: method.clone(),
+                            url: url.clone(),
+                            auth_profile: None,
+                            headers: headers.clone(),
+                            body: body.clone(),
+                            expect_status: *expect_status,
+                            expect_body_contains: expect_body_contains.clone(),
+                            expect_header_contains: expect_header_contains.clone(),
+                            ..Default::default()
+                        });
+                        if combined.len() <= 8 {
+                            candidate = VerificationSpec::HttpSequence { steps: combined };
+                        }
+                    }
+                    VerificationSpec::HttpSequence { steps } => {
+                        if steps.first().is_some_and(|f| {
+                            f.url == tagged_pre[0].url && f.method == tagged_pre[0].method
+                        }) {
+                            continue;
+                        }
+                        if tagged_pre.len() + steps.len() <= 8 {
+                            let mut combined = tagged_pre;
+                            combined.extend(steps.iter().cloned());
+                            candidate = VerificationSpec::HttpSequence { steps: combined };
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            holmes_kernel::WireTransformOp::RewritePath { rewrite } => match &mut candidate {
+                VerificationSpec::HttpReplay { url, headers, .. } => {
+                    if let Ok(mut parsed) = url::Url::parse(url) {
+                        holmes_runtime::broker::ambient_wire::apply_path_rewrite(
+                            &mut parsed,
+                            headers,
+                            rewrite,
+                            &BTreeSet::new(),
+                        );
+                        *url = parsed.to_string();
+                    }
+                }
+                VerificationSpec::HttpSequence { steps } => {
+                    for st in steps.iter_mut() {
+                        if let Ok(mut parsed) = url::Url::parse(&st.url) {
+                            holmes_runtime::broker::ambient_wire::apply_path_rewrite(
+                                &mut parsed,
+                                &mut st.headers,
+                                rewrite,
+                                &BTreeSet::new(),
+                            );
+                            st.url = parsed.to_string();
+                        }
+                    }
+                }
+                _ => {}
+            },
+            holmes_kernel::WireTransformOp::OverrideMethodOrContentType {
+                wire_method,
+                override_header,
+                content_type,
+            } => match &mut candidate {
+                VerificationSpec::HttpReplay {
+                    method, headers, ..
+                } => {
+                    if let Some(wm) = wire_method {
+                        *method = wm.trim().to_ascii_uppercase();
+                    }
+                    if let Some((hk, hv)) = override_header
+                        && !holmes_kernel::is_sensitive_header_name(hk)
+                        && !headers.keys().any(|ek| ek.eq_ignore_ascii_case(hk))
+                    {
+                        headers.insert(hk.clone(), hv.clone());
+                    }
+                    if let Some(ct) = content_type
+                        && !headers
+                            .keys()
+                            .any(|ek| ek.eq_ignore_ascii_case("content-type"))
+                    {
+                        headers.insert("Content-Type".into(), ct.clone());
+                    }
+                }
+                VerificationSpec::HttpSequence { steps } => {
+                    for st in steps.iter_mut() {
+                        if let Some((hk, hv)) = override_header
+                            && !holmes_kernel::is_sensitive_header_name(hk)
+                            && !st.headers.keys().any(|ek| ek.eq_ignore_ascii_case(hk))
+                        {
+                            st.headers.insert(hk.clone(), hv.clone());
+                        }
+                        if let Some(ct) = content_type
+                            && !st
+                                .headers
+                                .keys()
+                                .any(|ek| ek.eq_ignore_ascii_case("content-type"))
+                        {
+                            st.headers.insert("Content-Type".into(), ct.clone());
+                        }
+                    }
+                }
+                _ => {}
+            },
+            holmes_kernel::WireTransformOp::OverrideQueryOrJsonFields { .. } => {}
+        }
+    }
+    if candidate.validate().is_ok() {
+        candidate
+    } else {
+        spec
     }
 }
 

@@ -14,6 +14,7 @@
 //!   files, tool crystallization, and multi-domain `VerificationSpec` runners.
 
 pub mod approval;
+pub mod archive;
 pub mod broker;
 pub mod browser;
 pub mod browser_bundle;
@@ -32,6 +33,7 @@ pub mod vault_structure;
 pub mod web_fetch;
 pub mod web_greybox;
 pub mod web_intel;
+pub mod whitebox_seed;
 pub mod wire_telemetry;
 pub use wire_telemetry as footprint;
 
@@ -41,21 +43,29 @@ mod tests;
 use serde::{Deserialize, Serialize};
 
 pub use approval::ApprovalHub;
+pub use archive::{
+    DEFAULT_MAX_UPLOAD_COMPRESSION_RATIO, DEFAULT_MAX_UPLOAD_ENTRIES,
+    DEFAULT_MAX_UPLOAD_RATIO_FLOOR_BYTES, DEFAULT_MAX_UPLOAD_SINGLE_FILE_BYTES,
+    DEFAULT_MAX_UPLOAD_UNPACK_BYTES, DEFAULT_MAX_UPLOAD_ZIP_BYTES, SourceZipExtractLimits,
+    SourceZipExtractReport, extract_source_zip_safely, extract_source_zip_safely_with_password,
+};
 pub use broker::{
     AttributedWireIngestContext, AttributedWireIngestResult, BlindJudgeDecision, BlindJudgePacket,
-    BlindJudgeVerdict, DEFAULT_EPHEMERAL_POC_TTL, DEFAULT_FS_READ_WINDOW_CHARS,
-    EphemeralPocRegistry, FileSearchHit, FsReadOptions, HttpBatchItemOutcome, HttpBatchResponse,
-    HttpCohortOptions, HttpCohortResponse, HttpCohortTelemetry, HttpProbeRequest,
-    HttpProbeResponse, JwtCryptoFacts, MAX_CONCURRENCY_COHORT_STREAMS, MAX_EPHEMERAL_POC_BYTES,
-    MAX_HTTP_BATCH_ITEMS, MAX_SHADOW_RECON_HARVEST_BYTES, MAX_WINDOWED_READ_BYTES,
-    MAX_WORKER_MUTATING_COHORT_STREAMS, RECON_ARCHIVE_MAX_SHARDS, RECON_ARCHIVE_SHARD_MAX_BYTES,
-    RuntimeBroker, SCRIPT_RECEIPT_MEDIA_TYPE, SCRIPT_RECEIPTS_ENV, SemanticTruthJudge,
-    SharedGlobalProxy, ShellExecRequest, ShellExecResponse, WirePlanRunOutcome,
+    BlindJudgeVerdict, DEFAULT_BROWSER_USER_AGENT, DEFAULT_EPHEMERAL_POC_TTL,
+    DEFAULT_FS_READ_WINDOW_CHARS, EphemeralPocRegistry, FileSearchHit, FsReadOptions,
+    HttpBatchItemOutcome, HttpBatchResponse, HttpCohortOptions, HttpCohortResponse,
+    HttpCohortTelemetry, HttpProbeRequest, HttpProbeResponse, JwtCryptoFacts,
+    MAX_CONCURRENCY_COHORT_STREAMS, MAX_EPHEMERAL_POC_BYTES, MAX_HTTP_BATCH_ITEMS,
+    MAX_SHADOW_RECON_HARVEST_BYTES, MAX_WINDOWED_READ_BYTES, MAX_WORKER_MUTATING_COHORT_STREAMS,
+    MINIMAL_VALID_1X1_PNG_BASE64, RAW_WIRE_BYTES_B64_PREFIX, RECON_ARCHIVE_MAX_SHARDS,
+    RECON_ARCHIVE_SHARD_MAX_BYTES, RuntimeBroker, SCRIPT_RECEIPT_MEDIA_TYPE, SCRIPT_RECEIPTS_ENV,
+    SemanticTruthJudge, SharedGlobalProxy, ShellExecRequest, ShellExecResponse, WirePlanRunOutcome,
     classify_http_action, classify_non_operator_command, current_active_attempt_id,
-    detect_unkeyed_or_empty_secret_jwt, endpoint_role, extract_jwt_identity_claims,
-    inspect_credential_header_crypto_facts, is_account_destruction_endpoint,
-    is_forbidden_non_public_ip, max_risk_action_class, non_auth_request_headers_map,
-    normalize_workspace_rel_path, reclassify_shell_action_class,
+    detect_unkeyed_or_empty_secret_jwt, encode_multipart_form_data_raw, endpoint_role,
+    expand_run_scoped_macros_in_multipart_parts, extract_jwt_identity_claims,
+    generate_fresh_public_test_ipv4, inspect_credential_header_crypto_facts,
+    is_account_destruction_endpoint, is_forbidden_non_public_ip, max_risk_action_class,
+    non_auth_request_headers_map, normalize_workspace_rel_path, reclassify_shell_action_class,
     resolve_effective_attempt_id_in_state, strict_physical_envelope_calibration,
     try_split_readonly_offline_argv, validate_browser_navigation_url_zero_trust,
     with_active_attempt_id,
@@ -78,6 +88,7 @@ pub use browser_bundle::{
 pub use code_graph::{
     CachedCodeGraph, CodeGraphQueryRequest, CodeSymbolNode, ExternalSarifFlow,
     MAX_CODE_GRAPH_FILES, MAX_CODE_GRAPH_OUTPUT_BYTES, SinkClass, SinkOccurrence,
+    sanitize_untrusted_repo_slice,
 };
 pub use dns::{
     DEFAULT_OSINT_CIRCUIT_COOLDOWN_MS, DanglingCnameHint, DnsLookupRequest, DnsLookupResponse,
@@ -144,6 +155,10 @@ pub use web_greybox::{
     GreyboxAuthHint, GreyboxCandidateRoute, GreyboxRepoScanBudget, GreyboxRepoScanReport,
 };
 pub use web_intel::{IntelBudgetLease, IntelGuard, IntelRoute, StructuredIntelQuery, cve_id_in};
+pub use whitebox_seed::{
+    WhiteboxCaseCoverage, WhiteboxDependency, WhiteboxGuardAnomaly, WhiteboxLanguageStat,
+    WhiteboxRepoCoverage, WhiteboxRepoProfile, WhiteboxSeverityRow, WhiteboxSinkCluster,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {

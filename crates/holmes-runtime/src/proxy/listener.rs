@@ -1169,12 +1169,23 @@ pub(super) async fn handle_client(
         return Ok(());
     }
 
+    // Plaintext HTTP forwarding (`v4.6.3` `BP4`): share `AmbientWirePipeline` with `RuntimeBroker`
+    // (normalizes missing/default CLI `User-Agent`, preserves explicit custom and empty `User-Agent: ""`,
+    // and layers only safe `AmbientPerimeter` contracts and `OriginTransportProfile` settings).
+    // Note: `HTTPS CONNECT` tunnels (`mitm_tls.rs`) and raw TCP remain opaque passthrough.
+    let (ambient_pacing_ms, pending_proxy_receipts) =
+        crate::broker::ambient_wire::apply_ambient_layer_to_proxy_headers(
+            &case,
+            &parsed,
+            &mut req_headers,
+        );
+
     let http_origin_key = parsed.origin().ascii_serialization();
     enforce_proxy_rate_limit(
         &state.host_last_req,
         &http_origin_key,
         &host,
-        case.policy.rate_limit_ms,
+        ambient_pacing_ms.or(case.policy.rate_limit_ms),
     )
     .await;
 
@@ -1261,6 +1272,7 @@ pub(super) async fn handle_client(
                                 intel_usage: None,
                                 denial_kind: None,
                                 attempt_id: None,
+                                capability_receipts: Vec::new(),
                             },
                         )
                         .await;
@@ -1350,6 +1362,7 @@ pub(super) async fn handle_client(
             let resp_bytes_for_cap = resp_bytes.clone();
             let status_u16 = status.as_u16();
             let task_attempt_hint = crate::broker::current_active_attempt_id();
+            let pending_proxy_receipts_for_cap = pending_proxy_receipts.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 if !store_for_cap.directory().join("events.jsonl").is_file() {
                     return;
@@ -1401,6 +1414,45 @@ pub(super) async fn handle_client(
                             &resp_bytes_for_cap,
                         )
                     });
+                let proxy_signal = EndpointSignal::classify(
+                    Some(status_u16),
+                    telemetry.waf_warning.is_some(),
+                    hard_soft_404,
+                );
+                let proxy_explicit_ban = crate::broker::ambient_wire::detect_explicit_ban_signature(
+                    Some(status_u16),
+                    &resp_headers_for_cap,
+                    if is_binary_resp {
+                        &[]
+                    } else {
+                        &resp_bytes_for_cap
+                    },
+                );
+                let mut proxy_ep = proxy_observation(
+                    latest_state.as_deref(),
+                    &exec_id_for_cap,
+                    &method_for_cap,
+                    &parsed_for_cap,
+                    &req_headers_for_cap,
+                    req_body_preview_for_cap.as_deref(),
+                    Some(status_u16),
+                    proxy_signal,
+                    resp_headers_for_cap
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                        .map(|(_, v)| v.chars().take(128).collect()),
+                    total_body_len as u64,
+                    if is_binary_resp {
+                        &[]
+                    } else {
+                        &resp_bytes_for_cap
+                    },
+                    cap_hash,
+                    true,
+                );
+                if let Some(ref mut ep) = proxy_ep {
+                    ep.explicit_ban_signature = proxy_explicit_ban;
+                }
                 let mut rec = ExecutionRecord {
                     id: exec_id_for_cap.clone(),
                     actor: ActorRole::Runtime,
@@ -1415,40 +1467,26 @@ pub(super) async fn handle_client(
                     finished_at_ms: Some(now_ms()),
                     intent_id: None,
                     error: None,
-                    endpoint: proxy_observation(
-                        latest_state.as_deref(),
-                        &exec_id_for_cap,
-                        &method_for_cap,
-                        &parsed_for_cap,
-                        &req_headers_for_cap,
-                        req_body_preview_for_cap.as_deref(),
-                        Some(status_u16),
-                        EndpointSignal::classify(
-                            Some(status_u16),
-                            telemetry.waf_warning.is_some(),
-                            hard_soft_404,
-                        ),
-                        resp_headers_for_cap
-                            .iter()
-                            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-                            .map(|(_, v)| v.chars().take(128).collect()),
-                        total_body_len as u64,
-                        if is_binary_resp {
-                            &[]
-                        } else {
-                            &resp_bytes_for_cap
-                        },
-                        cap_hash,
-                        true,
-                    ),
+                    endpoint: proxy_ep,
                     intel_usage: None,
                     denial_kind: None,
                     attempt_id: None,
+                    capability_receipts: Vec::new(),
                 };
                 stamp_proxy_execution_attempt_with_hint(
                     &store_for_cap,
                     task_attempt_hint,
                     &mut rec,
+                );
+                rec.capability_receipts = crate::broker::ambient_wire::finalize_capability_receipts(
+                    &pending_proxy_receipts_for_cap,
+                    &exec_id_for_cap,
+                    rec.attempt_id.as_deref(),
+                    crate::broker::ambient_wire::ReceiptExecOutcome::Response {
+                        status: status_u16,
+                        signal: proxy_signal,
+                        explicit_ban: proxy_explicit_ban,
+                    },
                 );
                 let _ = store_for_cap.record_execution(rec);
             })
@@ -1519,6 +1557,7 @@ pub(super) async fn handle_client(
                     intel_usage: None,
                     denial_kind: None,
                     attempt_id: None,
+                    capability_receipts: Vec::new(),
                 },
             )
             .await;

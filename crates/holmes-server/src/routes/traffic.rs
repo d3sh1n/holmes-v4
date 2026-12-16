@@ -193,6 +193,25 @@ pub(super) async fn get_case_risk_coverage(
     })))
 }
 
+pub(super) async fn get_case_whitebox_coverage(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let Some(broker) = state.ensure_live_broker(&id).await else {
+        return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
+    };
+    let case_state = broker
+        .store()
+        .read_arc()
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let cov = tokio::task::spawn_blocking(move || broker.compute_whitebox_coverage(&case_state))
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let val = serde_json::to_value(cov)
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(val))
+}
+
 pub(super) async fn get_artifact(
     State(state): State<AppState>,
     Path((id, hash)): Path<(String, String)>,
@@ -358,6 +377,7 @@ pub(super) async fn run_http_replay(
                 auth_role: Some("operator".into()),
                 intent_id: None,
                 session_slot: None,
+                suppress_ambient_headers: std::collections::BTreeSet::new(),
             },
         )
         .await

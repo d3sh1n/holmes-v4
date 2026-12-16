@@ -784,6 +784,7 @@ fn issue_88_report_export_scrubs_http_sequence_secrets_and_repair_hint() {
                 extract_json_pointers: BTreeMap::from([("item_id".into(), "/id".into())]),
                 expect_json_pointer_equals: Default::default(),
                 expect_json_pointer_ne_var: Default::default(),
+                ..Default::default()
             },
             holmes_kernel::HttpSequenceStep {
                 step_id: None,
@@ -799,6 +800,7 @@ fn issue_88_report_export_scrubs_http_sequence_secrets_and_repair_hint() {
                 extract_json_pointers: BTreeMap::new(),
                 expect_json_pointer_equals: Default::default(),
                 expect_json_pointer_ne_var: Default::default(),
+                ..Default::default()
             },
         ],
     };
@@ -831,6 +833,7 @@ fn issue_88_report_export_scrubs_http_sequence_secrets_and_repair_hint() {
             repair_hint: Some(format!(
                 "Do not hardcode token {raw_jwt} or Cookie: sid=super_secret_cookie_8899"
             )),
+            assurance_level: None,
             artifact_hashes: BTreeSet::new(),
             verified_at_ms: 2000,
             max_severity: None,
@@ -1846,6 +1849,7 @@ async fn wave5_v41_telemetry_summary_5d_penetration_wire_dedup_funnel_and_goals(
                     envelope_verdict: None,
                     business_code: None,
                     attempt_id: None,
+                    explicit_ban_signature: false,
                 }],
                 source: "discovered".into(),
             },

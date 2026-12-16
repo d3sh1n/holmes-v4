@@ -252,6 +252,7 @@ impl SemanticTruthJudge for FlakyThenPassJudge {
                     .into(),
                 repair_hint: None,
                 max_severity: None,
+                conditional: false,
             })
         })
     }

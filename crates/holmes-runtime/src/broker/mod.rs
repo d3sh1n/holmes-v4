@@ -4,12 +4,14 @@
 //! stateful target slots, enforces per-host rate limits, supports Gen-4 tool
 //! crystallization, and runs multi-domain Truth Gate #2 verifications.
 
+pub mod ambient_wire;
 pub mod browser_slots;
 pub mod concurrency_cohort;
 pub mod ephemeral_poc;
 pub mod http_client;
 pub mod operators;
 pub mod passive_harvest;
+pub mod perimeter_reflex;
 pub mod raw_race_transport;
 pub mod recon_archive;
 pub mod risk_gate;
@@ -48,10 +50,11 @@ pub use ephemeral_poc::{
 };
 #[cfg(test)]
 pub(crate) use http_client::is_safe_cross_origin_redirect_header;
-pub(crate) use http_client::{detect_binary_response, read_bounded_response_body};
 pub use http_client::{
-    endpoint_role, non_auth_request_headers_map, strict_physical_envelope_calibration,
+    RAW_WIRE_BYTES_B64_PREFIX, encode_multipart_form_data_raw, endpoint_role,
+    non_auth_request_headers_map, strict_physical_envelope_calibration,
 };
+pub(crate) use http_client::{detect_binary_response, read_bounded_response_body};
 pub use recon_archive::{
     MAX_SHADOW_RECON_HARVEST_BYTES, RECON_ARCHIVE_MAX_SHARDS, RECON_ARCHIVE_SHARD_MAX_BYTES,
 };
@@ -67,8 +70,9 @@ pub use risk_gate::{
     try_split_readonly_offline_argv,
 };
 pub use verifier::{
-    JwtCryptoFacts, detect_unkeyed_or_empty_secret_jwt, extract_jwt_identity_claims,
-    inspect_credential_header_crypto_facts,
+    JwtCryptoFacts, MINIMAL_VALID_1X1_PNG_BASE64, detect_unkeyed_or_empty_secret_jwt,
+    expand_run_scoped_macros_in_multipart_parts, extract_jwt_identity_claims,
+    generate_fresh_public_test_ipv4, inspect_credential_header_crypto_facts,
 };
 #[cfg(test)]
 pub(crate) use verifier::{
@@ -138,6 +142,10 @@ pub fn resolve_effective_attempt_id_in_state(
 }
 
 pub(crate) const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
+/// Default desktop Chromium User-Agent applied across raw HTTP, preflight canary, race transport,
+/// and Verifier requests unless overridden by explicit caller `User-Agent`, `OriginTransportProfile`,
+/// or pinned `BrowserSlot` session affinity (`v4.6.1` `VC3`).
+pub const DEFAULT_BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 pub(crate) const MAX_READ_BYTES: usize = 512 * 1024;
 /// Maximum byte span `fs_read_with_options` may inspect for windowed `byte_offset` / `around_match`
 /// reads (`5 MiB`, matching `MAX_JS_BUNDLE_CAPTURE_BYTES`).
@@ -235,6 +243,10 @@ pub struct HttpProbeRequest {
     /// still come from `headers`.
     #[serde(default)]
     pub auth_role: Option<String>,
+    /// Lowercase header names suppressed from automatic injection by `AmbientWirePipeline`
+    /// (used by `Verifier` negative controls and `E7.4` reflex probes to avoid backfilling tested headers).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub suppress_ambient_headers: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -330,6 +342,9 @@ pub struct BlindJudgeDecision {
     pub repair_hint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_severity: Option<holmes_kernel::SeverityCandidate>,
+    /// `v4.6.4`: When `true` on a static-only verification, marks `VerificationAssurance::StaticConditional`.
+    #[serde(default)]
+    pub conditional: bool,
 }
 
 /// Strictly narrative-blind evidence bundle passed to [`SemanticTruthJudge`] (`#88`).
@@ -372,6 +387,11 @@ pub struct BlindJudgePacket {
     /// Origin-wide authentication transport evidence (`v4.2.3` `P0.4`: cookie vs proven cookie-free header auth).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_auth_transport: Option<serde_json::Value>,
+    /// For `StaticCodeProof` (`v4.6.4`): bounded primary + `trace_spans` source slices (sanitized
+    /// and tagged), `dataflow_summary` (labeled as unverified claim), `preconditions`, and optional
+    /// local `harness` execution evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub static_code_audit: Option<serde_json::Value>,
 }
 
 /// Pluggable Tier 2 narrative-blind semantic judge implemented by `holmes-agent` (`#88`).
@@ -402,6 +422,7 @@ pub(crate) struct SigmaJudgeEntry {
     pub judge_model: String,
     pub reason: String,
     pub max_severity: Option<holmes_kernel::SeverityCandidate>,
+    pub conditional: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -432,6 +453,8 @@ pub struct RuntimeBroker {
     http_client: reqwest::Client,
     host_last_req: Arc<Mutex<HashMap<String, Instant>>>,
     slot_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    auth_refresh_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    attempt_fresh_ipv4s: Arc<Mutex<HashMap<String, String>>>,
     session_bus: Arc<crate::session_bus::OriginSessionBus>,
     sms_real_phone_dispatches: Arc<Mutex<HashSet<String>>>,
     dns_overrides: Arc<Mutex<HashMap<String, Vec<IpAddr>>>>,
@@ -466,6 +489,13 @@ pub struct RuntimeBroker {
     /// `#83` Phase 0.2: disable `trace.jsonl` -> `trace.1.jsonl` overwrite rotation during
     /// `eval-ablation` benchmark runs so long evaluation traces are 100% lossless.
     disable_trace_rotation: Arc<std::sync::atomic::AtomicBool>,
+    /// `v4.6.4`: Deduplicated set of repository-relative files inspected via `fs_read` per
+    /// `repo_id` (flushed to `<case_dir>/index/whitebox_coverage.json` at intent boundaries,
+    /// avoiding `events.jsonl` write amplification).
+    pub(crate) whitebox_read_files: Arc<Mutex<BTreeMap<String, BTreeSet<String>>>>,
+    /// `v4.6.4`: Timestamps (`unix_millis`) when a previously unread `(repo_id, rel_path)` file
+    /// was first read via `fs_read`, used by `StallGuard` to measure per-attempt read progress.
+    pub(crate) whitebox_new_read_ts: Arc<Mutex<Vec<u64>>>,
     /// Compile-time test seams for the `#90` strict-public transport. They do not exist in
     /// release builds, so no runtime input can open a private-address or plain-HTTP path.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -498,6 +528,7 @@ impl RuntimeBroker {
             let _ = crate::vault::ensure_case_vault_synced(&store);
         }
         let persisted_sms = load_persisted_sms_dispatches(store.directory());
+        let persisted_wb_reads = crate::whitebox_seed::load_persisted_read_files(store.directory());
         let discovered_evo =
             holmes_kernel::PlatformEvolutionStore::discover_for_case_dir(store.directory());
         let ephemeral_poc = Arc::new(EphemeralPocRegistry::new());
@@ -538,6 +569,8 @@ impl RuntimeBroker {
             http_client,
             host_last_req: Arc::new(Mutex::new(HashMap::new())),
             slot_locks: Arc::new(Mutex::new(HashMap::new())),
+            auth_refresh_locks: Arc::new(Mutex::new(HashMap::new())),
+            attempt_fresh_ipv4s: Arc::new(Mutex::new(HashMap::new())),
             session_bus: Arc::new(crate::session_bus::OriginSessionBus::new()),
             sms_real_phone_dispatches: Arc::new(Mutex::new(persisted_sms)),
             dns_overrides: Arc::new(Mutex::new(HashMap::new())),
@@ -559,6 +592,8 @@ impl RuntimeBroker {
             exact_wire_cache: Arc::new(Mutex::new(ExactWireDedupCache::default())),
             wire_plan_step_timeout_secs: Arc::new(std::sync::atomic::AtomicU64::new(30)),
             disable_trace_rotation: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            whitebox_read_files: Arc::new(Mutex::new(persisted_wb_reads)),
+            whitebox_new_read_ts: Arc::new(Mutex::new(Vec::new())),
             #[cfg(any(test, feature = "test-hooks"))]
             web_intel_test_dns: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(any(test, feature = "test-hooks"))]
@@ -1319,6 +1354,7 @@ impl RuntimeBroker {
                 envelope_verdict,
                 business_code,
                 attempt_id: eff_attempt.clone(),
+                explicit_ban_signature: false,
             };
             if obs.validate().is_ok() {
                 if ingested_wire_summaries.len() < 16 {

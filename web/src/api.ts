@@ -17,6 +17,8 @@ import type {
   MissionMode,
   ProviderConfig,
   ProxyTestResponse,
+  RepoZipUploadProgress,
+  RepoZipUploadResult,
   RiskCoverageResponse,
   SandboxMode,
   TargetSpec,
@@ -25,6 +27,7 @@ import type {
   TrafficSearchResult,
   UpstreamProxyConfig,
   WebIntelPolicy,
+  WhiteboxCaseCoverage,
   EvolutionManifest,
   EvolutionSummaryResponse,
   EvolutionTuning,
@@ -38,6 +41,21 @@ import type {
 } from "./types";
 
 const TOKEN_STORAGE_KEY = "holmes_v4_token";
+
+/** Default maximum `.zip` upload size matching backend `DEFAULT_MAX_UPLOAD_ZIP_BYTES` (5 GiB). */
+export const MAX_REPO_ZIP_BYTES = 5 * 1024 * 1024 * 1024;
+
+export function formatByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let idx = 0;
+  let val = bytes;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  return idx === 0 ? `${Math.round(val)} ${units[idx]}` : `${val.toFixed(val >= 100 ? 0 : val >= 10 ? 1 : 2)} ${units[idx]}`;
+}
 
 export function getStoredToken(): string {
   return sessionStorage.getItem(TOKEN_STORAGE_KEY) || "";
@@ -100,6 +118,92 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     return (await resp.json()) as T;
   }
   return (await resp.text()) as unknown as T;
+}
+
+function uploadMultipart<T>(
+  path: string,
+  formData: FormData,
+  opts?: {
+    onProgress?: (progress: RepoZipUploadProgress) => void;
+    signal?: AbortSignal;
+    totalHint?: number;
+  }
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    if (opts?.signal?.aborted) {
+      reject(new DOMException("Upload cancelled", "AbortError"));
+      return;
+    }
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", path, true);
+    xhr.timeout = 0;
+    const token = getStoredToken();
+    if (token) {
+      xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+    }
+    let lastTotal = opts?.totalHint ?? 0;
+
+    const cleanup = () => {
+      if (opts?.signal) {
+        opts.signal.removeEventListener("abort", onAbort);
+      }
+    };
+    const onAbort = () => {
+      xhr.abort();
+    };
+    if (opts?.signal) {
+      opts.signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    xhr.upload.onprogress = (ev) => {
+      const total = ev.lengthComputable && ev.total > 0 ? ev.total : lastTotal;
+      if (total > 0) lastTotal = total;
+      const percent = total > 0 ? Math.min(100, Math.round((ev.loaded / total) * 100)) : null;
+      opts?.onProgress?.({ loaded: ev.loaded, total, percent, phase: "uploading" });
+    };
+    xhr.upload.onload = () => {
+      opts?.onProgress?.({ loaded: lastTotal, total: lastTotal, percent: 100, phase: "extracting" });
+    };
+    xhr.onabort = () => {
+      cleanup();
+      reject(new DOMException("Upload cancelled", "AbortError"));
+    };
+    xhr.onerror = () => {
+      cleanup();
+      reject(new Error("Network error while uploading ZIP archive"));
+    };
+    xhr.onload = () => {
+      cleanup();
+      if (xhr.status === 401) {
+        setStoredToken("");
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent("holmes:unauthorized"));
+        }
+        reject(new Error("UNAUTHORIZED"));
+        return;
+      }
+      const text = xhr.responseText || "";
+      if (xhr.status < 200 || xhr.status >= 300) {
+        let errMsg = text;
+        try {
+          const parsed = JSON.parse(text) as { error?: string };
+          if (parsed && typeof parsed.error === "string" && parsed.error.trim()) {
+            errMsg = parsed.error;
+          }
+        } catch {
+          // non-JSON response body
+        }
+        reject(new Error(errMsg || `HTTP ${xhr.status}`));
+        return;
+      }
+      try {
+        resolve(JSON.parse(text) as T);
+      } catch {
+        reject(new Error("Invalid JSON response from upload endpoint"));
+      }
+    };
+    xhr.send(formData);
+  });
 }
 
 export const api = {
@@ -276,6 +380,11 @@ export const api = {
     );
   },
 
+  getWhiteboxCoverage: (caseId: string) =>
+    request<WhiteboxCaseCoverage>(
+      `/api/cases/${encodeURIComponent(caseId)}/whitebox-coverage`
+    ),
+
   getArtifact: (caseId: string, hash: string) =>
     request<{ hash: string; byte_len?: number; content: string; truncated: boolean; envelope?: unknown }>(
       `/api/cases/${encodeURIComponent(caseId)}/artifacts/${encodeURIComponent(hash)}`
@@ -414,6 +523,111 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ expected_revision, add, remove_keys, reason }),
     }),
+
+  uploadCaseRepoZip: (
+    caseId: string,
+    opts: {
+      file: File;
+      id?: string;
+      commit?: string;
+      bound_web_origin?: string;
+      unwrap_single_root?: boolean;
+      reason?: string;
+      password?: string;
+      onProgress?: (progress: RepoZipUploadProgress) => void;
+      signal?: AbortSignal;
+    }
+  ) => {
+    const fd = new FormData();
+    // Place metadata fields before `file` so the server validates them before streaming up to 5 GiB.
+    if (opts.id && opts.id.trim()) fd.append("id", opts.id.trim());
+    if (opts.commit && opts.commit.trim()) fd.append("commit", opts.commit.trim());
+    if (opts.bound_web_origin && opts.bound_web_origin.trim()) {
+      fd.append("bound_web_origin", opts.bound_web_origin.trim());
+    }
+    if (opts.unwrap_single_root !== undefined) {
+      fd.append("unwrap_single_root", opts.unwrap_single_root ? "true" : "false");
+    }
+    if (opts.reason && opts.reason.trim()) fd.append("reason", opts.reason.trim());
+    if (opts.password) fd.append("password", opts.password);
+    fd.append("file", opts.file, opts.file.name);
+    return uploadMultipart<RepoZipUploadResult>(
+      `/api/cases/${encodeURIComponent(caseId)}/targets/upload-repo`,
+      fd,
+      { onProgress: opts.onProgress, signal: opts.signal, totalHint: opts.file.size }
+    );
+  },
+
+  createCaseFromRepoZip: (opts: {
+    files: Array<{
+      file: File;
+      id?: string;
+      commit?: string;
+      bound_web_origin?: string;
+      unwrap_single_root?: boolean;
+      password?: string;
+    }>;
+    password?: string;
+    metadata: {
+      case_id?: string;
+      program_id?: string;
+      program_name?: string;
+      focus_target_keys?: string[];
+      objective?: string;
+      targets?: TargetSpec[];
+      sandbox?: SandboxMode;
+      max_concurrent_workers?: number;
+      rate_limit_ms?: number | null;
+      auto_promote_high_confidence_assets?: boolean;
+      osint_allowed_hosts?: string[];
+      web_intel?: WebIntelPolicy;
+      ignore_risk_approvals?: boolean;
+      mission_mode?: MissionMode;
+      enable_sandbox_proxy?: boolean;
+      isolate_case_scope?: boolean;
+      initial_goals?: Array<{
+        id?: string;
+        parent_id?: string;
+        title: string;
+        target?: string;
+        priority?: number;
+      }>;
+    };
+    onProgress?: (progress: RepoZipUploadProgress) => void;
+    signal?: AbortSignal;
+  }) => {
+    const fd = new FormData();
+    fd.append("metadata", JSON.stringify(opts.metadata));
+    if (opts.password) fd.append("password", opts.password);
+    const repoMeta = opts.files.map((item) => ({
+      ...(item.id ? { id: item.id } : {}),
+      ...(item.commit ? { commit: item.commit } : {}),
+      ...(item.bound_web_origin ? { bound_web_origin: item.bound_web_origin } : {}),
+      ...(item.unwrap_single_root !== undefined
+        ? { unwrap_single_root: item.unwrap_single_root }
+        : {}),
+      ...(item.password ? { password: item.password } : {}),
+    }));
+    if (repoMeta.some((m) => Object.keys(m).length > 0)) {
+      fd.append("repo_meta", JSON.stringify(repoMeta));
+    }
+    let totalHint = 0;
+    for (const item of opts.files) {
+      totalHint += item.file.size;
+      fd.append("files", item.file, item.file.name);
+    }
+    return uploadMultipart<{
+      case_id: string;
+      program_id: string;
+      isolate_case_scope?: boolean;
+      revision?: number;
+      uploads: RepoZipUploadResult[];
+    }>("/api/cases/from-repo-zip", fd, {
+      onProgress: opts.onProgress,
+      signal: opts.signal,
+      totalHint,
+    });
+  },
 
   updatePolicy: (
     caseId: string,

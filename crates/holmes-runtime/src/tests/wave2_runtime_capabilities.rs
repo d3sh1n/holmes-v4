@@ -1284,6 +1284,7 @@ async fn v45_wave0_g01_g04_broker_attribution_passive_harvest_traffic_index_and_
                 intel_usage: None,
                 denial_kind: None,
                 attempt_id: None,
+                capability_receipts: Vec::new(),
             })
             .unwrap();
         assert_eq!(
@@ -1400,6 +1401,7 @@ async fn v45_wave0_g01_g04_broker_attribution_passive_harvest_traffic_index_and_
             envelope_verdict: Some(verdict_ok),
             business_code: code_ok,
             attempt_id: eff_att,
+            explicit_ban_signature: false,
         };
         let st_after_obs = broker
             .store()
@@ -1500,6 +1502,7 @@ async fn v45_wave0_g01_g04_broker_attribution_passive_harvest_traffic_index_and_
             envelope_verdict: Some(EnvelopeVerdict::BusinessSuccess),
             business_code: Some("0".into()),
             attempt_id: Some("att-cdp-g04".into()),
+            explicit_ban_signature: false,
         };
         let st_after_login_obs = broker
             .store()
@@ -1812,6 +1815,7 @@ async fn wave2_v45_wire_plan_running_to_outcome_unknown_on_mutating_timeout_and_
                     headers: BTreeMap::new(),
                     body: None,
                     follow_redirects: false,
+                    ..Default::default()
                 },
                 auth_profile: None,
                 via_browser_slot: None,
@@ -1837,6 +1841,7 @@ async fn wave2_v45_wire_plan_running_to_outcome_unknown_on_mutating_timeout_and_
                     ]),
                     body: Some(r#"{"amount":100}"#.into()),
                     follow_redirects: false,
+                    ..Default::default()
                 },
                 auth_profile: None,
                 via_browser_slot: None,
@@ -2034,6 +2039,7 @@ async fn wave2_v45_graph_csrf_from_origin_session_bus_and_dataflow_preview_zero_
                     headers: BTreeMap::new(),
                     body: None,
                     follow_redirects: false,
+                    ..Default::default()
                 },
                 auth_profile: None,
                 via_browser_slot: None,
@@ -2056,6 +2062,7 @@ async fn wave2_v45_graph_csrf_from_origin_session_bus_and_dataflow_preview_zero_
                     headers: BTreeMap::new(),
                     body: None,
                     follow_redirects: false,
+                    ..Default::default()
                 },
                 auth_profile: None,
                 via_browser_slot: None,
@@ -2104,6 +2111,7 @@ async fn wave2_v45_graph_csrf_from_origin_session_bus_and_dataflow_preview_zero_
                 ]),
                 body: Some(r#"{"batch":"{{graph:batch_ref}}"}"#.into()),
                 follow_redirects: false,
+                ..Default::default()
             },
             auth_profile: None,
             via_browser_slot: None,

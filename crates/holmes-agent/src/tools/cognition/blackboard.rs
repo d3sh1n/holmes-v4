@@ -378,15 +378,124 @@ impl ToolExecutor {
                     recorded_at_revision: 0,
                     ..Primitive::default()
                 };
+                let parsed_bypass_proof =
+                    if let Some(raw_bp) = args.get("bypass_proof").filter(|v| !v.is_null()) {
+                        let mut bp: holmes_kernel::BypassProofSpec =
+                            serde_json::from_value(raw_bp.clone())
+                                .map_err(|e| format!("invalid `bypass_proof`: {e}"))?;
+                        bp.blocked_artifact_hash = resolve_artifact_hashes(
+                            &cur_state,
+                            std::collections::BTreeSet::from([bp.blocked_artifact_hash.clone()]),
+                        )
+                        .into_iter()
+                        .next()
+                        .unwrap_or(bp.blocked_artifact_hash);
+                        bp.bypassed_artifact_hash = resolve_artifact_hashes(
+                            &cur_state,
+                            std::collections::BTreeSet::from([bp.bypassed_artifact_hash.clone()]),
+                        )
+                        .into_iter()
+                        .next()
+                        .unwrap_or(bp.bypassed_artifact_hash);
+                        cur_state
+                            .validate_bypass_proof(&bp)
+                            .map_err(|e| e.to_string())?;
+                        Some(bp)
+                    } else {
+                        None
+                    };
                 let mut state = store
                     .record_primitive(ctx.actor, &ctx.actor_id, prim)
                     .map_err(|e| e.to_string())?;
                 let mut contract_bound = false;
-                if let Some(raw_cc) = args.get("capability_contract").filter(|v| !v.is_null()) {
+                let mut contract_stage: Option<&'static str> = None;
+                if let Some(bp) = parsed_bypass_proof {
+                    let norm_origin = state
+                        .resolve_observation_by_artifact(&bp.bypassed_artifact_hash)
+                        .and_then(|o| holmes_kernel::normalize_web_origin_url(&o.origin))
+                        .or_else(|| {
+                            req_str(&args, "target")
+                                .ok()
+                                .and_then(|t| holmes_kernel::normalize_web_origin_url(&t))
+                        })
+                        .ok_or_else(|| {
+                            "`bypass_proof` requires a valid http(s) origin on `target` or cited artifact".to_string()
+                        })?;
+                    let family = match bp.bypass_layer {
+                        holmes_kernel::BypassLayer::AmbientPerimeter => {
+                            holmes_kernel::CapabilityFamily::ClientIdentityOrFilterBypass
+                        }
+                        holmes_kernel::BypassLayer::RoutingAndAcl => {
+                            if bp.wire_ops.iter().any(|op| {
+                                matches!(op, holmes_kernel::WireTransformOp::RewritePath { .. })
+                            }) {
+                                holmes_kernel::CapabilityFamily::PathNormalizationBypass
+                            } else {
+                                holmes_kernel::CapabilityFamily::ClientIdentityOrFilterBypass
+                            }
+                        }
+                        holmes_kernel::BypassLayer::ParserAndFilter => {
+                            holmes_kernel::CapabilityFamily::Custom(
+                                "parser_or_filter_bypass".into(),
+                            )
+                        }
+                        holmes_kernel::BypassLayer::StateAndPrivilegePivot => {
+                            holmes_kernel::CapabilityFamily::CrossTenantStateWrite
+                        }
+                    };
+                    let material_ref = if !bp.wire_ops.is_empty() {
+                        Some(holmes_kernel::CapabilityMaterialRef::WireTransform {
+                            material: Box::new(holmes_kernel::WireTransformMaterial {
+                                source_finding_id: prim_id.clone(),
+                                anchor_artifact_hash: Some(bp.bypassed_artifact_hash.clone()),
+                                ops: bp.wire_ops.clone(),
+                            }),
+                        })
+                    } else {
+                        None
+                    };
+                    let principal = opt_str(&args, "principal")
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let mut contract = holmes_kernel::CapabilityContract::new(
+                        family,
+                        holmes_kernel::TargetScope::ExactOrigin {
+                            origin: norm_origin,
+                            path_prefix: None,
+                        },
+                        std::collections::BTreeMap::new(),
+                        material_ref,
+                        false,
+                        state.credential_epoch,
+                        None,
+                    );
+                    contract.layer = Some(bp.bypass_layer);
+                    contract.principal = principal;
+                    contract.verification_stage =
+                        Some(holmes_kernel::CapabilityVerificationStage::Candidate);
+                    contract.proof_kind =
+                        Some(holmes_kernel::CapabilityProofKind::CandidateDifferential);
+                    contract.proof_artifacts = std::collections::BTreeSet::from([
+                        bp.blocked_artifact_hash.clone(),
+                        bp.bypassed_artifact_hash.clone(),
+                    ]);
+                    contract.tactical_recipe = bp.tactical_recipe.clone();
+                    contract.bypass_proof = Some(Box::new(bp));
+                    contract.created_by_actor = Some(ctx.actor);
+                    state = store
+                        .bind_capability_contract(ctx.actor, &ctx.actor_id, &prim_id, contract)
+                        .map_err(|e| e.to_string())?;
+                    contract_bound = true;
+                    contract_stage = Some("candidate");
+                } else if let Some(raw_cc) =
+                    args.get("capability_contract").filter(|v| !v.is_null())
+                {
                     let mut contract =
                         parse_capability_contract_value(raw_cc, state.credential_epoch, verified)?;
                     if !matches!(ctx.actor, ActorRole::Operator | ActorRole::Runtime) && !verified {
                         contract.verified = false;
+                        contract.verification_stage =
+                            Some(holmes_kernel::CapabilityVerificationStage::Candidate);
                     }
                     state = store
                         .bind_capability_contract(ctx.actor, &ctx.actor_id, &prim_id, contract)
@@ -396,6 +505,9 @@ impl ToolExecutor {
                 let mut out = json!({ "revision": state.revision });
                 if contract_bound {
                     out["capability_contract_bound"] = json!(true);
+                }
+                if let Some(stage) = contract_stage {
+                    out["verification_stage"] = json!(stage);
                 }
                 Ok((out, None))
             }

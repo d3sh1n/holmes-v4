@@ -81,6 +81,7 @@ impl RuntimeBroker {
                 intel_usage: None,
                 denial_kind: Some(DenialKind::RiskGateDenied),
                 attempt_id: None,
+                capability_receipts: Vec::new(),
             });
             return Err(RuntimeError::Denied(reason));
         }
@@ -121,6 +122,7 @@ impl RuntimeBroker {
                 intel_usage: None,
                 denial_kind: Some(DenialKind::RiskGateDenied),
                 attempt_id: None,
+                capability_receipts: Vec::new(),
             });
             return Err(RuntimeError::Denied(reason));
         }
@@ -189,6 +191,7 @@ impl RuntimeBroker {
                 intel_usage: None,
                 denial_kind: Some(denial_kind),
                 attempt_id: None,
+                capability_receipts: Vec::new(),
             });
             return Err(err);
         }
@@ -231,6 +234,7 @@ impl RuntimeBroker {
                     intel_usage: None,
                     denial_kind: Some(denial_kind),
                     attempt_id: None,
+                    capability_receipts: Vec::new(),
                 });
                 return Err(err);
             }
@@ -387,6 +391,7 @@ impl RuntimeBroker {
             intel_usage: None,
             denial_kind: None,
             attempt_id: None,
+            capability_receipts: Vec::new(),
         })?;
 
         let _ = self.events.send(RuntimeEvent::ExecutionFinished {
@@ -519,6 +524,7 @@ impl RuntimeBroker {
                     envelope_verdict: None,
                     business_code: None,
                     attempt_id: eff_attempt,
+                    explicit_ban_signature: false,
                 };
                 if observation.validate().is_err() {
                     continue;
@@ -635,6 +641,7 @@ impl RuntimeBroker {
                 intel_usage: None,
                 denial_kind: Some(DenialKind::RiskGateDenied),
                 attempt_id: None,
+                capability_receipts: Vec::new(),
             });
             return Err(RuntimeError::Denied(reason));
         }
@@ -812,6 +819,7 @@ impl RuntimeBroker {
                 intel_usage: None,
                 denial_kind: Some(DenialKind::RiskGateDenied),
                 attempt_id: None,
+                capability_receipts: Vec::new(),
             });
             return Err(RuntimeError::Denied(reason));
         }
@@ -837,6 +845,7 @@ impl RuntimeBroker {
                 intel_usage: None,
                 denial_kind: Some(DenialKind::RiskGateDenied),
                 attempt_id: None,
+                capability_receipts: Vec::new(),
             });
             return Err(RuntimeError::Denied(reason));
         }
@@ -869,6 +878,7 @@ impl RuntimeBroker {
                         intel_usage: None,
                         denial_kind: Some(DenialKind::RiskGateDenied),
                         attempt_id: None,
+                        capability_receipts: Vec::new(),
                     });
                     return Err(RuntimeError::Denied(reason));
                 }
@@ -920,6 +930,7 @@ impl RuntimeBroker {
                 intel_usage: None,
                 denial_kind: Some(denial_kind),
                 attempt_id: None,
+                capability_receipts: Vec::new(),
             });
             return Err(err);
         }
@@ -957,6 +968,7 @@ impl RuntimeBroker {
                     intel_usage: None,
                     denial_kind: Some(denial_kind),
                     attempt_id: None,
+                    capability_receipts: Vec::new(),
                 });
                 return Err(err);
             }
@@ -1109,6 +1121,7 @@ impl RuntimeBroker {
             intel_usage: None,
             denial_kind: None,
             attempt_id: None,
+            capability_receipts: Vec::new(),
         })?;
         let _ = self.events.send(RuntimeEvent::ExecutionFinished {
             case_id: updated.case_id.clone(),

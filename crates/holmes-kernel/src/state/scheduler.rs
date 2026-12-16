@@ -81,13 +81,68 @@ impl CaseState {
     /// this downstream intent declares explicit `required_capabilities` (which are verified right
     /// below), we allow the chain to advance once those capabilities have genuinely been acquired
     /// rather than deadlocking the entire downstream graph!
-    fn has_satisfied_capability_for_target(
+    /// True when `req_cap` names a built-in, read-only local source-audit tool/proof capability
+    /// rather than an unlocked target-side security primitive (e.g. `auth_session`, `ssrf_pivot`).
+    pub fn is_builtin_whitebox_capability(req_cap: &str) -> bool {
+        let norm: String = req_cap
+            .trim()
+            .chars()
+            .map(|c| {
+                if c == '-' || c.is_whitespace() {
+                    '_'
+                } else {
+                    c.to_ascii_lowercase()
+                }
+            })
+            .collect();
+        matches!(
+            norm.as_str(),
+            "repo_read"
+                | "fs_read"
+                | "code_read"
+                | "source_read"
+                | "source_access"
+                | "read_repo"
+                | "static_code_proof"
+                | "static_analysis"
+                | "code_graph"
+                | "whitebox_code"
+                | "local_analysis"
+        )
+    }
+
+    pub(crate) fn has_satisfied_capability_for_target(
         &self,
         intent_target: Option<&str>,
         req_cap: &str,
         consolidated: &BTreeSet<String>,
         now_ms: u64,
     ) -> bool {
+        if self.has_repo_target()
+            && Self::is_builtin_whitebox_capability(req_cap)
+            && (self.is_pure_whitebox()
+                || intent_target.is_none_or(|t| {
+                    let tr = t.trim();
+                    tr.is_empty()
+                        || tr == "*"
+                        || crate::projection::split_target_spec_atoms(tr)
+                            .into_iter()
+                            .any(|atom| {
+                                crate::projection::parse_repo_target_atom(atom).is_some_and(
+                                    |(rid, _)| {
+                                        self.targets.values().any(|spec| match spec {
+                                            crate::TargetSpec::RepoPath { id, .. } => {
+                                                id.eq_ignore_ascii_case(rid)
+                                            }
+                                            _ => false,
+                                        })
+                                    },
+                                )
+                            })
+                }))
+        {
+            return true;
+        }
         self.primitives.values().any(|p| {
             if p.invalidated {
                 return false;
@@ -124,6 +179,24 @@ impl CaseState {
                     crate::capability::CapabilityFamily::WorkflowHandle => {
                         req_cap.to_ascii_lowercase().contains("handle")
                             || req_cap.to_ascii_lowercase().contains("token")
+                    }
+                    crate::capability::CapabilityFamily::ClientIdentityOrFilterBypass => {
+                        let lc = req_cap.to_ascii_lowercase();
+                        lc.contains("bypass")
+                            || lc.contains("perimeter")
+                            || lc.contains("xff")
+                            || lc.contains("filter")
+                            || lc.contains("ip_spoof")
+                    }
+                    crate::capability::CapabilityFamily::CrossTenantStateWrite => {
+                        let lc = req_cap.to_ascii_lowercase();
+                        lc.contains("state_write")
+                            || lc.contains("cross_tenant")
+                            || lc.contains("pollution")
+                    }
+                    crate::capability::CapabilityFamily::PathNormalizationBypass => {
+                        let lc = req_cap.to_ascii_lowercase();
+                        lc.contains("path") || lc.contains("traversal") || lc.contains("bypass")
                     }
                     crate::capability::CapabilityFamily::Custom(c) => {
                         capability_matches(c, req_cap)
@@ -278,6 +351,21 @@ impl CaseState {
                         }
                     }
                 }
+                // Streaming Capability Unblocking (`v4.6.1` `VC4`):
+                // When an upstream reconnaissance intent (`Explore | ModuleMap`) is actively
+                // `Claimed`, do not stall downstream `Phase 2` business/file/BOLA intents for 15+
+                // minutes once explicit capability prerequisites AND `>= 5` non-static API routes
+                // (or the downstream target route itself) are already observed on the origin!
+                Some(dep)
+                    if dep.status == IntentStatus::Claimed
+                        && matches!(
+                            dep.kind,
+                            crate::cognition::IntentKind::Explore
+                                | crate::cognition::IntentKind::ModuleMap
+                        )
+                        && (!intent.required_capabilities.is_empty()
+                            || !intent.prerequisites.is_empty())
+                        && self.has_streaming_recon_route_readiness(intent, dep) => {}
                 _ => return false,
             }
         }
@@ -363,7 +451,9 @@ impl CaseState {
         if intent.created_by_role == Some(ActorRole::Runtime) {
             match intent.system1_origin {
                 Some(
-                    System1IntentOrigin::CapabilityUnlockStrike
+                    System1IntentOrigin::PerimeterCircuitBreaker
+                    | System1IntentOrigin::VerifiedBypassChain
+                    | System1IntentOrigin::CapabilityUnlockStrike
                     | System1IntentOrigin::KernelAutoBridgedGapChain,
                 ) => return 1,
                 Some(
@@ -412,6 +502,13 @@ impl CaseState {
         if intent.fast_settlement_only && intent.priority <= 45 {
             return 5;
         }
+        // `v4.6.3` `BP3`: Promote any `IntentKind::Chain` (or explicit `source_primitive_ids`
+        // chain) referencing >= 1 verified, usable, non-`AuthSession` `CapabilityContract` to Band 1
+        // provided the target Origin is not `HardBlocked`, has no composition conflict, and did not
+        // previously fail (`AppliedButBlocked` / `ConflictRejected`) on the same target.
+        if self.intent_qualifies_for_verified_bypass_band1(intent, 0) {
+            return 1;
+        }
         match intent.kind {
             IntentKind::DeepStrike
             | IntentKind::DeepDive
@@ -441,6 +538,55 @@ impl CaseState {
                 if gap.target_invariant_id.is_some() {
                     delta += 12;
                 }
+            }
+        }
+
+        // 2b. Breakthrough momentum bonus (`+35`, `v4.6.3` `BP3`) when target matches a
+        //     `SurfaceBlockRecord` cracked by an active verified non-`AuthSession` capability.
+        if let Some(raw_t) = intent.target.as_deref()
+            && let Some(norm_orig) = self.resolve_target_in_scope_web_origin(Some(raw_t))
+        {
+            let target_path = raw_t
+                .split_whitespace()
+                .last()
+                .and_then(|u| url::Url::parse(u).ok())
+                .map(|u| crate::model::endpoint_path_template(u.path()));
+            let has_cracked_surface = self.surface_block_records.values().any(|rec| {
+                if !rec.origin.eq_ignore_ascii_case(&norm_orig) {
+                    return false;
+                }
+                if let Some(ref tp) = target_path
+                    && rec.path_template != *tp
+                    && rec.path_template != "/"
+                {
+                    return false;
+                }
+                self.capability_contracts.iter().any(|(pid, cc)| {
+                    cc.family != crate::capability::CapabilityFamily::AuthSession
+                        && self
+                            .primitives
+                            .get(pid)
+                            .is_some_and(|p| p.verified && !p.invalidated)
+                        && cc.is_usable_at(self.credential_epoch, 0)
+                        && cc.covers_origin_or_target(&norm_orig, &self.cross_origin_trust_edges)
+                        && matches!(
+                            (cc.effective_layer(), rec.gate_kind),
+                            (
+                                crate::capability::BypassLayer::AmbientPerimeter,
+                                crate::model::SurfaceGateKind::IpOrRateGate
+                            ) | (
+                                crate::capability::BypassLayer::RoutingAndAcl,
+                                crate::model::SurfaceGateKind::RoleOrAclGate
+                                    | crate::model::SurfaceGateKind::AuthSessionGate
+                            ) | (
+                                crate::capability::BypassLayer::ParserAndFilter,
+                                crate::model::SurfaceGateKind::FilterOrValidatorGate
+                            )
+                        )
+                })
+            });
+            if has_cracked_surface {
+                delta += 35;
             }
         }
 
@@ -578,8 +724,11 @@ impl CaseState {
             };
         }
         let downstream_unlocks = self.estimate_downstream_prerequisite_unlock_count(intent);
-        if downstream_unlocks > 0 {
-            delta += (downstream_unlocks.min(4) as i64) * 5;
+        let one_hop_bonus = ((downstream_unlocks.min(4) as i64) * 5).clamp(0, 20);
+        let bwd_discount = self.compute_backward_subgoal_discount_delta(intent, 0);
+        let combined_unlock_bonus = one_hop_bonus.max(bwd_discount).clamp(0, 30);
+        if combined_unlock_bonus > 0 {
+            delta += combined_unlock_bonus;
         }
         if !self.attempts.is_empty() {
             let exp_cost = self.estimate_intent_expected_cost(intent, intent.target.as_deref());
@@ -613,11 +762,27 @@ impl CaseState {
                 (1020 + prio_offset + aging).clamp(1000, 1100)
             }
             1 => {
-                let base = match intent.system1_origin {
-                    Some(System1IntentOrigin::CapabilityUnlockStrike) => 760,
-                    Some(System1IntentOrigin::KernelAutoBridgedGapChain) => 740,
+                if intent.system1_origin == Some(System1IntentOrigin::PerimeterCircuitBreaker) {
+                    return 795;
+                }
+                let aging = ((wait_ms / 180_000) as i64 * 5).min(30);
+                match intent.system1_origin {
+                    Some(System1IntentOrigin::VerifiedBypassChain) => {
+                        let prio_off = ((intent.priority.clamp(160, 220) - 160) / 12) as i64;
+                        (745 + prio_off + aging).clamp(745, 780)
+                    }
+                    Some(System1IntentOrigin::CapabilityUnlockStrike) => {
+                        (760 + aging).clamp(700, 790)
+                    }
+                    Some(System1IntentOrigin::KernelAutoBridgedGapChain) => {
+                        (740 + aging).clamp(700, 790)
+                    }
+                    _ if self.intent_qualifies_for_verified_bypass_band1(intent, now_ms) => {
+                        let prio_off = ((intent.priority.clamp(120, 180) - 120) / 12) as i64;
+                        (735 + prio_off + aging).clamp(735, 770)
+                    }
                     _ => {
-                        if intent.id.starts_with("int-cap-strike-")
+                        let base = if intent.id.starts_with("int-cap-strike-")
                             || intent.id.starts_with("int-cap-unlock-")
                         {
                             760
@@ -625,11 +790,10 @@ impl CaseState {
                             740
                         } else {
                             720
-                        }
+                        };
+                        (base + aging).clamp(700, 790)
                     }
-                };
-                let aging = ((wait_ms / 180_000) as i64 * 5).min(30);
-                (base + aging).clamp(700, 790)
+                }
             }
             2 => {
                 let base = if intent.system1_origin == Some(System1IntentOrigin::EpochSurfaceRecon)
@@ -794,6 +958,7 @@ impl CaseState {
                     || !self.is_intent_blocked_by_closed_hypothesis(intent)
             })
             .filter(|intent| self.is_intent_dag_ready_at(intent, now_ms))
+            .filter(|intent| !self.is_intent_blocked_by_origin_perimeter_at(intent, now_ms))
             .filter(|intent| match &intent.affinity {
                 IntentAffinity::Stateless => true,
                 IntentAffinity::Sticky { worker_id: owner } => owner == worker_id,
@@ -826,10 +991,14 @@ impl CaseState {
             let eff_band_b = if starved_map_b { 3 } else { band_b };
             let p0_a = band_a == 0;
             let p0_b = band_b == 0;
+            let is_rescue_a =
+                a.system1_origin == Some(System1IntentOrigin::PerimeterCircuitBreaker);
+            let is_rescue_b =
+                b.system1_origin == Some(System1IntentOrigin::PerimeterCircuitBreaker);
             let verify_deprioritized_a =
-                has_starved_business && a.kind == IntentKind::Verify && !p0_a;
+                has_starved_business && a.kind == IntentKind::Verify && !p0_a && !is_rescue_a;
             let verify_deprioritized_b =
-                has_starved_business && b.kind == IntentKind::Verify && !p0_b;
+                has_starved_business && b.kind == IntentKind::Verify && !p0_b && !is_rescue_b;
             let phase_a = self.effective_tactical_phase(a, now_ms);
             let phase_b = self.effective_tactical_phase(b, now_ms);
             let intra_band_verified_chain_a = a.kind == IntentKind::Chain
@@ -972,6 +1141,8 @@ impl CaseState {
                         intent.priority.clamp(120, 160)
                     }
                 }
+                Some(System1IntentOrigin::PerimeterCircuitBreaker) => 245,
+                Some(System1IntentOrigin::VerifiedBypassChain) => intent.priority.clamp(175, 220),
                 Some(System1IntentOrigin::CompletionSweep) => intent.priority.clamp(100, 120),
                 Some(_) => intent.priority.clamp(190, 220),
                 None => intent.priority,
@@ -1084,6 +1255,10 @@ impl CaseState {
             "cookie flag",
             "httponly",
             "samesite",
+            "cors ",
+            "cors-",
+            "cors header",
+            "access-control-allow-origin",
         ]
         .iter()
         .any(|kw| title_lc.contains(kw) || desc_lc.contains(kw));
@@ -1102,6 +1277,8 @@ impl CaseState {
             "deserializ",
             "ssti",
             "xxe",
+            "account takeover",
+            "credential theft",
         ]
         .iter()
         .any(|kw| title_lc.contains(kw) || desc_lc.contains(kw));
@@ -1592,7 +1769,15 @@ impl CaseState {
     /// Resolve a raw intent `target` (origin, bare host[:port], or full endpoint URL) to its
     /// canonical `TargetSpec::WebOrigin` in `self.targets`, if present.
     pub fn resolve_target_in_scope_web_origin(&self, raw_target: Option<&str>) -> Option<String> {
-        let raw = raw_target?.trim();
+        let mut raw = raw_target?.trim();
+        if let Some((verb, rest)) = raw.split_once(char::is_whitespace)
+            && matches!(
+                verb.to_ascii_uppercase().as_str(),
+                "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
+            )
+        {
+            raw = rest.trim();
+        }
         if raw.is_empty() || raw == "*" {
             return None;
         }
@@ -1722,5 +1907,170 @@ impl CaseState {
         let cur_concrete =
             self.origin_concrete_business_op_count_at_epoch(&norm_origin, self.credential_epoch);
         substantive.saturating_add(cur_concrete) < 5
+    }
+
+    /// True when a downstream `Intent` depending on an actively `Claimed` `Explore | ModuleMap`
+    /// intent already has `>= 5` non-static API route templates observed on the origin, or its
+    /// explicit target route path is already present in `self.endpoints` (`v4.6.1` `VC4`).
+    pub fn has_streaming_recon_route_readiness(&self, intent: &Intent, dep: &Intent) -> bool {
+        let origin_opt = self
+            .resolve_target_in_scope_web_origin(intent.target.as_deref())
+            .or_else(|| self.resolve_target_in_scope_web_origin(dep.target.as_deref()));
+        let Some(norm_origin) = origin_opt else {
+            return false;
+        };
+        if let Some(raw_target) = intent.target.as_deref()
+            && let Ok(parsed) = url::Url::parse(raw_target.trim())
+            && parsed.path() != "/"
+            && !parsed.path().is_empty()
+        {
+            let tpl = crate::endpoint_path_template(parsed.path());
+            let exact_key = format!("{norm_origin}{tpl}");
+            if self.endpoints.contains_key(&exact_key)
+                || self.endpoints.values().any(|n| {
+                    n.origin.eq_ignore_ascii_case(&norm_origin)
+                        && (n.path_template == tpl || n.path_template.starts_with(&tpl))
+                })
+            {
+                return true;
+            }
+        }
+        let non_static_routes = self
+            .endpoints
+            .values()
+            .filter(|n| {
+                n.origin.eq_ignore_ascii_case(&norm_origin)
+                    && !is_static_asset_path(&n.path_template)
+            })
+            .count();
+        non_static_routes >= 5
+    }
+
+    /// True when `intent` is a `Chain` referencing `>= 1` verified, usable, non-`AuthSession`
+    /// capability without composition conflicts, `HardBlocked` origin, or prior target failures (`v4.6.3` `BP3`).
+    pub fn intent_qualifies_for_verified_bypass_band1(&self, intent: &Intent, now_ms: u64) -> bool {
+        if intent.kind != IntentKind::Chain || intent.source_primitive_ids.is_empty() {
+            return false;
+        }
+        if let Some(norm_origin) = self.resolve_target_in_scope_web_origin(intent.target.as_deref())
+            && self
+                .origin_perimeter_states
+                .get(&norm_origin)
+                .is_some_and(|s| s.is_hard_blocked_at(now_ms))
+        {
+            return false;
+        }
+        let target_str = intent.target.as_deref().unwrap_or("");
+        let has_verified_non_auth = intent.source_primitive_ids.iter().any(|pid| {
+            self.primitives
+                .get(pid)
+                .is_some_and(|p| p.verified && !p.invalidated)
+                && self.capability_contracts.get(pid).is_some_and(|cc| {
+                    cc.family != crate::capability::CapabilityFamily::AuthSession
+                        && cc.is_usable_at(self.credential_epoch, now_ms)
+                })
+        });
+        if !has_verified_non_auth {
+            return false;
+        }
+        if !target_str.is_empty()
+            && intent
+                .source_primitive_ids
+                .iter()
+                .all(|pid| self.has_capability_failed_on_target(pid, target_str))
+        {
+            return false;
+        }
+        let prim_ids: Vec<String> = intent.source_primitive_ids.iter().cloned().collect();
+        crate::capability::check_primitive_composition_compatibility(
+            &prim_ids,
+            &self.primitives,
+            &self.capability_contracts,
+            &self.targets,
+            &self.cross_origin_trust_edges,
+            target_str,
+            "GET",
+            self.credential_epoch,
+            now_ms,
+        )
+        .is_ok()
+    }
+
+    /// True when `intent` targets an Origin currently blocked/diagnosing/hard-blocked (or in
+    /// `ProvisionalClear` for a mutating/high-risk intent), unless exempt (`v4.6.1`–`v4.6.3`).
+    pub fn is_intent_blocked_by_origin_perimeter(&self, intent: &Intent) -> bool {
+        self.is_intent_blocked_by_origin_perimeter_at(intent, 0)
+    }
+
+    pub fn is_intent_blocked_by_origin_perimeter_at(&self, intent: &Intent, now_ms: u64) -> bool {
+        use crate::model::OriginPerimeterState;
+        if intent.id.starts_with("int-perimeter-unblock-")
+            || intent.system1_origin == Some(System1IntentOrigin::PerimeterCircuitBreaker)
+            || self.is_p0_command_or_verified_goal(intent)
+        {
+            return false;
+        }
+        let Some(norm_origin) = self.resolve_target_in_scope_web_origin(intent.target.as_deref())
+        else {
+            return false;
+        };
+        let Some(pstate) = self.origin_perimeter_states.get(&norm_origin) else {
+            return false;
+        };
+        if pstate.is_clear() {
+            return false;
+        }
+        // During `ProvisionalClear`, always hold mutating/high-risk intents until 2 clean reads
+        // promote the origin to `VerifiedClear` (WCP §5), even if an earlier ambient bypass exists.
+        if let OriginPerimeterState::ProvisionalClear { .. } = pstate {
+            let explicit_write_target = intent.target.as_deref().is_some_and(|t| {
+                let up = t.trim().to_ascii_uppercase();
+                up.starts_with("POST ")
+                    || up.starts_with("PUT ")
+                    || up.starts_with("PATCH ")
+                    || up.starts_with("DELETE ")
+            });
+            if explicit_write_target || is_session_mutating_intent(intent) {
+                return true;
+            }
+            return matches!(
+                intent.kind,
+                IntentKind::DeepStrike | IntentKind::Chain | IntentKind::ProbeSynthesis
+            );
+        }
+        if self
+            .has_active_ambient_perimeter_bypass(&norm_origin, now_ms)
+            .is_some()
+        {
+            return false;
+        }
+        let has_verified_bypass_prim = intent.source_primitive_ids.iter().any(|pid| {
+            self.primitives
+                .get(pid)
+                .is_some_and(|p| p.verified && !p.invalidated)
+                && self.capability_contracts.get(pid).is_some_and(|cc| {
+                    cc.is_usable_at(self.credential_epoch, now_ms)
+                        && cc.family
+                            == crate::capability::CapabilityFamily::ClientIdentityOrFilterBypass
+                })
+        });
+        if has_verified_bypass_prim {
+            return false;
+        }
+        match pstate {
+            OriginPerimeterState::Clear
+            | OriginPerimeterState::VerifiedClear { .. }
+            | OriginPerimeterState::ProvisionalClear { .. } => false,
+            OriginPerimeterState::Blocked { .. }
+            | OriginPerimeterState::Diagnosing { .. }
+            | OriginPerimeterState::HardBlocked { .. } => true,
+        }
+    }
+
+    pub fn chained_from_finding_ids(&self, finding_id: &str) -> BTreeSet<String> {
+        self.finding_chained_from
+            .get(finding_id)
+            .cloned()
+            .unwrap_or_default()
     }
 }

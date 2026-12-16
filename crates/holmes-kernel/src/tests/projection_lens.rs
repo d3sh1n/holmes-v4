@@ -911,6 +911,7 @@ fn issue_87_object_id_slot_shape_and_cross_origin_coverage_aggregation() {
             envelope_verdict: None,
             business_code: None,
             attempt_id: None,
+            explicit_ban_signature: false,
         }
     };
     store
@@ -1097,6 +1098,7 @@ fn issue_89_multi_host_discovery_isolation_soft404_guard_and_raw_query_rewrite()
             envelope_verdict: None,
             business_code: None,
             attempt_id: None,
+            explicit_ban_signature: false,
         }
     };
 
@@ -1538,6 +1540,7 @@ fn issue_91_cross_origin_gap_isolation_reverse_unbridging_program_cleanup_and_to
                 intel_usage: None,
                 denial_kind: None,
                 attempt_id: None,
+                capability_receipts: Vec::new(),
             })
             .unwrap();
     }
@@ -2279,6 +2282,7 @@ fn convergence_target_algebra_companion_prefix_wire_and_dag_exhausted_semantics(
         envelope_verdict: None,
         business_code: None,
         attempt_id: None,
+        explicit_ban_signature: false,
     };
 
     // Single discovery batch on `:18080` emitting root `/auth/signup` + unprefixed & `/v1`-prefixed write routes.

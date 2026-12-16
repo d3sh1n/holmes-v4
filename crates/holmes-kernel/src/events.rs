@@ -6,7 +6,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::attempt::{Attempt, AttemptOutcome, AttemptTokenUsage, EvidenceLink};
-use crate::capability::{CapabilityContract, CrossOriginTrustEdge, PrerequisiteSet};
+use crate::capability::{
+    CapabilityContract, CrossOriginTrustEdge, FindingCapabilityYield, PrerequisiteSet,
+};
 use crate::cognition::{
     AnomalyLead, BlockedEdge, CognitionNote, DeadEnd, Gap, Goal, Hypothesis,
     ImplementationAssumption, Intent, Invariant, Primitive, ProductModel,
@@ -18,8 +20,8 @@ use crate::model::{
     ChatMessage, CrystallizedTool, DeferredDirection, DenyRule, DiscoveredAsset, DomainFixture,
     EndpointObservation, EnvelopeVerdict, ExecutionRecord, Finding, FindingCurationPatch,
     FiveDimOperationKey, ImportedTrafficSummary, OobCanaryRecord, OobHitSummary,
-    OriginProtocolExtractors, PendingChatHold, RequiredAxis, RiskCoverageEntry, TargetSpec,
-    VerificationReceipt,
+    OriginPerimeterState, OriginProtocolExtractors, OriginTransportProfile, PendingChatHold,
+    RequiredAxis, RiskCoverageEntry, TargetSpec, VerificationReceipt,
 };
 use crate::wire_plan::{
     DifferentialExperimentRecord, PendingMicroCritic, WirePlanExecution, WirePlanSpec,
@@ -498,6 +500,21 @@ pub enum Event {
         edge_id: String,
         edge: Box<CrossOriginTrustEdge>,
     },
+    // --- Compositional Chaining & Perimeter Resilience (`v4.6.1` `VC1`–`VC3`) ---
+    FindingChainBound {
+        finding_id: String,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        chained_from_finding_ids: BTreeSet<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        yields_capability: Option<Box<FindingCapabilityYield>>,
+    },
+    OriginTransportProfileUpserted {
+        profile: Box<OriginTransportProfile>,
+    },
+    OriginPerimeterStateUpdated {
+        origin: String,
+        state: OriginPerimeterState,
+    },
     /// Replay-only forward-compatibility catch-all (`#83`): strictly rejected with `Error::Denied`
     /// on live `CaseState::apply`, tolerated cleanly during cold replay (`apply_replay`).
     #[serde(other)]
@@ -581,6 +598,9 @@ impl Event {
             Self::CapabilityContractBound { .. } => "capability_contract_bound",
             Self::PrerequisiteSetBound { .. } => "prerequisite_set_bound",
             Self::CrossOriginTrustEdgeUpserted { .. } => "cross_origin_trust_edge_upserted",
+            Self::FindingChainBound { .. } => "finding_chain_bound",
+            Self::OriginTransportProfileUpserted { .. } => "origin_transport_profile_upserted",
+            Self::OriginPerimeterStateUpdated { .. } => "origin_perimeter_state_updated",
             Self::Unknown => "unknown",
         }
     }

@@ -1,4 +1,9 @@
 //! HTTPS `CONNECT` tunnel validation, TLS-handshake smuggling guard, and upstream HTTP/SOCKS5/TLS chaining.
+//!
+//! Note (`v4.6.3` `BP4`): `CONNECT` tunnels act as opaque end-to-end encrypted TLS passthrough
+//! without MITM interception; neither `CONNECT` tunnel payloads nor raw TCP streams are rewritten
+//! by `AmbientWirePipeline` (only plaintext `http://` forwarding in `listener.rs` and direct
+//! `RuntimeBroker` requests are rewritten).
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -110,6 +115,7 @@ pub(super) async fn relay_tls_only_tunnel<S: AsyncRead + AsyncWrite + Unpin>(
                 intel_usage: None,
                 denial_kind: Some(DenialKind::RiskGateDenied),
                 attempt_id: None,
+                capability_receipts: Vec::new(),
             };
             super::capture::stamp_proxy_execution_attempt_with_hint(&store, task_hint, &mut rec);
             if let Ok(updated) = store.record_execution(rec) {

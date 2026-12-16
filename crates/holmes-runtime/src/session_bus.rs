@@ -72,9 +72,27 @@ pub struct OriginSessionSlotState {
     pub scope_warning: ServerSessionScopeWarning,
 }
 
+/// Runtime-only / Vault-backed `0-Token` credential renewal recipe (`v4.6.1` `VC4`).
+/// Never written in cleartext to `events.jsonl`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRefreshRecipe {
+    pub origin: String,
+    pub profile_name: String,
+    pub method: String,
+    pub refresh_url: String,
+    #[serde(default)]
+    pub request_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub request_body: Option<String>,
+    #[serde(default)]
+    pub token_json_pointer: Option<String>,
+}
+
 #[derive(Default)]
 pub struct OriginSessionBus {
     slots: Mutex<BTreeMap<String, OriginSessionSlotState>>,
+    refresh_recipes: Mutex<BTreeMap<String, SessionRefreshRecipe>>,
+    pinned_user_agents: Mutex<BTreeMap<String, String>>,
 }
 
 fn normalize_host_or_origin_key(host_or_origin: &str) -> String {
@@ -136,6 +154,36 @@ pub fn is_principal_wide_revocation_path(path: &str) -> bool {
     ]
     .iter()
     .any(|seg| lc.contains(seg))
+}
+
+/// Extract `exp` timestamp (in milliseconds) from a 3-segment JWT without signature verification (`v4.6.1` `VC4`).
+pub fn extract_jwt_exp_ms(val: &str) -> Option<u64> {
+    let raw = val
+        .trim()
+        .strip_prefix("Bearer ")
+        .or_else(|| val.trim().strip_prefix("bearer "))
+        .unwrap_or(val.trim());
+    let parts: Vec<&str> = raw.split('.').collect();
+    if parts.len() != 3 || !raw.starts_with("eyJ") {
+        return None;
+    }
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(parts[1])
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(parts[1]))
+        .ok()?;
+    let payload: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let exp_raw = payload
+        .get("exp")
+        .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)))?;
+    // JWT `exp` is NumericDate (seconds since epoch); tolerate ms if already >= 1e12.
+    if exp_raw >= 1_000_000_000_000 {
+        Some(exp_raw)
+    } else if exp_raw > 0 {
+        Some(exp_raw.saturating_mul(1_000))
+    } else {
+        None
+    }
 }
 
 fn looks_like_structured_jwt(val: &str) -> (bool, bool) {
@@ -684,5 +732,54 @@ impl OriginSessionBus {
         let key = slot_map_key(origin, slot_id);
         let guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         guard.get(&key).cloned()
+    }
+
+    pub fn register_refresh_recipe(&self, recipe: SessionRefreshRecipe) {
+        let key = format!(
+            "{}:{}",
+            normalize_host_or_origin_key(&recipe.origin),
+            recipe.profile_name.trim().to_ascii_lowercase()
+        );
+        self.refresh_recipes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, recipe);
+    }
+
+    pub fn lookup_refresh_recipe(
+        &self,
+        origin_or_url: &str,
+        profile_name: &str,
+    ) -> Option<SessionRefreshRecipe> {
+        let host_key = normalize_host_or_origin_key(origin_or_url);
+        let prof_lc = profile_name.trim().to_ascii_lowercase();
+        let exact = format!("{host_key}:{prof_lc}");
+        let wildcard = format!("{host_key}:*");
+        let guard = self
+            .refresh_recipes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get(&exact).or_else(|| guard.get(&wildcard)).cloned()
+    }
+
+    pub fn pin_slot_user_agent(&self, origin_or_url: &str, slot_id: &str, ua: &str) {
+        let trimmed = ua.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let key = slot_map_key(origin_or_url, slot_id);
+        self.pinned_user_agents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, trimmed.to_string());
+    }
+
+    pub fn slot_pinned_user_agent(&self, origin_or_url: &str, slot_id: &str) -> Option<String> {
+        let key = slot_map_key(origin_or_url, slot_id);
+        self.pinned_user_agents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
     }
 }

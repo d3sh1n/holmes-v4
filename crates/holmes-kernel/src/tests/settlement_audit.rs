@@ -143,6 +143,7 @@ fn truth_gate_enforces_artifact_grounding_independent_verifier_and_operator_sign
         outcome: VerificationOutcome::Verified,
         summary: "self check".into(),
         repair_hint: None,
+        assurance_level: None,
         artifact_hashes: [verify_art.hash.clone()].into(),
         verified_at_ms: unix_millis(),
         max_severity: None,
@@ -170,6 +171,7 @@ fn truth_gate_enforces_artifact_grounding_independent_verifier_and_operator_sign
         outcome: VerificationOutcome::Verified,
         summary: "Fresh sandbox run reproduced DOUBLE_REFUND_CONFIRMED deterministically".into(),
         repair_hint: None,
+        assurance_level: None,
         artifact_hashes: [verify_art.hash.clone()].into(),
         verified_at_ms: unix_millis(),
         max_severity: None,
@@ -446,6 +448,7 @@ fn issue84_root_cause_consolidation_signed_immutability_truth_gate_detach_and_re
                 outcome: VerificationOutcome::Verified,
                 summary: "root verified".into(),
                 repair_hint: None,
+                assurance_level: None,
                 artifact_hashes: [ver_art.hash.clone()].into(),
                 verified_at_ms: 10,
                 max_severity: None,
@@ -514,6 +517,7 @@ fn issue84_root_cause_consolidation_signed_immutability_truth_gate_detach_and_re
                     outcome: VerificationOutcome::Verified,
                     summary: "self".into(),
                     repair_hint: None,
+                    assurance_level: None,
                     artifact_hashes: [ver_art.hash.clone()].into(),
                     verified_at_ms: 11,
                     max_severity: None,
@@ -538,6 +542,7 @@ fn issue84_root_cause_consolidation_signed_immutability_truth_gate_detach_and_re
                 outcome: VerificationOutcome::Verified,
                 summary: "instance verified".into(),
                 repair_hint: None,
+                assurance_level: None,
                 artifact_hashes: [ver_art.hash.clone()].into(),
                 verified_at_ms: 12,
                 max_severity: None,
@@ -874,6 +879,7 @@ fn slice_a1_issue84_review_guards_severity_cap_child_merge_64_cap_root_cause_loc
                 outcome: VerificationOutcome::Verified,
                 summary: "Verified parent".into(),
                 repair_hint: None,
+                assurance_level: None,
                 artifact_hashes: [art1.hash.clone()].into(),
                 verified_at_ms: 10,
                 max_severity: None,
@@ -921,6 +927,7 @@ fn slice_a1_issue84_review_guards_severity_cap_child_merge_64_cap_root_cause_loc
                 outcome: VerificationOutcome::Verified,
                 summary: "low ok".into(),
                 repair_hint: None,
+                assurance_level: None,
                 artifact_hashes: [art1.hash.clone()].into(),
                 verified_at_ms: 10,
                 max_severity: None,
@@ -1047,6 +1054,7 @@ fn slice_a1_issue84_review_guards_severity_cap_child_merge_64_cap_root_cause_loc
                 outcome: VerificationOutcome::Verified,
                 summary: "med ok".into(),
                 repair_hint: None,
+                assurance_level: None,
                 artifact_hashes: [art2.hash.clone()].into(),
                 verified_at_ms: 11,
                 max_severity: None,
@@ -1090,6 +1098,7 @@ fn slice_a1_issue84_review_guards_severity_cap_child_merge_64_cap_root_cause_loc
                 outcome: VerificationOutcome::Verified,
                 summary: "high ok".into(),
                 repair_hint: None,
+                assurance_level: None,
                 artifact_hashes: [art3.hash.clone()].into(),
                 verified_at_ms: 12,
                 max_severity: None,
@@ -1679,6 +1688,7 @@ fn issue_106_completion_audit_write_debt_and_needs_operator_review() {
         envelope_verdict: None,
         business_code: None,
         attempt_id: None,
+        explicit_ban_signature: false,
     };
     store
         .append_latest(
@@ -2063,10 +2073,12 @@ fn wave1_module_map_recon_mapped_and_narrowed_csrf_strictness() {
                 envelope_verdict: None,
                 business_code: None,
                 attempt_id: None,
+                explicit_ban_signature: false,
             }),
             intel_usage: None,
             denial_kind: None,
             attempt_id: None,
+            capability_receipts: Vec::new(),
         })
         .unwrap();
 
@@ -2109,10 +2121,12 @@ fn wave1_module_map_recon_mapped_and_narrowed_csrf_strictness() {
                 envelope_verdict: None,
                 business_code: None,
                 attempt_id: None,
+                explicit_ban_signature: false,
             }),
             intel_usage: None,
             denial_kind: None,
             attempt_id: None,
+            capability_receipts: Vec::new(),
         })
         .unwrap();
 

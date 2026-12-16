@@ -25,8 +25,11 @@ use holmes_kernel::{
     derive_program_seed_from_case,
 };
 use holmes_runtime::{
-    ApprovalHub, AsyncOobWakeupHook, PersistentOobConfig, PersistentOobDaemon, RuntimeBroker,
-    RuntimeEvent, SharedGlobalProxy,
+    ApprovalHub, AsyncOobWakeupHook, DEFAULT_MAX_UPLOAD_COMPRESSION_RATIO,
+    DEFAULT_MAX_UPLOAD_ENTRIES, DEFAULT_MAX_UPLOAD_RATIO_FLOOR_BYTES,
+    DEFAULT_MAX_UPLOAD_SINGLE_FILE_BYTES, DEFAULT_MAX_UPLOAD_UNPACK_BYTES,
+    DEFAULT_MAX_UPLOAD_ZIP_BYTES, PersistentOobConfig, PersistentOobDaemon, RuntimeBroker,
+    RuntimeEvent, SharedGlobalProxy, SourceZipExtractLimits,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -64,6 +67,70 @@ pub struct ActiveMissionProfile {
     pub sandbox_proxy_enabled: bool,
 }
 
+/// Server-side size and extraction limits for uploaded source `.zip` archives.
+///
+/// Defaults allow compressed uploads up to 5 GiB and total extracted size up to 25 GiB,
+/// overridable via `HOLMES_MAX_UPLOAD_*` environment variables (or [`AppState::with_upload_config`]
+/// in tests without mutating global process environment).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UploadConfig {
+    pub max_zip_bytes: u64,
+    pub extract_limits: SourceZipExtractLimits,
+}
+
+impl Default for UploadConfig {
+    fn default() -> Self {
+        Self {
+            max_zip_bytes: DEFAULT_MAX_UPLOAD_ZIP_BYTES,
+            extract_limits: SourceZipExtractLimits::default(),
+        }
+    }
+}
+
+impl UploadConfig {
+    pub fn from_env() -> Self {
+        let env_u64 = |key: &str, default: u64| {
+            std::env::var(key)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(default)
+        };
+        let env_usize = |key: &str, default: usize| {
+            std::env::var(key)
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(default)
+        };
+        let max_zip_bytes = env_u64("HOLMES_MAX_UPLOAD_ZIP_BYTES", DEFAULT_MAX_UPLOAD_ZIP_BYTES);
+        let max_total_bytes = env_u64(
+            "HOLMES_MAX_UPLOAD_UNPACK_BYTES",
+            DEFAULT_MAX_UPLOAD_UNPACK_BYTES.max(max_zip_bytes),
+        );
+        let max_single_file_bytes = env_u64(
+            "HOLMES_MAX_UPLOAD_SINGLE_FILE_BYTES",
+            DEFAULT_MAX_UPLOAD_SINGLE_FILE_BYTES.min(max_total_bytes),
+        );
+        Self {
+            max_zip_bytes,
+            extract_limits: SourceZipExtractLimits {
+                max_entries: env_usize("HOLMES_MAX_UPLOAD_ENTRIES", DEFAULT_MAX_UPLOAD_ENTRIES),
+                max_total_bytes,
+                max_single_file_bytes,
+                ratio_check_floor_bytes: env_u64(
+                    "HOLMES_MAX_UPLOAD_RATIO_FLOOR_BYTES",
+                    DEFAULT_MAX_UPLOAD_RATIO_FLOOR_BYTES,
+                ),
+                max_compression_ratio: env_u64(
+                    "HOLMES_MAX_UPLOAD_COMPRESSION_RATIO",
+                    DEFAULT_MAX_UPLOAD_COMPRESSION_RATIO,
+                ),
+            },
+        }
+    }
+}
+
 /// Per-Case live runtime state (broker, approval waiters, SSE broadcast channel, active mission).
 pub struct LiveCase {
     pub broker: RuntimeBroker,
@@ -85,6 +152,7 @@ pub struct AppState {
     pub estate_graph: Arc<dyn EstateGraphStore>,
     pub global_proxy: SharedGlobalProxy,
     pub oob_daemon: Arc<OnceCell<Arc<PersistentOobDaemon>>>,
+    pub upload_config: UploadConfig,
 }
 
 impl AppState {
@@ -127,6 +195,7 @@ impl AppState {
             estate_graph,
             global_proxy: Arc::new(std::sync::RwLock::new(global_proxy_cfg)),
             oob_daemon: Arc::new(OnceCell::new()),
+            upload_config: UploadConfig::from_env(),
         };
         let _ = state.evolution_store().ensure_seeded();
         state.sync_programs_and_migrate_orphans();
@@ -147,6 +216,11 @@ impl AppState {
     pub fn with_bound_addr(mut self, addr: std::net::SocketAddr) -> Self {
         self.bound_host = Some(addr.ip());
         self.bound_port = Some(addr.port());
+        self
+    }
+
+    pub fn with_upload_config(mut self, upload_config: UploadConfig) -> Self {
+        self.upload_config = upload_config;
         self
     }
 

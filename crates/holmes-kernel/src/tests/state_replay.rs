@@ -126,6 +126,7 @@ fn ledger_integrity_tamper_detection_cache_tail_replay_and_queries() {
             intel_usage: None,
             denial_kind: None,
             attempt_id: None,
+            capability_receipts: Vec::new(),
         })
         .unwrap();
 
@@ -194,6 +195,7 @@ fn ledger_integrity_tamper_detection_cache_tail_replay_and_queries() {
                 intel_usage: None,
                 denial_kind: None,
                 attempt_id: None,
+                capability_receipts: Vec::new(),
             })
             .is_err()
     );
@@ -252,6 +254,9 @@ fn ledger_integrity_tamper_detection_cache_tail_replay_and_queries() {
             end_line: 68,
             dataflow_summary: "Missing SELECT FOR UPDATE before enqueue".into(),
             harness_command: Some("cargo test refund_race".into()),
+            expect_harness_stdout_contains: None,
+            trace_spans: Vec::new(),
+            preconditions: Vec::new(),
         }
         .validate()
         .is_ok()
@@ -554,6 +559,7 @@ fn dot_only_ids_apex_suffixes_verified_merge_guard_and_attempt_count_preservatio
                 outcome: VerificationOutcome::Verified,
                 summary: "replayed ok".into(),
                 repair_hint: None,
+                assurance_level: None,
                 artifact_hashes: [art.hash.clone()].into(),
                 verified_at_ms: 1,
                 max_severity: None,
@@ -945,6 +951,7 @@ fn wave1_kernel_bans_program_narrowing_receipt_binding_and_ledger_guards() {
                 outcome: VerificationOutcome::Verified,
                 summary: "replayed S1".into(),
                 repair_hint: None,
+                assurance_level: None,
                 artifact_hashes: [art.hash.clone()].into(),
                 verified_at_ms: 2,
                 max_severity: None,
@@ -990,6 +997,7 @@ fn wave1_kernel_bans_program_narrowing_receipt_binding_and_ledger_guards() {
                         envelope_verdict: None,
                         business_code: None,
                         attempt_id: None,
+                        explicit_ban_signature: false,
                     },
                     EndpointObservation {
                         origin: "https://app.acme.test".into(),
@@ -1015,6 +1023,7 @@ fn wave1_kernel_bans_program_narrowing_receipt_binding_and_ledger_guards() {
                         envelope_verdict: None,
                         business_code: None,
                         attempt_id: None,
+                        explicit_ban_signature: false,
                     },
                     EndpointObservation {
                         origin: "https://app.acme.test".into(),
@@ -1040,6 +1049,7 @@ fn wave1_kernel_bans_program_narrowing_receipt_binding_and_ledger_guards() {
                         envelope_verdict: None,
                         business_code: None,
                         attempt_id: None,
+                        explicit_ban_signature: false,
                     },
                 ],
             },
@@ -1817,6 +1827,7 @@ fn issue_88_kernel_http_sequence_validation_needs_repair_folding_and_legacy_even
         extract_json_pointers: BTreeMap::new(),
         expect_json_pointer_equals: Default::default(),
         expect_json_pointer_ne_var: Default::default(),
+        ..Default::default()
     };
     assert!(
         VerificationSpec::HttpSequence {
@@ -1945,6 +1956,7 @@ fn issue_88_kernel_http_sequence_validation_needs_repair_folding_and_legacy_even
         outcome: VerificationOutcome::NeedsRepair,
         summary: "Original wire capture proved 200 join; static replay hit 409".into(),
         repair_hint: Some("Create fresh invite in Step 0 of http_sequence".into()),
+        assurance_level: None,
         artifact_hashes: [art.hash.clone()].into(),
         verified_at_ms: unix_millis(),
         max_severity: None,
@@ -2441,6 +2453,7 @@ fn issue_101_slice1_revision_observer_pulse_and_finding_verification_helpers() {
         outcome: VerificationOutcome::NeedsRepair,
         summary: "already ran this exact spec".into(),
         repair_hint: None,
+        assurance_level: None,
         artifact_hashes: BTreeSet::new(),
         verified_at_ms: 1,
         max_severity: None,

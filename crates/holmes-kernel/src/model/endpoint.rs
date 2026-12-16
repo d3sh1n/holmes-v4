@@ -248,6 +248,10 @@ pub struct EndpointObservation {
     pub envelope_verdict: Option<EnvelopeVerdict>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub business_code: Option<String>,
+    /// True when the runtime observed an explicit perimeter ban/rate-limit signature
+    /// (including SSE ban frames) in the HTTP response body or headers (`v4.6.3`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explicit_ban_signature: bool,
 }
 
 impl EndpointObservation {
@@ -271,7 +275,8 @@ impl EndpointObservation {
                     && self.req_body_keys.is_empty()
                     && !self.response_envelope_deny_hint
                     && self.envelope_verdict.is_none()
-                    && self.business_code.is_none()),
+                    && self.business_code.is_none()
+                    && !self.explicit_ban_signature),
             "the '*' method is reserved for discovered-but-unrequested routes",
         )?;
         ensure(

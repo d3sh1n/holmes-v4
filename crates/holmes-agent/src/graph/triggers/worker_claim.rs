@@ -271,15 +271,76 @@ pub fn evaluate_e2_worker_intent_claim(
         classify_intent_concurrency_lane(c.kind) != TacticalConcurrencyLane::Verify
             && state.intent_priority_band(c) <= 3
     });
+    // VC4: Cap `Phase3PerimeterHygiene` to <= 1 slot (`0` when `max_workers <= 2`) while any
+    // non-out-of-focus `Phase 1 / Phase 2` intent remains unfinished (`Open | Claimed`).
+    let has_unfinished_phase1_or_2 = state.intents.values().any(|i| {
+        matches!(i.status, IntentStatus::Open | IntentStatus::Claimed)
+            && !state.is_intent_out_of_focus(i)
+            && !i.parked_by_guard
+            && state.effective_tactical_phase(i, now_ms)
+                != holmes_kernel::TacticalPhase::Phase3PerimeterHygiene
+    });
+    let inflight_phase3 = active_inflight
+        .iter()
+        .filter(|i| {
+            state.effective_tactical_phase(i, now_ms)
+                == holmes_kernel::TacticalPhase::Phase3PerimeterHygiene
+        })
+        .count();
+    let phase3_slot_cap = if !has_unfinished_phase1_or_2 {
+        voi_caps.max_workers
+    } else if voi_caps.max_workers <= 2 {
+        0
+    } else {
+        1
+    };
+
     let candidates: Vec<&Intent> = lease_eligible
         .into_iter()
-        .filter(|c| match classify_intent_concurrency_lane(c.kind) {
-            TacticalConcurrencyLane::Recon => true,
-            TacticalConcurrencyLane::Verify => !has_core_work_waiting || inflight_verifies < 1,
-            TacticalConcurrencyLane::ExploitAndChain => {
-                inflight_exploit_and_chain < voi_caps.exploit_and_chain_cap
-                    && (c.kind != IntentKind::DeepStrike
-                        || inflight_strikes < voi_caps.deep_strike_cap)
+        .filter(|c| {
+            if state.effective_tactical_phase(c, now_ms)
+                == holmes_kernel::TacticalPhase::Phase3PerimeterHygiene
+                && !state.is_p0_command_or_verified_goal(c)
+                && inflight_phase3 >= phase3_slot_cap
+            {
+                return false;
+            }
+            match classify_intent_concurrency_lane(c.kind) {
+                TacticalConcurrencyLane::Recon => true,
+                TacticalConcurrencyLane::Verify => {
+                    c.system1_origin
+                        == Some(holmes_kernel::System1IntentOrigin::PerimeterCircuitBreaker)
+                        || !has_core_work_waiting
+                        || inflight_verifies < 1
+                }
+                TacticalConcurrencyLane::ExploitAndChain => {
+                    if inflight_exploit_and_chain >= voi_caps.exploit_and_chain_cap
+                        || (c.kind == IntentKind::DeepStrike
+                            && inflight_strikes >= voi_caps.deep_strike_cap)
+                    {
+                        return false;
+                    }
+                    // `v4.6.3` `WCP §6.2`: cap concurrent `IntentKind::Chain` per origin to `min(2, exploit_and_chain_cap)`.
+                    if c.kind == IntentKind::Chain {
+                        let per_origin_cap = voi_caps.exploit_and_chain_cap.clamp(1, 2);
+                        let cand_origins = extract_intent_lease_origins(state, c);
+                        let inflight_origin_chains = active_inflight
+                            .iter()
+                            .filter(|ai| {
+                                ai.kind == IntentKind::Chain
+                                    && shares_lease_origin(
+                                        state,
+                                        &cand_origins,
+                                        &extract_intent_lease_origins(state, ai),
+                                    )
+                            })
+                            .count();
+                        if inflight_origin_chains >= per_origin_cap {
+                            return false;
+                        }
+                    }
+                    true
+                }
             }
         })
         .collect();

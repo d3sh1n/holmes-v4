@@ -515,6 +515,7 @@ fn issue_85_method_aware_endpoint_coverage_survives_get_404_and_template_normali
         envelope_verdict: None,
         business_code: None,
         attempt_id: None,
+        explicit_ban_signature: false,
     };
     store
         .append_latest(
@@ -563,6 +564,7 @@ fn issue_85_method_aware_endpoint_coverage_survives_get_404_and_template_normali
         envelope_verdict: None,
         business_code: None,
         attempt_id: None,
+        explicit_ban_signature: false,
     };
     store
         .append_latest(
@@ -621,6 +623,7 @@ fn issue_85_method_aware_endpoint_coverage_survives_get_404_and_template_normali
         envelope_verdict: None,
         business_code: None,
         attempt_id: None,
+        explicit_ban_signature: false,
     };
     store
         .append_latest(
@@ -931,6 +934,7 @@ fn wave1_extract_operation_and_5d_penetration_ledger() {
             envelope_verdict: None,
             business_code: None,
             attempt_id: None,
+            explicit_ban_signature: false,
         }
     };
 
@@ -1328,6 +1332,7 @@ fn wave1_outer_gate_safety_anomaly_filter_valves_ids_and_completion_audit() {
         envelope_verdict: None,
         business_code: None,
         attempt_id: None,
+        explicit_ban_signature: false,
     };
 
     // 2. Authenticated `403` across 4 distinct routes MUST reach `HandlerReached` and NEVER cluster in `OuterGateEquivalenceClass`!
@@ -1856,6 +1861,7 @@ fn review_fix_5d_graphql_completion_audit_and_ids_outer_gate_decay_and_anon_call
                         intel_usage: None,
                         denial_kind: None,
                         attempt_id: None,
+                        capability_receipts: Vec::new(),
                     },
                 },
             )
@@ -1902,6 +1908,7 @@ fn review_fix_5d_graphql_completion_audit_and_ids_outer_gate_decay_and_anon_call
             envelope_verdict: None,
             business_code: None,
             attempt_id: None,
+            explicit_ban_signature: false,
         }
     };
 
@@ -2128,6 +2135,7 @@ fn review_fix_5d_graphql_completion_audit_and_ids_outer_gate_decay_and_anon_call
         envelope_verdict: None,
         business_code: None,
         attempt_id: None,
+        explicit_ban_signature: false,
     };
     let gate_art_a = store
         .store_artifact(
@@ -2383,6 +2391,7 @@ fn v42_stage1_physical_axes_operation_axes_event_hold_deferred_and_c1_gate() {
                     envelope_verdict: None,
                     business_code: None,
                     attempt_id: None,
+                    explicit_ban_signature: false,
                 }],
             },
         )
@@ -2783,6 +2792,7 @@ fn v42_stage1_physical_axes_operation_axes_event_hold_deferred_and_c1_gate() {
                     envelope_verdict: None,
                     business_code: None,
                     attempt_id: None,
+                    explicit_ban_signature: false,
                 }],
             },
         )
@@ -3149,6 +3159,7 @@ fn stage2_envelope_calibration_pending_chat_hold_and_state_flow_hardening() {
             intel_usage: None,
             denial_kind: Some(DenialKind::PendingChatHold),
             attempt_id: None,
+            capability_receipts: Vec::new(),
         })
         .unwrap();
     assert_eq!(
@@ -3452,6 +3463,7 @@ fn stage2_envelope_calibration_pending_chat_hold_and_state_flow_hardening() {
                         verifier_id: "verifier-1".into(),
                         outcome: VerificationOutcome::Inconclusive,
                         summary: format!("Transient timeout #{idx}"),
+                        assurance_level: None,
                         artifact_hashes: [auth_ambig_hash.clone()].into(),
                         verified_at_ms: 20_000 + idx,
                         verification_hash: Some(spec_hash.clone()),
@@ -3517,6 +3529,7 @@ fn stage2_envelope_calibration_pending_chat_hold_and_state_flow_hardening() {
                     verifier_id: "verifier-1".into(),
                     outcome: VerificationOutcome::Verified,
                     summary: "Confirmed".into(),
+                    assurance_level: None,
                     artifact_hashes: [auth_ambig_hash.clone()].into(),
                     verified_at_ms: 21_000,
                     verification_hash: Some(inst_spec.canonical_hash()),
@@ -3542,6 +3555,7 @@ fn stage2_envelope_calibration_pending_chat_hold_and_state_flow_hardening() {
                     verifier_id: "verifier-1".into(),
                     outcome: VerificationOutcome::Verified,
                     summary: "Instance confirmed".into(),
+                    assurance_level: None,
                     artifact_hashes: [auth_ambig_hash.clone()].into(),
                     verified_at_ms: 21_010,
                     verification_hash: Some(inst_spec.canonical_hash()),
@@ -3573,6 +3587,7 @@ fn stage2_envelope_calibration_pending_chat_hold_and_state_flow_hardening() {
                             verifier_id: "verifier-2".into(),
                             outcome: VerificationOutcome::Falsified,
                             summary: "Attempt mutate signed".into(),
+                            assurance_level: None,
                             artifact_hashes: [auth_ambig_hash.clone()].into(),
                             verified_at_ms: 22_000,
                             verification_hash: Some(inst_spec.canonical_hash()),
@@ -3601,6 +3616,7 @@ fn stage2_envelope_calibration_pending_chat_hold_and_state_flow_hardening() {
                         verifier_id: "verifier-2".into(),
                         outcome: VerificationOutcome::Falsified,
                         summary: "Attempt mutate signed instance".into(),
+                        assurance_level: None,
                         artifact_hashes: [auth_ambig_hash.clone()].into(),
                         verified_at_ms: 22_005,
                         verification_hash: Some(inst_spec.canonical_hash()),
@@ -3646,6 +3662,7 @@ fn stage2_envelope_calibration_pending_chat_hold_and_state_flow_hardening() {
                         verifier_id: "operator".into(),
                         outcome: VerificationOutcome::Verified,
                         summary: "Verify rejected".into(),
+                        assurance_level: None,
                         artifact_hashes: [auth_ambig_hash.clone()].into(),
                         verified_at_ms: 23_000,
                         verification_hash: None,
@@ -3673,6 +3690,7 @@ fn stage2_envelope_calibration_pending_chat_hold_and_state_flow_hardening() {
                         verifier_id: "operator".into(),
                         outcome: VerificationOutcome::Verified,
                         summary: "Verify rejected inst".into(),
+                        assurance_level: None,
                         artifact_hashes: [auth_ambig_hash.clone()].into(),
                         verified_at_ms: 23_001,
                         verification_hash: None,

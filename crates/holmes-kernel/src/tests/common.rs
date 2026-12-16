@@ -80,6 +80,7 @@ pub(super) fn ledger_obs(
         envelope_verdict: None,
         business_code: None,
         attempt_id: None,
+        explicit_ban_signature: false,
     }
 }
 
@@ -103,6 +104,7 @@ pub(super) fn ledger_exec(store: &CaseStore, id: u32, observation: EndpointObser
             intel_usage: None,
             denial_kind: None,
             attempt_id: None,
+            capability_receipts: Vec::new(),
         })
         .unwrap();
 }
@@ -155,6 +157,7 @@ pub(super) fn intel_record(
         intel_usage: usage,
         denial_kind: None,
         attempt_id: None,
+        capability_receipts: Vec::new(),
     }
 }
 
@@ -273,6 +276,7 @@ pub(super) fn record_wire_http_exchange(
         envelope_verdict,
         business_code,
         attempt_id: None,
+        explicit_ban_signature: false,
     };
     store
         .record_execution(ExecutionRecord {
@@ -297,6 +301,7 @@ pub(super) fn record_wire_http_exchange(
             intel_usage: None,
             denial_kind: None,
             attempt_id: None,
+            capability_receipts: Vec::new(),
         })
         .unwrap();
     meta.hash

@@ -286,7 +286,7 @@ impl RuntimeBroker {
                 }
             };
 
-            let step_body = match step.request.body.as_deref() {
+            let mut step_body = match step.request.body.as_deref() {
                 Some(raw_b) => match resolve_wire_plan_template(
                     raw_b,
                     &step_url,
@@ -365,6 +365,123 @@ impl RuntimeBroker {
                     idempotent_replay_safe: step.can_replay_on_resume(),
                 });
                 break;
+            }
+
+            if !step.request.multipart_parts.is_empty() {
+                let mut rendered_parts = Vec::with_capacity(step.request.multipart_parts.len());
+                let mut mp_missing = None;
+                for part in &step.request.multipart_parts {
+                    let fname = match part.filename.as_deref() {
+                        Some(raw_f) => match resolve_wire_plan_template(
+                            raw_f,
+                            &step_url,
+                            step_slot_hint.as_deref(),
+                            &self.session_bus,
+                            &cur_state,
+                            &live_vars,
+                            &mut frozen_bindings,
+                            &mut refreshable_nonce_vars,
+                        ) {
+                            Ok(sf) => Some(sf),
+                            Err(m) => {
+                                mp_missing = Some(m);
+                                break;
+                            }
+                        },
+                        None => None,
+                    };
+                    let val = match resolve_wire_plan_template(
+                        &part.value,
+                        &step_url,
+                        step_slot_hint.as_deref(),
+                        &self.session_bus,
+                        &cur_state,
+                        &live_vars,
+                        &mut frozen_bindings,
+                        &mut refreshable_nonce_vars,
+                    ) {
+                        Ok(sv) => sv,
+                        Err(m) => {
+                            mp_missing = Some(m);
+                            break;
+                        }
+                    };
+                    let val_b64 = match part.value_base64.as_deref() {
+                        Some(b64) => match resolve_wire_plan_template(
+                            b64,
+                            &step_url,
+                            step_slot_hint.as_deref(),
+                            &self.session_bus,
+                            &cur_state,
+                            &live_vars,
+                            &mut frozen_bindings,
+                            &mut refreshable_nonce_vars,
+                        ) {
+                            Ok(sb) => Some(sb),
+                            Err(m) => {
+                                mp_missing = Some(m);
+                                break;
+                            }
+                        },
+                        None => None,
+                    };
+                    rendered_parts.push(holmes_kernel::MultipartPartSpec {
+                        name: part.name.clone(),
+                        filename: fname,
+                        content_type: part.content_type.clone(),
+                        value: val,
+                        value_base64: val_b64,
+                    });
+                }
+                if let Some(missing) = mp_missing {
+                    plan_failed = true;
+                    failed_step_id = Some(step.step_id.clone());
+                    step_receipts.push(WirePlanStepReceipt {
+                        step_id: step.step_id.clone(),
+                        execution_id: None,
+                        artifact_hash: None,
+                        method: step.request.normalized_method(),
+                        resolved_url: step_url,
+                        auth_profile: step.auth_profile.clone(),
+                        status_code: None,
+                        envelope_verdict: None,
+                        skipped_by_guard: false,
+                        assertions_passed: false,
+                        failure_reason: Some(format!(
+                            "unresolved variable '{missing}' in multipart_parts"
+                        )),
+                        extracted_var_names: Vec::new(),
+                        idempotent_replay_safe: step.can_replay_on_resume(),
+                    });
+                    break;
+                }
+                match super::encode_multipart_form_data_raw(&rendered_parts) {
+                    Ok((ct, encoded_body)) => {
+                        interpolated_hdrs.retain(|k, _| !k.eq_ignore_ascii_case("content-type"));
+                        interpolated_hdrs.insert("Content-Type".into(), ct);
+                        step_body = Some(encoded_body);
+                    }
+                    Err(err) => {
+                        plan_failed = true;
+                        failed_step_id = Some(step.step_id.clone());
+                        step_receipts.push(WirePlanStepReceipt {
+                            step_id: step.step_id.clone(),
+                            execution_id: None,
+                            artifact_hash: None,
+                            method: step.request.normalized_method(),
+                            resolved_url: step_url,
+                            auth_profile: step.auth_profile.clone(),
+                            status_code: None,
+                            envelope_verdict: None,
+                            skipped_by_guard: false,
+                            assertions_passed: false,
+                            failure_reason: Some(format!("invalid multipart_parts: {err}")),
+                            extracted_var_names: Vec::new(),
+                            idempotent_replay_safe: step.can_replay_on_resume(),
+                        });
+                        break;
+                    }
+                }
             }
 
             let probe_res = self
@@ -580,6 +697,7 @@ impl RuntimeBroker {
                             session_slot: spec.session_slot.clone(),
                             follow_redirects: cohort.request.follow_redirects,
                             auth_role: cohort.auth_profile.clone(),
+                            suppress_ambient_headers: std::collections::BTreeSet::new(),
                         },
                     )],
                     HttpCohortOptions {
@@ -943,6 +1061,7 @@ impl RuntimeBroker {
                                 crate::browser::sanitize_slot_name(bslot_name)
                             ))
                         }),
+                        suppress_ambient_headers: std::collections::BTreeSet::new(),
                     },
                 )
                 .await;
@@ -967,6 +1086,7 @@ impl RuntimeBroker {
                 session_slot: plan_session_slot,
                 follow_redirects: step.request.follow_redirects,
                 auth_role: step.auth_profile.clone(),
+                suppress_ambient_headers: std::collections::BTreeSet::new(),
             },
         )
         .await
@@ -1253,6 +1373,7 @@ impl RuntimeBroker {
                 headers,
                 body,
                 follow_redirects: false,
+                ..Default::default()
             };
             let is_nat_idem = req_tmpl.is_naturally_idempotent();
             steps.push(WirePlanStep {
@@ -2218,7 +2339,7 @@ impl RuntimeBroker {
                 end_line,
                 ..
             } => {
-                let spec_path = format!("repo:{repo_target_id}:{file_path}");
+                let spec_path = format!("repo:{repo_target_id}/{file_path}");
                 let read_res = self
                     .fs_read(
                         &spec_path,
@@ -2298,6 +2419,7 @@ impl RuntimeBroker {
                     auth_role: auth_profile
                         .clone()
                         .or_else(|| Some("tier1_preflight".into())),
+                    suppress_ambient_headers: std::collections::BTreeSet::new(),
                 };
                 match self
                     .http_request(ActorRole::Verifier, "tier1-preflight", probe)
@@ -2368,6 +2490,7 @@ impl RuntimeBroker {
                                         follow_redirects: false,
                                         auth_role: neg_prof
                                             .or_else(|| Some("tier1_preflight_neg".into())),
+                                        suppress_ambient_headers: std::collections::BTreeSet::new(),
                                     };
                                     match self
                                         .http_request(
@@ -2604,6 +2727,7 @@ impl RuntimeBroker {
                             .auth_profile
                             .clone()
                             .or_else(|| Some("tier1_preflight".into())),
+                        suppress_ambient_headers: std::collections::BTreeSet::new(),
                     },
                 )
                 .await

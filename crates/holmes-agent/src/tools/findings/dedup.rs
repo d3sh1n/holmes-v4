@@ -99,6 +99,47 @@ pub(super) fn normalize_agent_root_cause_key(
     single_origin: Option<&str>,
 ) -> std::result::Result<String, String> {
     let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("repo://") {
+        let Some((raw_path_part, raw_slug)) = rest.split_once('#') else {
+            return Err("root_cause_key must end with `#<slug>`".into());
+        };
+        let slug: String = raw_slug
+            .trim()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect::<String>()
+            .trim_matches('-')
+            .chars()
+            .take(96)
+            .collect();
+        if slug.is_empty() {
+            return Err("root_cause_key `#<slug>` cannot be empty".into());
+        }
+        let cleaned = raw_path_part
+            .trim()
+            .trim_start_matches("repo:")
+            .replace('\\', "/");
+        let segs: Vec<&str> = cleaned
+            .split('/')
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+        if segs.is_empty() || segs.contains(&"..") {
+            return Err(
+                "repo:// root_cause_key requires `<repo_id>[/rel_path]#<slug>` without `..`".into(),
+            );
+        }
+        let canonical = format!("repo://{}#{slug}", segs.join("/"));
+        holmes_kernel::validate_root_cause_key(&canonical, Some(granularity), None)
+            .map_err(|e| e.to_string())?;
+        return Ok(canonical);
+    }
     let (prefix, rest) = if let Some(r) = trimmed.strip_prefix("origin://") {
         ("origin://", r)
     } else if let Some(r) = trimmed.strip_prefix("ns://") {
@@ -107,7 +148,7 @@ pub(super) fn normalize_agent_root_cause_key(
         ("asset://", r)
     } else {
         return Err(
-            "root_cause_key must start with `origin://`, `ns://`, or `asset://` followed by `<normalized_origin>[/path_prefix]#<slug>`"
+            "root_cause_key must start with `origin://`, `ns://`, `asset://`, or `repo://` followed by `<target>#<slug>`"
                 .into(),
         );
     };

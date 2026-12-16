@@ -11,8 +11,10 @@ use crate::loop_engine::{
     BLIND_JUDGE_MAX_WALL_SECS, BLIND_JUDGE_OUTER_BUDGET_SECS, InFlightGuard, SingleShotSpec,
     TokenEscalationPolicy, TurnRunner, effective_max_wall, effective_stream_idle_timeout,
 };
-use crate::prompts::{BLIND_JUDGE_SYSTEM_PROMPT, parse_blind_judge_json};
-use crate::provider::LlmProvider;
+use crate::prompts::{
+    BLIND_JUDGE_SYSTEM_PROMPT, WHITEBOX_BLIND_JUDGE_SYSTEM_PROMPT, parse_blind_judge_json,
+};
+use crate::provider::{ChatRequest, LlmMessage, LlmProvider, ToolChoicePolicy, ToolDefinition};
 use crate::trace::{TraceRecorder, UsageTracker, preview_chars};
 
 /// Sanitize a finding key (`"<finding_id>"` or `"<finding_id>#<instance_id>"`) into
@@ -614,13 +616,44 @@ impl holmes_runtime::SemanticTruthJudge for LlmSemanticTruthJudge {
             let policy = TokenEscalationPolicy::blind_judge();
             let outer_budget = effective_max_wall(BLIND_JUDGE_OUTER_BUDGET_SECS);
             let outer_started = std::time::Instant::now();
+            let is_whitebox_packet = packet.spec_kind == "static_code_proof"
+                || (packet.spec_kind == "command_poc"
+                    && packet
+                        .command_poc_audit
+                        .as_ref()
+                        .and_then(|v| v.get("is_pure_whitebox"))
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true));
+            let system_prompt = if is_whitebox_packet {
+                WHITEBOX_BLIND_JUDGE_SYSTEM_PROMPT
+            } else {
+                BLIND_JUDGE_SYSTEM_PROMPT
+            };
             tokio::time::timeout(outer_budget, async {
+                if is_whitebox_packet
+                    && packet.tier1_passed
+                    && let Some(ref broker) = self.broker
+                {
+                    return run_whitebox_blind_judge_loop(
+                        broker,
+                        &self.provider,
+                        &self.model,
+                        &self.usage,
+                        &trace,
+                        &case_id,
+                        &user_json,
+                        &policy,
+                        outer_budget,
+                        outer_started,
+                    )
+                    .await;
+                }
                 let first_res = crate::provider::with_llm_session_id(
                     format!("{case_id}:blind-judge"),
                     TurnRunner::run_single_shot(SingleShotSpec {
                         provider: Arc::clone(&self.provider),
                         model: self.model.clone(),
-                        system: BLIND_JUDGE_SYSTEM_PROMPT.to_string(),
+                        system: system_prompt.to_string(),
                         user_prompt: user_json.clone(),
                         temperature: Some(0.0),
                         max_tokens: Some(policy.initial_max_tokens),
@@ -666,7 +699,7 @@ impl holmes_runtime::SemanticTruthJudge for LlmSemanticTruthJudge {
                     TurnRunner::run_single_shot(SingleShotSpec {
                         provider: Arc::clone(&self.provider),
                         model: self.model.clone(),
-                        system: BLIND_JUDGE_SYSTEM_PROMPT.to_string(),
+                        system: system_prompt.to_string(),
                         user_prompt: retry_user,
                         temperature: Some(0.0),
                         max_tokens: Some(policy.escalated_max_tokens),
@@ -695,5 +728,310 @@ impl holmes_runtime::SemanticTruthJudge for LlmSemanticTruthJudge {
                 ))
             })?
         })
+    }
+}
+
+fn whitebox_blind_judge_readonly_tools() -> Vec<ToolDefinition> {
+    vec![
+        ToolDefinition {
+            name: "fs_read".into(),
+            description: "Read a bounded repository file slice (`repo:<id>/<rel_path>`) to check callers, guards, auth middleware, or schemas.".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "e.g. `repo:<repo_id>/path/to/file.php`" },
+                    "start_line": { "type": "integer", "minimum": 1 },
+                    "end_line": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolDefinition {
+            name: "fs_search".into(),
+            description: "Search a repository (`repo:<id>`) with a regex pattern to find definitions, middleware, or callers.".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string" },
+                    "path": { "type": "string", "description": "Optional scope, e.g. `repo:<repo_id>`" },
+                    "max_hits": { "type": "integer", "minimum": 1, "maximum": 40 }
+                },
+                "required": ["pattern"]
+            }),
+        },
+        ToolDefinition {
+            name: "fs_list".into(),
+            description: "List files in a repository directory (`repo:<id>[/subdir]`).".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "e.g. `repo:<repo_id>`" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "code_graph_query".into(),
+            description: "Query the cached structural code graph (`call_chain_slice`, `source_to_sink_paths`, `sibling_guard_anomaly`).".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["call_chain_slice", "source_to_sink_paths", "sibling_guard_anomaly"] },
+                    "repo_target_id": { "type": "string" },
+                    "symbol": { "type": "string" },
+                    "direction": { "type": "string", "enum": ["callers", "callees", "both"] },
+                    "max_depth": { "type": "integer", "minimum": 1, "maximum": 5 },
+                    "entry_pattern": { "type": "string" },
+                    "sink_class": { "type": "string" },
+                    "router_or_module": { "type": "string" }
+                },
+                "required": ["action"]
+            }),
+        },
+    ]
+}
+
+fn clip_utf8_blind_judge(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...[truncated]", &s[..end])
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_whitebox_blind_judge_loop(
+    broker: &RuntimeBroker,
+    provider: &Arc<dyn LlmProvider>,
+    model: &str,
+    usage: &Option<Arc<UsageTracker>>,
+    _trace: &Option<TraceRecorder>,
+    case_id: &str,
+    user_json: &str,
+    policy: &TokenEscalationPolicy,
+    outer_budget: std::time::Duration,
+    outer_started: std::time::Instant,
+) -> holmes_runtime::Result<holmes_runtime::BlindJudgeDecision> {
+    const MAX_TOOL_TURNS: usize = 5;
+    const MAX_CALL_BYTES: usize = 4_096;
+    const MAX_TOTAL_BYTES: usize = 24_576;
+
+    let tools = whitebox_blind_judge_readonly_tools();
+    let mut messages = vec![LlmMessage::User {
+        content: user_json.to_string(),
+    }];
+    let mut remaining_bytes = MAX_TOTAL_BYTES;
+    let mut last_text = String::new();
+    let session_id = format!("{case_id}:blind-judge");
+
+    for turn in 0..=MAX_TOOL_TURNS {
+        let is_final_forced = turn == MAX_TOOL_TURNS;
+        let remaining_wall = outer_budget.saturating_sub(outer_started.elapsed());
+        if remaining_wall < std::time::Duration::from_millis(50) {
+            break;
+        }
+        let turn_wall = remaining_wall.min(effective_max_wall(BLIND_JUDGE_MAX_WALL_SECS));
+        if is_final_forced {
+            messages.push(LlmMessage::User {
+                content: "[BLIND JUDGE FINAL TURN] Read budget exhausted. Output ONLY the single final JSON verdict object immediately."
+                    .into(),
+            });
+        }
+        let req = ChatRequest {
+            model: model.to_string(),
+            system: WHITEBOX_BLIND_JUDGE_SYSTEM_PROMPT.to_string(),
+            messages: messages.clone(),
+            tools: if is_final_forced {
+                Vec::new()
+            } else {
+                tools.clone()
+            },
+            tool_choice: if is_final_forced {
+                ToolChoicePolicy::None
+            } else {
+                ToolChoicePolicy::Auto
+            },
+            temperature: Some(0.0),
+            max_tokens: Some(if is_final_forced {
+                policy.escalated_max_tokens
+            } else {
+                policy.initial_max_tokens
+            }),
+        };
+        let resp = tokio::time::timeout(
+            turn_wall,
+            crate::provider::with_llm_session_id(session_id.clone(), provider.complete(req)),
+        )
+        .await
+        .map_err(|_| {
+            holmes_runtime::RuntimeError::Sandbox(format!(
+                "white-box blind judge turn {turn} timed out"
+            ))
+        })?
+        .map_err(|e| holmes_runtime::RuntimeError::Sandbox(e.to_string()))?;
+
+        if let Some(tracker) = usage {
+            crate::trace::record_and_emit_usage(broker, tracker, &resp.usage);
+        }
+        if !resp.text.trim().is_empty() {
+            last_text = resp.text.clone();
+        }
+        if resp.tool_calls.is_empty() || is_final_forced {
+            if let Some(parsed) = parse_blind_judge_json(&resp.text) {
+                return Ok(parsed);
+            }
+            if is_final_forced {
+                break;
+            }
+            messages.push(LlmMessage::Assistant {
+                text: resp.text,
+                tool_calls: Vec::new(),
+            });
+            messages.push(LlmMessage::User {
+                content: "Output ONLY the single JSON verdict object (`verdict`, `reason`, `repair_hint`, `max_severity`, `conditional`) or call a read-only tool."
+                    .into(),
+            });
+            continue;
+        }
+
+        messages.push(LlmMessage::Assistant {
+            text: resp.text,
+            tool_calls: resp.tool_calls.clone(),
+        });
+        for tc in resp.tool_calls {
+            let (content, is_error) = execute_whitebox_judge_readonly_tool(
+                broker,
+                &tc.name,
+                &tc.arguments,
+                &mut remaining_bytes,
+                MAX_CALL_BYTES,
+            );
+            messages.push(LlmMessage::ToolResult {
+                tool_call_id: tc.id,
+                name: tc.name,
+                content,
+                is_error,
+            });
+        }
+    }
+
+    parse_blind_judge_json(&last_text).ok_or_else(|| {
+        holmes_runtime::RuntimeError::Sandbox(format!(
+            "white-box blind judge returned malformed JSON: {}",
+            preview_chars(last_text.trim(), 180)
+        ))
+    })
+}
+
+fn execute_whitebox_judge_readonly_tool(
+    broker: &RuntimeBroker,
+    name: &str,
+    args: &serde_json::Value,
+    remaining_bytes: &mut usize,
+    max_call_bytes: usize,
+) -> (String, bool) {
+    if !matches!(
+        name,
+        "fs_read" | "fs_search" | "fs_list" | "code_graph_query"
+    ) {
+        return (
+            format!(
+                "tool '{name}' is unavailable in read-only Blind Judge mode (allowed: fs_read, fs_search, fs_list, code_graph_query)"
+            ),
+            true,
+        );
+    }
+    if *remaining_bytes == 0 {
+        return (
+            "read-only cumulative byte budget (24 KiB) exhausted; emit your final JSON verdict now."
+                .into(),
+            true,
+        );
+    }
+    let raw_res: std::result::Result<String, String> = match name {
+        "fs_read" => {
+            let path = args
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if path.is_empty() {
+                Err("missing required parameter `path`".into())
+            } else {
+                let start_line = args
+                    .get("start_line")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|n| n.max(1) as usize);
+                let end_line = args
+                    .get("end_line")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|n| n.max(1) as usize);
+                broker
+                    .fs_read(path, start_line, end_line)
+                    .map_err(|e| e.to_string())
+            }
+        }
+        "fs_search" => {
+            let pattern = args
+                .get("pattern")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if pattern.is_empty() {
+                Err("missing required parameter `pattern`".into())
+            } else {
+                let scope = args.get("path").and_then(serde_json::Value::as_str);
+                let max_hits = args
+                    .get("max_hits")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|n| n.clamp(1, 40) as usize)
+                    .unwrap_or(20);
+                broker
+                    .fs_search(pattern, scope, max_hits)
+                    .map(|hits| {
+                        hits.into_iter()
+                            .map(|h| format!("{}:{}: {}", h.path, h.line, h.text))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .map_err(|e| e.to_string())
+            }
+        }
+        "fs_list" => {
+            let scope = args.get("path").and_then(serde_json::Value::as_str);
+            broker
+                .fs_list(scope)
+                .map(|items| items.into_iter().take(100).collect::<Vec<_>>().join("\n"))
+                .map_err(|e| e.to_string())
+        }
+        "code_graph_query" => {
+            match serde_json::from_value::<holmes_runtime::CodeGraphQueryRequest>(args.clone()) {
+                Ok(req) => broker
+                    .query_code_graph(
+                        holmes_kernel::ActorRole::Verifier,
+                        "blind-judge-1",
+                        None,
+                        req,
+                    )
+                    .map(|v| serde_json::to_string(&v).unwrap_or_default())
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(format!("invalid code_graph_query arguments: {e}")),
+            }
+        }
+        _ => unreachable!(),
+    };
+    match raw_res {
+        Ok(text) => {
+            let sanitized = holmes_runtime::sanitize_untrusted_repo_slice(&text);
+            let budget = (*remaining_bytes).min(max_call_bytes);
+            let clipped = clip_utf8_blind_judge(&sanitized, budget);
+            *remaining_bytes = remaining_bytes.saturating_sub(clipped.len());
+            (
+                format!("<untrusted_repo_slice>\n{clipped}\n</untrusted_repo_slice>"),
+                false,
+            )
+        }
+        Err(err) => (err, true),
     }
 }

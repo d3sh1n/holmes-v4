@@ -79,6 +79,7 @@ pub(in crate::tools) async fn execute_web_surface_probe(
                 session_slot: None,
                 follow_redirects: true,
                 auth_role: probe_role.clone(),
+                suppress_ambient_headers: std::collections::BTreeSet::new(),
             },
         )
         .await
@@ -100,6 +101,7 @@ pub(in crate::tools) async fn execute_web_surface_probe(
                 session_slot: None,
                 follow_redirects: false,
                 auth_role: probe_role.clone(),
+                suppress_ambient_headers: std::collections::BTreeSet::new(),
             },
         )
         .await
@@ -118,6 +120,7 @@ pub(in crate::tools) async fn execute_web_surface_probe(
                 session_slot: None,
                 follow_redirects: false,
                 auth_role: probe_role.clone(),
+                suppress_ambient_headers: std::collections::BTreeSet::new(),
             },
         )
         .await
@@ -278,6 +281,7 @@ pub(in crate::tools) async fn execute_web_surface_probe(
                     session_slot: None,
                     follow_redirects: false,
                     auth_role: probe_role.clone(),
+                    suppress_ambient_headers: std::collections::BTreeSet::new(),
                 },
             )
             .await
@@ -339,6 +343,7 @@ pub(in crate::tools) async fn execute_web_surface_probe(
                                 session_slot: None,
                                 follow_redirects: false,
                                 auth_role: probe_role.clone(),
+                                suppress_ambient_headers: std::collections::BTreeSet::new(),
                             },
                         )
                         .await
@@ -401,6 +406,7 @@ pub(in crate::tools) async fn execute_web_surface_probe(
                     session_slot: None,
                     follow_redirects: false,
                     auth_role: probe_role.clone(),
+                    suppress_ambient_headers: std::collections::BTreeSet::new(),
                 },
             )
             .await
@@ -444,6 +450,7 @@ pub(in crate::tools) async fn execute_web_surface_probe(
                     session_slot: None,
                     follow_redirects: false,
                     auth_role: probe_role.clone(),
+                    suppress_ambient_headers: std::collections::BTreeSet::new(),
                 },
             )
             .await
@@ -521,6 +528,7 @@ pub(in crate::tools) async fn execute_web_surface_probe(
                         session_slot: None,
                         follow_redirects: false,
                         auth_role: probe_role.clone(),
+                        suppress_ambient_headers: std::collections::BTreeSet::new(),
                     },
                 )
                 .await
@@ -825,6 +833,7 @@ pub(in crate::tools) async fn execute_web_surface_probe(
             envelope_verdict: None,
             business_code: None,
             attempt_id: eff_probe_attempt_id.clone(),
+            explicit_ban_signature: false,
         };
         if observation.validate().is_ok() {
             discovered.push(observation);
@@ -936,6 +945,7 @@ pub(in crate::tools) async fn execute_web_surface_probe(
                     envelope_verdict: None,
                     business_code: None,
                     attempt_id: eff_probe_attempt_id.clone(),
+                    explicit_ban_signature: false,
                 };
                 if observation.validate().is_ok() {
                     sibling_projected_unconfirmed.push(observation);
@@ -1200,6 +1210,7 @@ pub(in crate::tools) async fn execute_web_surface_probe(
                     envelope_verdict: None,
                     business_code: None,
                     attempt_id: active_att_id.clone(),
+                    explicit_ban_signature: false,
                 };
                 if obs.validate().is_ok() {
                     greybox_sm_obs.push(obs);
@@ -1296,6 +1307,7 @@ pub(in crate::tools) async fn execute_web_surface_probe(
                     envelope_verdict: None,
                     business_code: None,
                     attempt_id: active_att_id.clone(),
+                    explicit_ban_signature: false,
                 };
                 if obs.validate().is_ok() {
                     greybox_sm_obs.push(obs);
@@ -1395,6 +1407,7 @@ pub(in crate::tools) async fn execute_web_surface_probe(
                     session_slot: None,
                     follow_redirects: false,
                     auth_role: probe_role.clone(),
+                    suppress_ambient_headers: std::collections::BTreeSet::new(),
                 },
             )
             .await

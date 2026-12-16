@@ -156,9 +156,13 @@ impl ToolExecutor {
         web_intel_override: Option<bool>,
     ) -> Vec<ToolDefinition> {
         let role = ctx.actor;
+        let has_repo_target = state.has_repo_target();
+        let is_pure_whitebox = state.is_pure_whitebox();
         if role == ActorRole::Curator {
-            let mut cdefs = curator_tool_definitions();
-            cdefs.push(calibrate_origin_baseline_tool_def());
+            let mut cdefs = curator_tool_definitions(has_repo_target);
+            if !is_pure_whitebox {
+                cdefs.push(calibrate_origin_baseline_tool_def());
+            }
             return cdefs;
         }
         let mut defs = Vec::new();
@@ -203,6 +207,21 @@ impl ToolExecutor {
                             "auth_profile": { "type": "string", "description": "Profile role from workspace/auth_profiles.json (e.g. 'user_a', 'user_b', or 'none')" },
                             "headers": { "type": "object" },
                             "body": { "type": "string", "description": "Request body string (serialized JSON for JSON payloads)" },
+                            "multipart_parts": {
+                                "type": "array",
+                                "description": "Optional structured multipart/form-data parts (`[{name, filename?, content_type?, value?, value_base64?}]`, mutually exclusive with `body`); orders non-file fields ahead of file streams (RFC 7578 §4.3), preserves `filename` encoding verbatim, and supports macros `{{random_uuid}}`, `{{random_slug}}`, `{{random_ipv4}}`, and `{{minimal_png_base64}}`.",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "name": { "type": "string" },
+                                        "filename": { "type": "string" },
+                                        "content_type": { "type": "string" },
+                                        "value": { "type": "string" },
+                                        "value_base64": { "type": "string", "description": "Optional Base64 binary payload (or `{{minimal_png_base64}}` for valid 1x1 PNG image bytes)." }
+                                    },
+                                    "required": ["name"]
+                                }
+                            },
                             "follow_redirects": { "type": "boolean", "description": "Follow up to 5 in-scope 3xx redirects (default false)" },
                             "session_slot": { "type": "string", "description": "Named session slot persisting Set-Cookie jars across requests" },
                             "force": { "type": "boolean", "description": "Bypass byte-exact 401/403/404/405 repeat cache when re-testing after an out-of-band state change (default false)" }
@@ -239,6 +258,35 @@ impl ToolExecutor {
                             "wait_ms": { "type": "integer", "minimum": 500, "maximum": 12000, "description": "JS virtual time budget in ms (default 3500)" }
                         },
                         "required": ["url"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "diff_browser_wire_headers".into(),
+                    description: "Compare wire request headers of a blocked raw HTTP capture (`blocked_artifact_hash`) against live Chromium `BrowserSlot` headers (`User-Agent`, `Origin`, `Sec-Fetch-*`) to isolate perimeter/anti-bot block triggers.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "blocked_artifact_hash": { "type": "string", "description": "64-hex artifact hash of the blocked raw HTTP exchange" },
+                            "browser_probe_url": { "type": "string", "description": "Optional same-origin URL to open in Chromium (defaults to blocked request URL)" }
+                        },
+                        "required": ["blocked_artifact_hash"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "upsert_origin_transport_profile".into(),
+                    description: "Persist verified non-credential ambient browser/wire headers (`Origin`, `Referer`, `Sec-Fetch-*`, `pinned_user_agent`, `min_pacing_ms`) for an in-scope Origin onto the Case ledger so all Workers, `OriginSessionBus`, and `Verifier` inherit them and clear `OriginPerimeterState::Blocked`.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "origin": { "type": "string", "description": "Target Web Origin (e.g. 'http://127.0.0.1:3080')" },
+                            "pinned_user_agent": { "type": "string" },
+                            "default_headers": { "type": "object", "description": "Non-sensitive baseline headers (never Authorization/Cookie)" },
+                            "min_pacing_ms": { "type": "integer", "minimum": 0, "maximum": 60000 },
+                            "ip_rotation_mode": { "type": "string", "enum": ["disabled", "per_attempt", "per_request"] },
+                            "ip_rotation_header": { "type": "string" },
+                            "anchor_artifact_hash": { "type": "string", "description": "64-hex on-wire http+json artifact hash proving a non-blocked response on `origin`" }
+                        },
+                        "required": ["origin", "anchor_artifact_hash"]
                     }),
                 },
                 http_workflow_tool_def(),
@@ -656,12 +704,20 @@ impl ToolExecutor {
                             "kind": { "type": "string" },
                             "target": { "type": "string" },
                             "summary": { "type": "string" },
-                            "artifact_hashes": { "type": "array", "items": { "type": "string" } },
+                            "artifact_hashes": if has_repo_target {
+                            json!({ "type": "array", "items": { "type": "string" }, "description": "Supporting artifact hashes (may be empty `[]` for `static_code_proof`; Tier-1 automatically stores extracted source slices as `application/vnd.holmes.code-slice+json`)." })
+                        } else {
+                            json!({ "type": "array", "items": { "type": "string" } })
+                        },
                             "reusable_tool_id": { "type": "string" },
                             "verified": { "type": "boolean" },
                             "capability_contract": {
                                 "type": "object",
                                 "description": "Optional inline `CapabilityContract` (`{ family, target_scope, attributes?, material_ref?, verified?, credential_epoch?, expires_at_ms? }`) atomically bound to this primitive."
+                            },
+                            "bypass_proof": {
+                                "type": "object",
+                                "description": "Optional measured differential proof (`{ blocked_artifact_hash, bypassed_artifact_hash, bypass_layer: 'ambient_perimeter'|'routing_and_acl'|'parser_and_filter'|'state_and_privilege_pivot', wire_ops?: [...], tactical_recipe?: string }`) staging a Candidate `CapabilityContract` for deterministic independent verification before team broadcast and Band-1 promotion."
                             }
                         },
                         "required": ["id", "kind", "target", "summary", "artifact_hashes"]
@@ -849,12 +905,27 @@ impl ToolExecutor {
                             "description": { "type": "string" },
                             "kind": { "type": "string", "enum": ["explore", "module_map", "deep_strike", "deep_dive", "chain", "probe_synthesis", "verify"] },
                             "surface_profile": { "type": "string", "enum": ["http_core", "browser_dom", "script_crypto"] },
-                            "target": { "type": "string" },
+                            "target": if has_repo_target {
+                                json!({
+                                    "type": "string",
+                                    "description": "Anchor target: for repositories use `repo:<repo_id>` or a single `repo:<repo_id>/<rel_path>` (put extra file lists or notes in `description`, not in `target`)."
+                                })
+                            } else {
+                                json!({ "type": "string" })
+                            },
                             "goal_id": { "type": "string", "description": "Optional Goal ID that this Intent advances (e.g. 'goal-1')" },
                             "priority": { "type": "integer" },
                             "status": { "type": "string", "enum": ["open", "claimed", "parked", "hold_deferred", "exhausted", "completed", "pruned", "merged"] },
                             "depends_on_intent_ids": { "type": "array", "items": { "type": "string" } },
-                            "required_capabilities": { "type": "array", "items": { "type": "string" } },
+                            "required_capabilities": if has_repo_target {
+                                json!({
+                                    "type": "array",
+                                    "items": { "type": "string" },
+                                    "description": "ONLY unlocked target-side security primitives (e.g. `auth_session`, `admin_privilege`, `ssrf_pivot`) that must exist on the ledger BEFORE a worker may claim this intent. Leave empty `[]` for built-in source-audit tools/proof modes such as `repo_read`, `fs_read`, or `static_code_proof` (they are always available)."
+                                })
+                            } else {
+                                json!({ "type": "array", "items": { "type": "string" } })
+                            },
                             "source_primitive_ids": { "type": "array", "items": { "type": "string" } },
                             "fills_gap_ids": { "type": "array", "items": { "type": "string" } },
                             "resolves_anomaly_lead_ids": {
@@ -1175,6 +1246,9 @@ impl ToolExecutor {
             }) {
                 verification_props.extend(m);
             }
+            if has_repo_target {
+                append_static_code_proof_verification_props(&mut verification_props);
+            }
             let verification_schema = json!({
                 "type": "object",
                 "description": "Deterministic verification spec (`http_replay`, `http_sequence`, `http_race`, `async_oob`, `async_state_poll`, `command_poc`, `static_code_proof`, `crash_trace`, or `browser_check`). Use `http_sequence` (2..=4 steps `Before -> Attack -> After` with `extract_json_pointers` & `{{var}}`) for stateful/write/delete bugs; `http_race` for client-coordinated concurrency cohorts; `async_oob` for persistent causal OOB callback verification; `async_state_poll` for delayed in-app second-order state transitions without outbound callbacks; `http_replay` binds to `target`'s origin with a concrete `expect_body_contains` or `expect_header_contains` (or `204` + `negative_control_url`).",
@@ -1222,7 +1296,11 @@ impl ToolExecutor {
                         },
                         "root_cause_key": {
                             "type": "string",
-                            "description": "Canonical root-cause anchor `(origin|ns|asset)://<normalized_origin>[/path_prefix]#<slug>` when `granularity != endpoint_logic`."
+                            "description": if has_repo_target {
+                                "Canonical root-cause anchor `(origin|ns|asset)://<normalized_origin>[/path_prefix]#<slug>` when `granularity != endpoint_logic`, or `repo://<repo_id>[/rel_path]#<slug>` for repository source-code findings sharing a single fix point."
+                            } else {
+                                "Canonical root-cause anchor `(origin|ns|asset)://<normalized_origin>[/path_prefix]#<slug>` when `granularity != endpoint_logic`."
+                            }
                         },
                         "distinct_root_cause_rationale": {
                             "type": "string",
@@ -1241,7 +1319,11 @@ impl ToolExecutor {
                             "description": "Default true. Must be true for real security vulnerabilities; never file enforced controls / negative test results via propose_finding."
                         },
                         "primitive_ids": { "type": "array", "items": { "type": "string" } },
-                        "artifact_hashes": { "type": "array", "items": { "type": "string" } },
+                        "artifact_hashes": if has_repo_target {
+                            json!({ "type": "array", "items": { "type": "string" }, "description": "Supporting artifact hashes (may be empty `[]` for `static_code_proof`; Tier-1 automatically stores extracted source slices as `application/vnd.holmes.code-slice+json`)." })
+                        } else {
+                            json!({ "type": "array", "items": { "type": "string" } })
+                        },
                         "from_wire_plan_execution_id": {
                             "type": "string",
                             "description": "Optional `wire_plan_execution_id` (`wpe-...`) from `http_workflow`: automatically harvests all `on_wire` step/cohort/readback `artifact_hashes` and compiles a 1:1 frozen `VerificationSpec` (freezing entity/graph IDs while preserving refreshable CSRF/nonce extractors)."
@@ -1252,7 +1334,11 @@ impl ToolExecutor {
                         },
                         "verification": verification_schema
                     },
-                    "required": ["id", "title", "class", "claim_kind", "severity_candidate", "target", "summary", "impact", "artifact_hashes"]
+                    "required": if has_repo_target {
+                        json!(["id", "title", "class", "claim_kind", "severity_candidate", "target", "summary", "impact"])
+                    } else {
+                        json!(["id", "title", "class", "claim_kind", "severity_candidate", "target", "summary", "impact", "artifact_hashes"])
+                    }
                 }),
             });
         }
@@ -1260,7 +1346,7 @@ impl ToolExecutor {
         if role == ActorRole::Lead {
             defs.extend([
                 list_findings_detail_tool_def(),
-                curate_findings_tool_def(),
+                curate_findings_tool_def(has_repo_target),
                 ToolDefinition {
                     name: "dispatch_curator".into(),
                     description: "Dispatch an asynchronous `Curator` pass (`ActorRole::Curator`) for full-board finding deduplication, `verification` repair, and SRC report polishing (use `curate_findings` directly for 1–2 item updates).".into(),
@@ -1282,7 +1368,10 @@ impl ToolExecutor {
 
         // Expose the 13 first-class native Rust CDP `browser_*` tools to `Lead` and `Worker` (`#93`)
         // only when an external `chrome-hook` MCP server is not already mounted.
-        if matches!(role, ActorRole::Lead | ActorRole::Worker) && !has_mcp_chrome_hook {
+        if matches!(role, ActorRole::Lead | ActorRole::Worker)
+            && !has_mcp_chrome_hook
+            && !is_pure_whitebox
+        {
             defs.extend(native_browser_tool_definitions());
         }
 
@@ -1311,7 +1400,8 @@ impl ToolExecutor {
         if allow_exec {
             for info in mcp_tools {
                 if info.server == "chrome-hook"
-                    && !CURATED_CHROME_HOOK_TOOLS.contains(&info.name.as_str())
+                    && (is_pure_whitebox
+                        || !CURATED_CHROME_HOOK_TOOLS.contains(&info.name.as_str()))
                 {
                     continue;
                 }
@@ -1389,7 +1479,20 @@ impl ToolExecutor {
                                     | "manage_fuzz_campaign"
                             )
                     }
+                    SurfaceProfile::WhiteboxCode => !is_whitebox_excluded_network_tool(n),
                 }
+            });
+        }
+
+        if is_pure_whitebox
+            && matches!(
+                role,
+                ActorRole::Lead | ActorRole::Worker | ActorRole::Strategist
+            )
+        {
+            defs.retain(|d| {
+                let n = d.name.as_str();
+                extra_order.contains_key(n) || !is_whitebox_excluded_network_tool(n)
             });
         }
 
@@ -1877,7 +1980,100 @@ pub(super) fn list_findings_detail_tool_def() -> ToolDefinition {
     }
 }
 
-pub(super) fn curate_findings_tool_def() -> ToolDefinition {
+pub(super) fn append_static_code_proof_verification_props(
+    props: &mut serde_json::Map<String, Value>,
+) {
+    if let Value::Object(m) = json!({
+        "repo_target_id": { "type": "string", "description": "For `static_code_proof`: repository target ID without `repo:` prefix (e.g. `sample-app`)." },
+        "commit": { "type": "string", "description": "Optional commit SHA / ref for `static_code_proof`." },
+        "file_path": { "type": "string", "description": "For `static_code_proof`: repository-relative POSIX file path (no `..`, no `repo:` prefix)." },
+        "start_line": { "type": "integer", "minimum": 1, "description": "For `static_code_proof`: 1-based inclusive start line." },
+        "end_line": { "type": "integer", "minimum": 1, "description": "For `static_code_proof`: 1-based inclusive end line (`end_line - start_line < 120`)." },
+        "dataflow_summary": { "type": "string", "description": "For `static_code_proof`: concise technical summary of the source-to-sink dataflow chain (or flaw mechanics)." },
+        "harness_command": { "type": "string", "description": "Optional offline local command (`<= 1024` bytes, e.g. `php -r '...'` or `python3 scratch/poc.py`) that loads/exercises the repository code and exits 0." },
+        "expect_harness_stdout_contains": { "type": "string", "description": "Optional expected stdout substring when `harness_command` runs (`<= 512` bytes; self-echoing commands without touching the repo are rejected)." },
+        "trace_spans": {
+            "type": "array",
+            "maxItems": 8,
+            "description": "Optional up to 8 supplementary cross-file spans (`Source -> Propagator -> GuardCheck -> Sink`) verified by Tier-1.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "role": { "type": "string", "enum": ["source", "propagator", "guard_check", "sink", "config"] },
+                    "repo_target_id": { "type": "string", "description": "Optional repo target ID (defaults to parent `repo_target_id`)." },
+                    "file_path": { "type": "string" },
+                    "start_line": { "type": "integer", "minimum": 1 },
+                    "end_line": { "type": "integer", "minimum": 1 },
+                    "note": { "type": "string", "description": "Optional <= 200-byte objective locator note." }
+                },
+                "required": ["role", "file_path", "start_line", "end_line"]
+            }
+        },
+        "preconditions": {
+            "type": "array",
+            "maxItems": 8,
+            "items": { "type": "string" },
+            "description": "Optional up to 8 explicit deployment/runtime/DB preconditions (`<= 160` bytes each, e.g. `authenticated_user`, `missing_unique_index_on_voucher_code`)."
+        }
+    }) {
+        props.extend(m);
+    }
+}
+
+fn is_whitebox_excluded_network_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "web_surface_probe"
+            | "http_request"
+            | "http_batch"
+            | "http_workflow"
+            | "crystallize_wire_plan"
+            | "run_differential_experiment"
+            | "upsert_workflow_state_graph"
+            | "bind_capability_contract"
+            | "browser_render"
+            | "allocate_oob_canary"
+            | "read_endpoint_coverage"
+            | "search_traffic"
+            | "calibrate_origin_baseline"
+            | "save_auth_profile"
+    ) || is_native_browser_tool(name)
+        || name.starts_with("mcp__chrome-hook__")
+}
+
+pub(super) fn curate_findings_tool_def(has_repo_target: bool) -> ToolDefinition {
+    let verification_schema = if has_repo_target {
+        let mut props = serde_json::Map::new();
+        if let Value::Object(m) = json!({
+            "kind": { "type": "string", "enum": ["http_replay", "http_sequence", "http_race", "async_oob", "async_state_poll", "command_poc", "static_code_proof", "crash_trace", "browser_check"] },
+            "command": { "type": "string" },
+            "args": { "type": "array", "items": { "type": "string" } },
+            "cwd": { "type": "string" },
+            "expect_exit_code": { "type": "integer" },
+            "expect_stdout_contains": { "type": "string" },
+            "expect_stderr_contains": { "type": "string" },
+            "timeout_secs": { "type": "integer" }
+        }) {
+            props.extend(m);
+        }
+        append_static_code_proof_verification_props(&mut props);
+        json!({
+            "type": "object",
+            "description": "Repaired VerificationSpec (`static_code_proof`, `command_poc`, `crash_trace`, or web specs when network targets exist; in pure white-box Cases use `static_code_proof` with `repo_target_id`/`file_path`/`start_line`/`end_line`/`dataflow_summary`/`trace_spans` or offline `command_poc`).",
+            "properties": Value::Object(props),
+            "required": ["kind"]
+        })
+    } else {
+        json!({
+            "type": "object",
+            "description": "Repaired VerificationSpec (`http_replay`, `http_sequence`, `command_poc`, or `browser_check`; supports `auth_profile`)."
+        })
+    };
+    let rck_desc = if has_repo_target {
+        "Canonical root-cause key `(origin|ns|asset)://<normalized_origin>[/path_prefix]#<slug>` or `repo://<repo_id>[/rel_path]#<slug>`"
+    } else {
+        "Canonical root-cause key `(origin|ns|asset)://<normalized_origin>[/path_prefix]#<slug>`"
+    };
     ToolDefinition {
         name: "curate_findings".into(),
         description: "Batch-curate Case findings (`<= 4` patches per call to prevent output truncation): merge duplicates via `merged_into`, archive false-positive Candidates via `archive_reason`, polish `title`/`summary`/`impact`/`remediation`/`granularity`/`root_cause_key`, and repair `verification` specs (re-queuing Verifier when Active).".into(),
@@ -1912,17 +2108,14 @@ pub(super) fn curate_findings_tool_def() -> ToolDefinition {
                             "remediation": { "type": "string" },
                             "add_artifact_hashes": { "type": "array", "items": { "type": "string" } },
                             "add_primitive_ids": { "type": "array", "items": { "type": "string" } },
-                            "verification": {
-                                "type": "object",
-                                "description": "Repaired VerificationSpec (`http_replay`, `http_sequence`, `command_poc`, or `browser_check`; supports `auth_profile`)."
-                            },
+                            "verification": verification_schema,
                             "granularity": {
                                 "type": "string",
                                 "enum": ["origin_config", "namespace_policy", "shared_asset", "endpoint_logic"]
                             },
                             "root_cause_key": {
                                 "type": "string",
-                                "description": "Canonical root-cause key `(origin|ns|asset)://<normalized_origin>[/path_prefix]#<slug>`"
+                                "description": rck_desc
                             },
                             "appends_to": {
                                 "type": "string",
@@ -1940,7 +2133,7 @@ pub(super) fn curate_findings_tool_def() -> ToolDefinition {
     }
 }
 
-pub(super) fn curator_tool_definitions() -> Vec<ToolDefinition> {
+pub(super) fn curator_tool_definitions(has_repo_target: bool) -> Vec<ToolDefinition> {
     vec![
         list_findings_detail_tool_def(),
         ToolDefinition {
@@ -1956,7 +2149,7 @@ pub(super) fn curator_tool_definitions() -> Vec<ToolDefinition> {
                 "required": ["path"]
             }),
         },
-        curate_findings_tool_def(),
+        curate_findings_tool_def(has_repo_target),
     ]
 }
 

@@ -84,6 +84,7 @@ impl ToolExecutor {
                 intel_usage: None,
                 denial_kind: None,
                 attempt_id: None,
+                capability_receipts: Vec::new(),
             });
             return ToolExecutionOutput {
                 content: json!({ "error": reason }).to_string(),
@@ -817,6 +818,7 @@ impl ToolExecutor {
                         intel_usage: None,
                         denial_kind: None,
                         attempt_id: None,
+                        capability_receipts: Vec::new(),
                     });
                     return ToolExecutionOutput {
                         content: serde_json::to_string_pretty(&result).unwrap_or_default(),
@@ -906,6 +908,7 @@ impl ToolExecutor {
                     intel_usage: None,
                     denial_kind: None,
                     attempt_id: None,
+                    capability_receipts: Vec::new(),
                 });
                 ToolExecutionOutput {
                     content: serde_json::to_string_pretty(&result).unwrap_or_default(),
@@ -1093,6 +1096,7 @@ fn sync_mcp_browser_endpoints_to_ledger(
             envelope_verdict: None,
             business_code: None,
             attempt_id: eff_attempt.clone(),
+            explicit_ban_signature: false,
         };
         if obs.validate().is_ok() {
             observations.push(obs);

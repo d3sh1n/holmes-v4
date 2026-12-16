@@ -63,6 +63,7 @@ fn record_target_wire_exchange(
         envelope_verdict: None,
         business_code: None,
         attempt_id: None,
+        explicit_ban_signature: false,
     };
     store
         .record_execution(ExecutionRecord {
@@ -83,6 +84,7 @@ fn record_target_wire_exchange(
             intel_usage: None,
             denial_kind: None,
             attempt_id: None,
+            capability_receipts: Vec::new(),
         })
         .unwrap();
     art.hash
@@ -158,6 +160,7 @@ fn v423_p01_mutate_sequence_attack_step_only_reported_and_active_finding_no_issu
                 extract_json_pointers: BTreeMap::new(),
                 expect_json_pointer_equals: BTreeMap::new(),
                 expect_json_pointer_ne_var: BTreeMap::new(),
+                ..Default::default()
             },
             HttpSequenceStep {
                 step_id: None,
@@ -173,6 +176,7 @@ fn v423_p01_mutate_sequence_attack_step_only_reported_and_active_finding_no_issu
                 extract_json_pointers: BTreeMap::new(),
                 expect_json_pointer_equals: BTreeMap::new(),
                 expect_json_pointer_ne_var: BTreeMap::new(),
+                ..Default::default()
             },
             HttpSequenceStep {
                 step_id: None,
@@ -188,6 +192,7 @@ fn v423_p01_mutate_sequence_attack_step_only_reported_and_active_finding_no_issu
                 extract_json_pointers: BTreeMap::new(),
                 expect_json_pointer_equals: BTreeMap::new(),
                 expect_json_pointer_ne_var: BTreeMap::new(),
+                ..Default::default()
             },
         ],
     };
@@ -589,6 +594,7 @@ fn v423_p04_receipt_max_severity_ceiling_monotonic_across_parent_and_instances()
                 outcome: VerificationOutcome::Verified,
                 summary: "Cookie-free Bearer origin caps CWE-942 at Low".into(),
                 repair_hint: None,
+                assurance_level: None,
                 artifact_hashes: BTreeSet::from([art_hash.clone()]),
                 verified_at_ms: 2_000,
                 verification_hash: Some(spec_hash.clone()),
@@ -637,6 +643,7 @@ fn v423_p04_receipt_max_severity_ceiling_monotonic_across_parent_and_instances()
                 outcome: VerificationOutcome::Verified,
                 summary: "Cookie-bearing endpoint confirmed exploitable".into(),
                 repair_hint: None,
+                assurance_level: None,
                 artifact_hashes: BTreeSet::from([art_hash]),
                 verified_at_ms: 3_000,
                 verification_hash: Some(spec_hash),

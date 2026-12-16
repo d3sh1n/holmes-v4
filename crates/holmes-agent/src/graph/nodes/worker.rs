@@ -48,6 +48,57 @@ fn is_active_auth_session_primitive(prim: &Primitive) -> bool {
     !prim.invalidated && prim.kind.eq_ignore_ascii_case("auth_session")
 }
 
+pub(crate) fn collect_live_capability_broadcast_lines(
+    state: &CaseState,
+    target_origins: &BTreeSet<String>,
+    seen_capability_contracts: &mut BTreeSet<String>,
+    now_ts: u64,
+) -> Vec<String> {
+    if target_origins.is_empty() {
+        return Vec::new();
+    }
+    let mut candidates: Vec<(&str, &holmes_kernel::CapabilityContract)> = Vec::new();
+    for orig in target_origins {
+        for (pid, cc) in state.active_verified_capabilities_for_origin(orig, None, now_ts, 6) {
+            if cc.family != holmes_kernel::CapabilityFamily::AuthSession
+                && !candidates.iter().any(|(id, _)| *id == pid)
+            {
+                candidates.push((pid, cc));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (pid, cc) in candidates {
+        if out.len() >= 3 {
+            break;
+        }
+        if seen_capability_contracts.insert(pid.to_string()) {
+            let layer = cc.effective_layer();
+            let auto_mounted = cc.is_safe_ambient_perimeter();
+            let proof_preview: Vec<String> = cc
+                .proof_artifacts
+                .iter()
+                .take(2)
+                .map(|h| h.chars().take(12).collect())
+                .collect();
+            let recipe = cc
+                .tactical_recipe
+                .as_deref()
+                .map(|r| preview_chars(r, 140))
+                .unwrap_or_else(|| {
+                    serde_json::to_string(cc.wire_ops())
+                        .map(|s| preview_chars(&s, 140))
+                        .unwrap_or_else(|_| "[]".into())
+                });
+            out.push(format!(
+                "`{pid}` | layer={layer:?} | auto_mounted={auto_mounted} | proof=[{}] | recipe={recipe}",
+                proof_preview.join(",")
+            ));
+        }
+    }
+    out
+}
+
 fn extract_intent_target_origins(state: &CaseState, intent: &Intent) -> BTreeSet<String> {
     let mut target_origins = BTreeSet::new();
     if let Some(ref tgt_key) = intent.target
@@ -295,6 +346,7 @@ async fn run_stage1_module_read_prebatch(
                     session_slot: None,
                     follow_redirects: false,
                     auth_role: Some(role.clone()),
+                    suppress_ambient_headers: std::collections::BTreeSet::new(),
                 },
             ));
         }
@@ -325,6 +377,7 @@ struct WorkerTurnHooks<'a> {
     aborted_by_ban: Option<String>,
     aborted_by_hold: Option<String>,
     seen_auth_prims: BTreeSet<String>,
+    seen_capability_contracts: BTreeSet<String>,
     target_origins: BTreeSet<String>,
     seen_origin_findings: BTreeSet<String>,
     self_recorded_prims: BTreeSet<String>,
@@ -427,7 +480,16 @@ impl TurnHooks for WorkerTurnHooks<'_> {
                         }
                     }
                 }
-                if !new_auth_items.is_empty() || !new_finding_items.is_empty() {
+                let new_cap_items = collect_live_capability_broadcast_lines(
+                    &st_now,
+                    &self.target_origins,
+                    &mut self.seen_capability_contracts,
+                    now_ms(),
+                );
+                if !new_auth_items.is_empty()
+                    || !new_finding_items.is_empty()
+                    || !new_cap_items.is_empty()
+                {
                     let mut lines = vec![format!(
                         "[HOLMES-CTRL:{}] [LIVE SIBLING UPDATE]",
                         self.control_nonce
@@ -439,6 +501,15 @@ impl TurnHooks for WorkerTurnHooks<'_> {
                             "- Unlocked `auth_profiles.json` role(s): {} — pass `auth_role` on HTTP tools or inspect `fs_read(\"auth_profiles.json\")`.",
                             shown.join(", ")
                         ));
+                    }
+                    if !new_cap_items.is_empty() {
+                        lines.push("[LIVE BREAKTHROUGH CAPABILITY UNLOCKED]".into());
+                        for item in &new_cap_items {
+                            lines.push(format!("- {item}"));
+                        }
+                        lines.push(
+                            "  (Only `auto_mounted=true` `AmbientPerimeter` contracts apply automatically; `RoutingAndAcl`/`ParserAndFilter`/`StateAndPrivilegePivot` contracts mount strictly on explicit `source_primitive_ids` chains.)".into(),
+                        );
                     }
                     if !new_finding_items.is_empty() {
                         let shown: Vec<&str> = new_finding_items
@@ -1182,7 +1253,11 @@ impl TurnHooks for WorkerTurnHooks<'_> {
             .unwrap_or_default();
         let is_http_core_only =
             self.ctx.surface_profile == Some(holmes_kernel::SurfaceProfile::HttpCore);
-        let available_settle_tools = if is_http_core_only {
+        let is_whitebox_only =
+            self.ctx.surface_profile == Some(holmes_kernel::SurfaceProfile::WhiteboxCode);
+        let available_settle_tools = if is_whitebox_only {
+            "`propose_finding`, `record_primitive`, `record_dead_end`, `upsert_hypothesis`, `record_cognition_note`, `code_graph_query`, `fs_list`, `fs_search`, `fs_write`, `fs_read`, `complete_intent`"
+        } else if is_http_core_only {
             "`propose_finding`, `record_anomaly_lead`, `record_primitive`, `save_auth_profile`, `upsert_product_model`, `upsert_invariant`, `calibrate_origin_baseline`, `search_traffic`, `fs_list`, `fs_search`, `fs_write`, `fs_read`, `complete_intent`"
         } else if self.ablation.falsification_gate {
             "`propose_finding`, `record_anomaly_lead`, `record_primitive`, `invalidate_primitive`, `discover_asset`, `record_dead_end`, `calibrate_origin_baseline`, `upsert_hypothesis`, `record_cognition_note`, `search_traffic`, `fs_list`, `fs_search`, `fs_write`, `fs_read`, `complete_intent`"
@@ -1355,11 +1430,22 @@ pub async fn execute_worker_attempt(
     let is_fast_oracle_verify = (intent.kind == IntentKind::Verify
         && intent.id.starts_with("int-oracle-verify-"))
         || intent.fast_settlement_only;
+    let is_pure_whitebox = broker
+        .store()
+        .read_arc()
+        .ok()
+        .is_some_and(|st| st.is_pure_whitebox());
     let ctx = ToolContext {
         actor: ActorRole::Worker,
         actor_id: worker_id.clone(),
         active_intent_id: Some(intent.id.clone()),
-        surface_profile: is_fast_oracle_verify.then_some(holmes_kernel::SurfaceProfile::HttpCore),
+        surface_profile: if is_pure_whitebox {
+            Some(holmes_kernel::SurfaceProfile::WhiteboxCode)
+        } else if is_fast_oracle_verify {
+            Some(holmes_kernel::SurfaceProfile::HttpCore)
+        } else {
+            None
+        },
         ..ToolContext::default()
     };
     let intent_ws_rel = broker.ensure_intent_workspace(&intent.id);
@@ -1379,6 +1465,19 @@ pub async fn execute_worker_attempt(
         .filter(|(_, prim)| is_active_auth_session_primitive(prim))
         .map(|(pid, _)| pid.clone())
         .collect();
+    let seen_capability_contracts: BTreeSet<String> = {
+        let now_ts = now_ms();
+        let mut s = BTreeSet::new();
+        for orig in &target_origins {
+            for (pid, cc) in state_r.active_verified_capabilities_for_origin(orig, None, now_ts, 32)
+            {
+                if cc.family != holmes_kernel::CapabilityFamily::AuthSession {
+                    s.insert(pid.to_string());
+                }
+            }
+        }
+        s
+    };
     let seen_origin_findings: BTreeSet<String> = if target_origins.is_empty() {
         BTreeSet::new()
     } else {
@@ -1545,6 +1644,7 @@ pub async fn execute_worker_attempt(
         aborted_by_ban: None,
         aborted_by_hold: None,
         seen_auth_prims,
+        seen_capability_contracts,
         target_origins,
         seen_origin_findings,
         self_recorded_prims: BTreeSet::new(),

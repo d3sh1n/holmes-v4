@@ -200,16 +200,16 @@ struct InitialGoalReq {
 #[derive(Deserialize)]
 pub(super) struct CreateCaseReq {
     #[serde(default)]
-    case_id: Option<String>,
+    pub(super) case_id: Option<String>,
     #[serde(default)]
-    program_id: Option<String>,
+    pub(super) program_id: Option<String>,
     #[serde(default)]
-    program_name: Option<String>,
+    pub(super) program_name: Option<String>,
     #[serde(default)]
     focus_target_keys: Vec<String>,
-    objective: String,
+    pub(super) objective: String,
     #[serde(default)]
-    targets: Vec<TargetSpec>,
+    pub(super) targets: Vec<TargetSpec>,
     #[serde(default)]
     sandbox: SandboxMode,
     #[serde(default)]
@@ -240,13 +240,23 @@ pub(super) struct CreateCaseReq {
 
 pub(super) async fn create_case(
     State(state): State<AppState>,
-    Json(mut req): Json<CreateCaseReq>,
+    Json(req): Json<CreateCaseReq>,
 ) -> std::result::Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+    let (status, body) = create_case_inner(state, req, None, false).await?;
+    Ok((status, Json(body)))
+}
+
+pub(super) async fn create_case_inner(
+    state: AppState,
+    mut req: CreateCaseReq,
+    forced_case_id: Option<String>,
+    allow_precreated_dir: bool,
+) -> std::result::Result<(StatusCode, Value), (StatusCode, Json<Value>)> {
     if !req.targets.is_empty() {
         req.targets = holmes_kernel::expand_target_specs(req.targets)
             .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
     }
-    let case_id = match req.case_id.filter(|s| !s.trim().is_empty()) {
+    let case_id = match forced_case_id.or_else(|| req.case_id.filter(|s| !s.trim().is_empty())) {
         Some(custom) => {
             if !valid_case_id(&custom) {
                 return Err(api_err(StatusCode::BAD_REQUEST, "invalid case_id"));
@@ -256,7 +266,11 @@ pub(super) async fn create_case(
         None => format!("case-{}", &Uuid::new_v4().simple().to_string()[..10]),
     };
     let dir = state.root_dir.join(&case_id);
-    if dir.exists() {
+    if if allow_precreated_dir {
+        dir.join("events.jsonl").exists()
+    } else {
+        dir.exists()
+    } {
         return Err(api_err(StatusCode::CONFLICT, "case_id already exists"));
     }
 
@@ -595,12 +609,12 @@ pub(super) async fn create_case(
     let _ = state.ensure_live_broker(&case_id).await;
     Ok((
         StatusCode::CREATED,
-        Json(json!({
+        json!({
             "case_id": case_id,
             "program_id": resolved_prog_id,
             "isolate_case_scope": effective_isolate,
             "revision": store.overview().map(|o| o.revision).unwrap_or(1),
-        })),
+        }),
     ))
 }
 

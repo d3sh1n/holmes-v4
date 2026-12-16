@@ -594,6 +594,7 @@ async fn v423_sample2_and_sample3_spec_repair_step0_zero_token_split_status_and_
                     outcome: VerificationOutcome::NeedsRepair,
                     summary: "Tier-1 got 500 invalid signature on hand-typed token".into(),
                     repair_hint: Some("Extract exact wire JWS from artifact".into()),
+                    assurance_level: None,
                     artifact_hashes: BTreeSet::from([h_500]),
                     verified_at_ms: 1_000,
                     max_severity: None,
@@ -999,6 +1000,7 @@ async fn v423_walkthrough3_zcode_item10_cors_equivalence_fold_cookie_free_low_ca
                     outcome: VerificationOutcome::Verified,
                     summary: "ok".into(),
                     repair_hint: None,
+                    assurance_level: None,
                     artifact_hashes: BTreeSet::from([h1.clone()]),
                     verified_at_ms: 5_000,
                     max_severity: None,
@@ -1368,10 +1370,12 @@ async fn v423_p18_p29_p210_p212_p213_spa_loopback_projection_delete_sentinel_cap
                 envelope_verdict: None,
                 business_code: None,
                 attempt_id: None,
+                explicit_ban_signature: false,
             }),
             intel_usage: None,
             denial_kind: None,
             attempt_id: None,
+            capability_receipts: Vec::new(),
         })
         .unwrap();
     store

@@ -25,6 +25,8 @@ pub use policy_intel::{
 };
 
 pub(crate) use cognition::derive_settlement_evidence_links;
+#[cfg(test)]
+pub(crate) use cognition::detect_omnibus_exploitation_intent;
 pub(crate) use findings::{
     auto_merge_duplicate_findings_in_ledger, build_compact_findings_batch_json,
     try_extract_step0_original_artifact_replay,
@@ -362,6 +364,8 @@ impl ToolExecutor {
                         | "run_differential_experiment"
                         | "auth_diff_probe"
                         | "browser_render"
+                        | "diff_browser_wire_headers"
+                        | "upsert_origin_transport_profile"
                         | "oob_probe"
                         | "dns_lookup"
                         | "calibrate_origin_baseline"
@@ -501,6 +505,7 @@ impl ToolExecutor {
                 intel_usage: None,
                 denial_kind: Some(DenialKind::RiskGateDenied),
                 attempt_id: None,
+                capability_receipts: Vec::new(),
             });
             return ToolExecutionOutput {
                 content: json!({ "error": reason }).to_string(),
@@ -590,6 +595,8 @@ impl ToolExecutor {
             | "run_differential_experiment"
             | "read_endpoint_coverage"
             | "auth_diff_probe"
+            | "diff_browser_wire_headers"
+            | "upsert_origin_transport_profile"
             | "oob_probe"
             | "http_request" => self.execute_network_tool(ctx, tool_name, args).await,
 

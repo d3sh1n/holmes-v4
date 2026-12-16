@@ -1305,3 +1305,277 @@ pub fn upsert_target_deduping_origin(
     targets.insert(key.clone(), incoming.clone());
     (key, incoming)
 }
+
+/// Dynamic client-IP rotation policy attached to an `OriginTransportProfile` (`v4.6.1` `VC3`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum IpHeaderRotationMode {
+    #[default]
+    Disabled,
+    /// Fresh non-reserved IPv4 pinned across one Attempt or verification replay, rotated across runs.
+    PerAttemptFreshIpv4 { header_name: String },
+    /// Fresh non-reserved IPv4 rotated on every outgoing HTTP request.
+    PerRequestFreshIpv4 { header_name: String },
+}
+
+/// Ledger-persisted ambient browser/wire baseline for an authorized Origin (`v4.6.1` `VC3`).
+///
+/// Stores ONLY non-credential baseline wire headers (e.g. `Origin`, `Referer`, `Sec-Fetch-*`,
+/// `X-Requested-With`, pinned browser `User-Agent`, pacing). Credential material (`Authorization`,
+/// `Cookie`, API keys) is strictly rejected so secrets never leak outside the Vault.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OriginTransportProfile {
+    pub origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_user_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub default_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub ip_header_strategy: IpHeaderRotationMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_pacing_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_artifact_hash: Option<String>,
+    /// Optional primitive/capability ID that owns `ip_header_strategy` or bypass headers in this
+    /// profile (`v4.6.3`). When that primitive is revoked/invalidated, linked headers are stripped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_primitive_id: Option<String>,
+    #[serde(default)]
+    pub updated_at_revision: u64,
+}
+
+impl OriginTransportProfile {
+    pub fn validate(&self) -> Result<()> {
+        let norm = normalize_web_origin_url(&self.origin).ok_or_else(|| {
+            crate::Error::Denied(format!(
+                "OriginTransportProfile requires a valid http/https Web Origin, got '{}'",
+                self.origin
+            ))
+        })?;
+        ensure(
+            !norm.is_empty() && norm.len() <= 256,
+            "OriginTransportProfile origin is invalid",
+        )?;
+        if let Some(ref ua) = self.pinned_user_agent {
+            ensure(
+                !ua.trim().is_empty()
+                    && ua.len() <= 512
+                    && !ua.chars().any(|c| matches!(c, '\r' | '\n')),
+                "OriginTransportProfile pinned_user_agent must be 1..=512 non-CRLF bytes",
+            )?;
+        }
+        ensure(
+            self.default_headers.len() <= 32,
+            "OriginTransportProfile default_headers cannot exceed 32 entries",
+        )?;
+        for (k, v) in &self.default_headers {
+            let kt = k.trim();
+            ensure(
+                !kt.is_empty()
+                    && kt.len() <= 128
+                    && !kt.chars().any(char::is_whitespace)
+                    && !v.chars().any(|c| matches!(c, '\r' | '\n'))
+                    && v.len() <= 1024,
+                format!("OriginTransportProfile header '{k}' is malformed"),
+            )?;
+            ensure(
+                !crate::redact::is_sensitive_header_name(kt),
+                format!(
+                    "OriginTransportProfile default_headers forbids sensitive credential header '{k}'; store credentials in Vault"
+                ),
+            )?;
+        }
+        match &self.ip_header_strategy {
+            IpHeaderRotationMode::Disabled => {}
+            IpHeaderRotationMode::PerAttemptFreshIpv4 { header_name }
+            | IpHeaderRotationMode::PerRequestFreshIpv4 { header_name } => {
+                let ht = header_name.trim();
+                ensure(
+                    !ht.is_empty()
+                        && ht.len() <= 128
+                        && !ht.chars().any(char::is_whitespace)
+                        && !crate::redact::is_sensitive_header_name(ht),
+                    "OriginTransportProfile ip_header_strategy header_name is invalid or sensitive",
+                )?;
+            }
+        }
+        if let Some(ms) = self.min_pacing_ms {
+            ensure(
+                ms <= 60_000,
+                "OriginTransportProfile min_pacing_ms cannot exceed 60000ms",
+            )?;
+        }
+        if let Some(ref h) = self.anchor_artifact_hash {
+            ensure(
+                valid_hash(h),
+                "OriginTransportProfile anchor_artifact_hash is malformed",
+            )?;
+        }
+        if let Some(ref pid) = self.bound_primitive_id {
+            ensure(
+                crate::valid_id(pid),
+                "OriginTransportProfile bound_primitive_id is invalid",
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Circuit-breaker perimeter posture state machine for an in-scope Web Origin (`v4.6.1`–`v4.6.3`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum OriginPerimeterState {
+    #[default]
+    Clear,
+    Blocked {
+        detected_at_revision: u64,
+        status_code: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sample_artifact_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        affected_paths: BTreeSet<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// True once deterministic `E7.4` reflex probing has completed without clearing the gate.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reflex_exhausted: bool,
+    },
+    Diagnosing {
+        detected_at_revision: u64,
+        status_code: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sample_artifact_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        affected_paths: BTreeSet<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reflex_exhausted: bool,
+        #[serde(default)]
+        diagnostic_epoch: u64,
+    },
+    ProvisionalClear {
+        cleared_at_revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor_artifact_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    VerifiedClear {
+        cleared_at_revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clear_evidence_hash: Option<String>,
+    },
+    HardBlocked {
+        detected_at_revision: u64,
+        status_code: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sample_artifact_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        affected_paths: BTreeSet<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default)]
+        cooldown_until_ms: u64,
+    },
+}
+
+impl OriginPerimeterState {
+    pub fn is_clear(&self) -> bool {
+        matches!(self, Self::Clear | Self::VerifiedClear { .. })
+    }
+
+    pub fn is_blocked_or_diagnosing(&self) -> bool {
+        matches!(self, Self::Blocked { .. } | Self::Diagnosing { .. })
+    }
+
+    pub fn is_provisional_clear(&self) -> bool {
+        matches!(self, Self::ProvisionalClear { .. })
+    }
+
+    pub fn is_hard_blocked(&self) -> bool {
+        matches!(self, Self::HardBlocked { .. })
+    }
+
+    pub fn is_hard_blocked_at(&self, now_ms: u64) -> bool {
+        matches!(
+            self,
+            Self::HardBlocked {
+                cooldown_until_ms,
+                ..
+            } if *cooldown_until_ms == 0 || now_ms == 0 || now_ms < *cooldown_until_ms
+        )
+    }
+
+    pub fn detected_at_revision(&self) -> Option<u64> {
+        match self {
+            Self::Blocked {
+                detected_at_revision,
+                ..
+            }
+            | Self::Diagnosing {
+                detected_at_revision,
+                ..
+            }
+            | Self::HardBlocked {
+                detected_at_revision,
+                ..
+            } => Some(*detected_at_revision),
+            Self::Clear | Self::ProvisionalClear { .. } | Self::VerifiedClear { .. } => None,
+        }
+    }
+
+    pub fn reflex_exhausted(&self) -> bool {
+        match self {
+            Self::Blocked {
+                reflex_exhausted, ..
+            }
+            | Self::Diagnosing {
+                reflex_exhausted, ..
+            } => *reflex_exhausted,
+            _ => false,
+        }
+    }
+}
+
+/// Gate classification on an endpoint surface blocked during probing (`v4.6.1`–`v4.6.3`).
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceGateKind {
+    IpOrRateGate,
+    RoleOrAclGate,
+    AuthSessionGate,
+    /// Input/media-type/method validator or filter rejection (`400/405/415/422`).
+    FilterOrValidatorGate,
+}
+
+/// Structured gate-block record enabling deterministic Intra-Origin `E7.5` retroactive unblock
+/// (`SurfaceBlockRecord ⋈ ExploitPrimitive`) without exhausting `max_opaque_pivots_per_surface` (`VC2`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SurfaceBlockRecord {
+    pub origin: String,
+    pub path_template: String,
+    pub method: String,
+    pub gate_kind: SurfaceGateKind,
+    pub status_code: u16,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub blocked_intent_ids: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub blocked_finding_ids: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_artifact_hash: Option<String>,
+    pub last_blocked_revision: u64,
+}
+
+impl SurfaceBlockRecord {
+    pub fn canonical_key(&self) -> String {
+        format!(
+            "{}|{}|{}",
+            self.origin.trim(),
+            self.method.trim().to_ascii_uppercase(),
+            self.path_template.trim()
+        )
+    }
+}

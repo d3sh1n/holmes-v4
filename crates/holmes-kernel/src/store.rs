@@ -2315,6 +2315,57 @@ impl CaseStore {
         )
     }
 
+    pub fn bind_finding_chain_metadata(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        finding_id: impl Into<String>,
+        chained_from_finding_ids: std::collections::BTreeSet<String>,
+        yields_capability: Option<crate::capability::FindingCapabilityYield>,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::FindingChainBound {
+                finding_id: finding_id.into(),
+                chained_from_finding_ids,
+                yields_capability: yields_capability.map(Box::new),
+            },
+        )
+    }
+
+    pub fn upsert_origin_transport_profile(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        profile: crate::model::OriginTransportProfile,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::OriginTransportProfileUpserted {
+                profile: Box::new(profile),
+            },
+        )
+    }
+
+    pub fn update_origin_perimeter_state(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        origin: impl Into<String>,
+        state: crate::model::OriginPerimeterState,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::OriginPerimeterStateUpdated {
+                origin: origin.into(),
+                state,
+            },
+        )
+    }
+
     pub fn record_parameter_dataflow_observed(
         &self,
         actor: ActorRole,

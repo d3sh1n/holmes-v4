@@ -619,6 +619,8 @@ pub enum SurfaceProfile {
     HttpCore,
     BrowserDom,
     ScriptCrypto,
+    /// Pure white-box source-code auditing surface (`v4.6.4`): excludes browser and HTTP probe tools.
+    WhiteboxCode,
 }
 
 /// Worker affinity: stateless pool vs. sticky specialist keeping hot context.
@@ -668,6 +670,10 @@ pub enum System1IntentOrigin {
     CapabilityUnlockStrike,
     ErrorOracleFastVerify,
     KernelAutoBridgedGapChain,
+    /// Single-flight perimeter recovery diagnostic intent spawned after `E7.4` exhaustion (`v4.6.3`).
+    PerimeterCircuitBreaker,
+    /// Compositional chain synthesized from a verified/wire-proven capability contract (`v4.6.3`).
+    VerifiedBypassChain,
     CompletionSweep,
 }
 
@@ -771,6 +777,10 @@ pub struct Intent {
         skip_serializing_if = "crate::capability::PrerequisiteSet::is_empty"
     )]
     pub prerequisites: crate::capability::PrerequisiteSet,
+    /// Optional candidate capability yields (`v4.6.2` `CS1`) used strictly as read-only
+    /// candidate-producer edges for backward subgoal projection (NEVER treated as `Satisfied`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expected_yields: Vec<crate::capability::CapabilityYieldSpec>,
     /// First-creator role stamped immutably by the kernel on initial `Event::IntentUpserted` (`v4.2.3` `P1.5`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by_role: Option<ActorRole>,
@@ -829,6 +839,7 @@ impl Default for Intent {
             setup_chain: Vec::new(),
             prerequisite_plan_id: None,
             prerequisites: crate::capability::PrerequisiteSet::default(),
+            expected_yields: Vec::new(),
             created_by_role: None,
             system1_origin: None,
             created_at_ms: 0,
@@ -896,6 +907,10 @@ impl Intent {
             self.setup_chain.len() <= MAX_ARTIFACT_REFS
                 && self.setup_chain.iter().all(|s| valid_text(s, 128)),
             "intent setup_chain exceeds bounds or contains invalid step reference",
+        )?;
+        ensure(
+            self.expected_yields.len() <= 8,
+            "intent expected_yields cannot exceed 8 entries",
         )?;
         if let Some(ref verdict) = self.settlement_verdict {
             verdict.validate()?;

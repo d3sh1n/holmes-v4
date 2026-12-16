@@ -88,6 +88,59 @@ pub fn infer_role_tier(role: &str, explicit: Option<&str>) -> String {
     }
 }
 
+/// Principal isolation tier (`v4.6.1` `VC4`) protecting clean BOLA baseline accounts from
+/// server-side `user_id` bans triggered during boundary/fuzzing/perimeter probes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrincipalTier {
+    #[default]
+    CleanBaseline,
+    BurnerProbe,
+}
+
+pub fn infer_principal_tier(role: &str, explicit: Option<&str>) -> &'static str {
+    if let Some(exp) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        if exp.eq_ignore_ascii_case("burner_probe") || exp.eq_ignore_ascii_case("burner") {
+            return "burner_probe";
+        }
+        if exp.eq_ignore_ascii_case("clean_baseline") || exp.eq_ignore_ascii_case("clean") {
+            return "clean_baseline";
+        }
+    }
+    let lc = role.trim().to_ascii_lowercase();
+    if ["burner", "probe", "fuzz", "temp", "disp", "ban_test"]
+        .iter()
+        .any(|kw| lc.contains(kw))
+    {
+        "burner_probe"
+    } else {
+        "clean_baseline"
+    }
+}
+
+pub fn extract_profile_jwt_exp_ms(obj: &Map<String, Value>) -> Option<u64> {
+    if let Some(hv) = obj.get("header_value").and_then(Value::as_str)
+        && let Some(exp) = crate::session_bus::extract_jwt_exp_ms(hv)
+    {
+        return Some(exp);
+    }
+    if let Some(b) = obj.get("bearer").and_then(Value::as_str)
+        && let Some(exp) = crate::session_bus::extract_jwt_exp_ms(b)
+    {
+        return Some(exp);
+    }
+    if let Some(hm) = obj.get("headers").and_then(Value::as_object) {
+        for v in hm.values() {
+            if let Some(s) = v.as_str()
+                && let Some(exp) = crate::session_bus::extract_jwt_exp_ms(s)
+            {
+                return Some(exp);
+            }
+        }
+    }
+    obj.get("expires_at_ms").and_then(Value::as_u64)
+}
+
 pub fn normalize_origin_entry(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "*" || trimmed.contains('*') {
@@ -336,6 +389,15 @@ pub fn normalize_vault_profiles_json(val: &Value) -> std::result::Result<Vec<Val
                         | "token_structure"
                         | "source_artifact_hash"
                         | "self_issuable"
+                        | "principal_tier"
+                        | "tombstoned_banned"
+                        | "expires_at_ms"
+                        | "refresh_url"
+                        | "refresh_method"
+                        | "refresh_token"
+                        | "refresh_cookie"
+                        | "login_body"
+                        | "token_json_pointer"
                         | "headers"
                         | "header_name"
                         | "header_value"
@@ -506,6 +568,36 @@ pub fn normalize_vault_profiles_json(val: &Value) -> std::result::Result<Vec<Val
         if let Some(si) = obj.get("self_issuable").and_then(Value::as_bool) {
             out.insert("self_issuable".into(), Value::Bool(si));
         }
+        let role_for_tier = out.get("role").and_then(Value::as_str).unwrap_or("");
+        let ptier = infer_principal_tier(
+            role_for_tier,
+            obj.get("principal_tier").and_then(Value::as_str),
+        );
+        out.insert("principal_tier".into(), Value::String(ptier.to_string()));
+        if let Some(tb) = obj.get("tombstoned_banned").and_then(Value::as_bool) {
+            out.insert("tombstoned_banned".into(), Value::Bool(tb));
+        }
+        if let Some(exp_ms) =
+            extract_profile_jwt_exp_ms(&out).or_else(|| extract_profile_jwt_exp_ms(obj))
+        {
+            out.insert("expires_at_ms".into(), Value::Number(exp_ms.into()));
+        }
+        for refresh_k in [
+            "refresh_url",
+            "refresh_method",
+            "refresh_token",
+            "refresh_cookie",
+            "login_body",
+            "token_json_pointer",
+        ] {
+            if let Some(rv) = obj
+                .get(refresh_k)
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty() && !is_masked_secret_placeholder(s))
+            {
+                out.insert(refresh_k.into(), Value::String(rv.to_string()));
+            }
+        }
         Some(Value::Object(out))
     }
 
@@ -671,6 +763,12 @@ pub fn merge_vault_profiles(
             "token_structure",
             "source_artifact_hash",
             "self_issuable",
+            "principal_tier",
+            "tombstoned_banned",
+            "expires_at_ms",
+            "refresh_url",
+            "refresh_method",
+            "token_json_pointer",
         ] {
             if let Some(v) = next.get(meta_key) {
                 if meta_key == "role_tier"
@@ -711,6 +809,9 @@ pub fn merge_vault_profiles(
             if let Some(next_hdrs) = next.get("headers").and_then(Value::as_object) {
                 merged.insert("headers".into(), Value::Object(next_hdrs.clone()));
             }
+            if let Some(exp_ms) = extract_profile_jwt_exp_ms(next) {
+                merged.insert("expires_at_ms".into(), Value::Number(exp_ms.into()));
+            }
         } else if let Some(next_hdrs) = next.get("headers").and_then(Value::as_object) {
             // Merge non-sensitive header updates while preserving sensitive vault headers!
             let mut combined = merged
@@ -726,6 +827,15 @@ pub fn merge_vault_profiles(
             }
             if !combined.is_empty() {
                 merged.insert("headers".into(), Value::Object(combined));
+            }
+        }
+        for refresh_sec_k in ["refresh_token", "refresh_cookie", "login_body"] {
+            if let Some(rv) = next
+                .get(refresh_sec_k)
+                .and_then(Value::as_str)
+                .filter(|s| !is_masked_secret_placeholder(s))
+            {
+                merged.insert(refresh_sec_k.to_string(), Value::String(rv.to_string()));
             }
         }
         Value::Object(merged)
@@ -1014,6 +1124,22 @@ pub fn build_redacted_projection_array(vault_entries: &[Value]) -> Value {
             "token_structure".into(),
             Value::String(crate::vault_structure::describe_vault_entry_structure(obj)),
         );
+        let ptier = infer_principal_tier(
+            entry.get("role").and_then(Value::as_str).unwrap_or(""),
+            obj.get("principal_tier").and_then(Value::as_str),
+        );
+        entry.insert("principal_tier".into(), Value::String(ptier.to_string()));
+        entry.insert(
+            "tombstoned_banned".into(),
+            Value::Bool(
+                obj.get("tombstoned_banned")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            ),
+        );
+        if let Some(exp_ms) = extract_profile_jwt_exp_ms(obj) {
+            entry.insert("expires_at_ms".into(), Value::Number(exp_ms.into()));
+        }
         if let Some(src_hash) = obj
             .get("source_artifact_hash")
             .and_then(Value::as_str)

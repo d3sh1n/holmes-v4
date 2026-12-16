@@ -71,6 +71,7 @@ impl ToolExecutor {
                 intel_usage: None,
                 denial_kind: None,
                 attempt_id: None,
+                capability_receipts: Vec::new(),
             });
             return Err(reason);
         }
@@ -262,6 +263,7 @@ impl ToolExecutor {
                         intel_usage: None,
                         denial_kind: None,
                         attempt_id: None,
+                        capability_receipts: Vec::new(),
                     });
                     return Err(msg);
                 }
@@ -790,6 +792,7 @@ impl ToolExecutor {
             intel_usage: None,
             denial_kind: None,
             attempt_id: None,
+            capability_receipts: Vec::new(),
         });
 
         Ok(payload)
@@ -1021,6 +1024,7 @@ impl ToolExecutor {
                     envelope_verdict: None,
                     business_code: None,
                     attempt_id: eff_attempt.clone(),
+                    explicit_ban_signature: false,
                 };
                 if obs.validate().is_ok() {
                     if discovered_js_routes.len() < 20 {

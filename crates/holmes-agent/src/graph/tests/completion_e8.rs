@@ -969,6 +969,7 @@ async fn v4_1_1_live_combat_regressions_jwt_forgery_sequence_coercion_epoch_and_
                 intel_usage: None,
                 denial_kind: None,
                 attempt_id: None,
+                capability_receipts: Vec::new(),
             })
             .unwrap();
     }

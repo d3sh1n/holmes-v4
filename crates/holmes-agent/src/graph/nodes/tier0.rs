@@ -113,6 +113,9 @@ pub(crate) fn run_tier0_seed_with_options(
     split_web_recon: bool,
 ) -> Result<()> {
     let mut state = broker.store().read_arc()?;
+    if state.is_pure_whitebox() {
+        return seed_whitebox_tier0(broker, &state);
+    }
     if state
         .targets
         .values()
@@ -376,7 +379,268 @@ pub(crate) fn run_tier0_seed_with_options(
 
 /// Deterministic front-loaded `WebOrigin` baseline scheduler (`#84` Step 3).
 pub fn ensure_origin_baseline_intents(broker: &RuntimeBroker) -> usize {
+    if broker
+        .store()
+        .read_arc()
+        .ok()
+        .is_some_and(|s| s.is_pure_whitebox())
+    {
+        return 0;
+    }
     ensure_origin_baseline_intents_inner(broker, false)
+}
+
+/// `v4.6.4`: Deterministic (0-Token) white-box Tier-0 profiler & structured intent seeder.
+/// Builds `<case_dir>/index/whitebox_profile_<repo>.json`, persists a concise
+/// `note-contract-whitebox-<repo>` (`<= 2 KiB`), and seeds up to 3-4 orthogonal intents per repo
+/// (capped at `12` total across the Case) when `state.intents.is_empty()`.
+pub(crate) fn seed_whitebox_tier0(
+    broker: &RuntimeBroker,
+    initial_state: &holmes_kernel::CaseState,
+) -> Result<()> {
+    const MAX_TOTAL_WHITEBOX_SEED_INTENTS: usize = 12;
+
+    let mut repo_ids: Vec<String> = initial_state
+        .targets
+        .values()
+        .filter_map(|t| match t {
+            TargetSpec::RepoPath { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+    repo_ids.sort();
+    repo_ids.dedup();
+    if repo_ids.is_empty() {
+        return Ok(());
+    }
+
+    let mut profiles = Vec::new();
+    for rid in &repo_ids {
+        broker.maybe_run_optional_semgrep(initial_state, rid);
+        let Ok(profile) = broker.build_or_load_whitebox_profile(initial_state, rid) else {
+            continue;
+        };
+        let note_id = format!(
+            "note-contract-whitebox-{}",
+            rid.chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                })
+                .collect::<String>()
+        );
+        if !initial_state.notes.contains_key(&note_id) {
+            let summary = profile.render_compact_summary(2_000);
+            let _ = broker.store().record_note(
+                ActorRole::Runtime,
+                "tier0-whitebox-seeder",
+                holmes_kernel::CognitionNote {
+                    id: note_id,
+                    kind: holmes_kernel::NoteKind::Modeling,
+                    target: Some(format!("repo:{rid}")),
+                    content: summary,
+                    ..holmes_kernel::CognitionNote::default()
+                },
+            );
+        }
+        profiles.push(profile);
+    }
+
+    let fresh = broker.store().read_arc()?;
+    if !fresh.intents.is_empty() {
+        return Ok(());
+    }
+
+    let mut seeded = 0usize;
+    let per_repo_cap = (MAX_TOTAL_WHITEBOX_SEED_INTENTS / profiles.len().max(1)).clamp(2, 4);
+    for profile in &profiles {
+        if seeded >= MAX_TOTAL_WHITEBOX_SEED_INTENTS {
+            break;
+        }
+        let rid = &profile.repo_id;
+        let slug_rid: String = rid
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let repo_target = format!("repo:{rid}");
+        let fws = if profile.frameworks.is_empty() {
+            "unknown".to_string()
+        } else {
+            profile.frameworks.join(", ")
+        };
+        let mut candidates: Vec<(String, String, String, IntentKind, i32, &str)> = Vec::new();
+
+        // 1. Auth / config / schema inventory
+        let cfg_sample = profile
+            .config_and_schema_files
+            .iter()
+            .take(8)
+            .map(|f| format!("repo:{rid}/{f}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        candidates.push((
+            format!("int-wb-{slug_rid}-arch-auth-config"),
+            format!("[wb_inventory] Auth, config & schema baseline for repo:{rid}"),
+            format!(
+                "[Known Facts] Repository `repo:{rid}` (frameworks=[{fws}], files={}, entry_points={}). Config/schema files: [{}]. | \
+                 [Single Mandate] Inspect global prepend/bootstrap/auth/session files, configuration files, and `.sql` schemas (note missing UNIQUE indexes or transaction boundaries). Record `record_cognition_note(kind=\"modeling\")` and immediately file any hardcoded secrets, empty-key crypto, or auth bypass defects via `propose_finding` with `verification.kind=\"static_code_proof\"` (and optional offline `harness_command`). | \
+                 [Scope] `repo:{rid}` (focus on 3-8 core auth/config/schema files; address paths via `repo:{rid}/<rel_path>`).",
+                profile.indexed_files, profile.entry_points_total, cfg_sample
+            ),
+            IntentKind::Explore,
+            115,
+            "authentication_and_config",
+        ));
+
+        // 2. Top unsanitized sink cluster(s)
+        let max_sink_clusters = if !profile.business_logic_entry_points.is_empty()
+            || !profile.dependencies.is_empty()
+            || !profile.vendored_dirs.is_empty()
+        {
+            1
+        } else {
+            2
+        };
+        for cl in profile
+            .sink_clusters
+            .iter()
+            .filter(|c| c.unsanitized_count > 0)
+            .take(max_sink_clusters)
+        {
+            let cls_str = cl.sink_class.as_str();
+            let dir_slug: String = cl
+                .top_dir
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '-'
+                    }
+                })
+                .take(24)
+                .collect();
+            let locs = cl
+                .sample_locations
+                .iter()
+                .take(6)
+                .map(|l| format!("repo:{rid}/{l}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            candidates.push((
+                format!("int-wb-{slug_rid}-sink-{cls_str}-{dir_slug}"),
+                format!("[wb_slice_audit] Audit `{cls_str}` sinks in repo:{rid}/{}", cl.top_dir),
+                format!(
+                    "[Known Facts] Cluster `{cls_str}` in `repo:{rid}/{}` has {} sink occurrences ({} unsanitized). Hotspots: [{}]. | \
+                     [Single Mandate] Use `code_graph_query` and bounded `fs_read` to trace untrusted sources into these `{cls_str}` sinks (3-8 files), verifying upstream `require`/`include` guards and auth checks. File each confirmed reachable flaw immediately via `propose_finding` (`static_code_proof` with `trace_spans` and `root_cause_key=\"repo://{rid}/<path>#<slug>\"`, plus offline `harness_command` when feasible). Record safe paths with `record_dead_end`. | \
+                     [Scope] `repo:{rid}`.",
+                    cl.top_dir, cl.count, cl.unsanitized_count, locs
+                ),
+                IntentKind::DeepDive,
+                110,
+                cls_str,
+            ));
+        }
+
+        // 3. Business-logic / state-machine / concurrency entry points
+        if !profile.business_logic_entry_points.is_empty() {
+            let biz_sample = profile
+                .business_logic_entry_points
+                .iter()
+                .take(8)
+                .map(|f| format!("repo:{rid}/{f}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            candidates.push((
+                format!("int-wb-{slug_rid}-business-logic"),
+                format!("[wb_logic_audit] State-machine, authz & race audit for repo:{rid}"),
+                format!(
+                    "[Known Facts] High-value business-logic entry points in `repo:{rid}`: [{}]. | \
+                     [Single Mandate] Audit 3-8 priority endpoints (auth/login/SSO/SAML, voucher/order/payment/redeem, file upload/export, admin). Cross-check `.sql` tables for missing `UNIQUE` indexes or `SELECT ... FOR UPDATE` locks, and check missing role/ownership checks. File each confirmed flaw immediately via `propose_finding` (`static_code_proof` with `trace_spans` and explicit `preconditions`). | \
+                     [Scope] `repo:{rid}`.",
+                    biz_sample
+                ),
+                IntentKind::DeepDive,
+                108,
+                "business_logic",
+            ));
+        }
+
+        // 4. Dependencies & vendored third-party libraries
+        if !profile.dependencies.is_empty() || !profile.vendored_dirs.is_empty() {
+            let dep_sample = profile
+                .dependencies
+                .iter()
+                .take(10)
+                .map(|d| match d.version_hint.as_deref() {
+                    Some(v) => format!("{}@{}", d.name, v),
+                    None => d.name.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let vendor_sample = profile
+                .vendored_dirs
+                .iter()
+                .take(6)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            candidates.push((
+                format!("int-wb-{slug_rid}-deps-vendored"),
+                format!("[wb_dep_audit] Dependencies & vendored libraries for repo:{rid}"),
+                format!(
+                    "[Known Facts] Manifest dependencies: [{}]. Vendored directories: [{}]. | \
+                     [Single Mandate] Inspect dependency versions and vendored third-party libraries (e.g. PHPMailer, PHPExcel, Smarty, editors, SAML/JWT libs) for exposed web-reachable entry scripts, outdated versions with known dangerous sinks, or unsafe demo/upload endpoints. File confirmed reachable flaws via `propose_finding` (`static_code_proof`). | \
+                     [Scope] `repo:{rid}`.",
+                    dep_sample, vendor_sample
+                ),
+                IntentKind::Explore,
+                96,
+                "code_supply_chain",
+            ));
+        }
+
+        for (id, title, description, kind, priority, risk_area) in
+            candidates.into_iter().take(per_repo_cap)
+        {
+            if seeded >= MAX_TOTAL_WHITEBOX_SEED_INTENTS {
+                break;
+            }
+            let _ = broker.store().upsert_intent(
+                ActorRole::Runtime,
+                "tier0-whitebox-seeder",
+                Intent {
+                    id,
+                    title,
+                    description,
+                    kind,
+                    affinity: IntentAffinity::Stateless,
+                    target: Some(repo_target.clone()),
+                    risk_area: Some(risk_area.to_string()),
+                    tactical_phase: if priority >= 112 {
+                        holmes_kernel::TacticalPhase::Phase1ReconAndKeyUnlock
+                    } else {
+                        holmes_kernel::TacticalPhase::Phase2CoreImpact
+                    },
+                    surface_profile: holmes_kernel::SurfaceProfile::WhiteboxCode,
+                    priority,
+                    status: IntentStatus::Open,
+                    system1_origin: Some(holmes_kernel::System1IntentOrigin::Tier0SeedRecon),
+                    ..Intent::default()
+                },
+            );
+            seeded += 1;
+        }
+    }
+    broker.flush_whitebox_coverage();
+    Ok(())
 }
 
 /// Directed-mode `WebOrigin` baseline check (`#107`): skips idle origins that do not yet

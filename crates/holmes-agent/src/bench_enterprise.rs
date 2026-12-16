@@ -6627,6 +6627,7 @@ pub async fn ruler_self_check() -> Result<Vec<SelfCheck>> {
                 .collect(),
             expect_json_pointer_equals: BTreeMap::new(),
             expect_json_pointer_ne_var: BTreeMap::new(),
+            ..Default::default()
         }
     };
     let lock_step = make_step(
@@ -6973,6 +6974,7 @@ pub async fn ruler_self_check() -> Result<Vec<SelfCheck>> {
                 extract_json_pointers: BTreeMap::new(),
                 expect_json_pointer_equals: BTreeMap::new(),
                 expect_json_pointer_ne_var: BTreeMap::new(),
+                ..Default::default()
             },
         ],
     };

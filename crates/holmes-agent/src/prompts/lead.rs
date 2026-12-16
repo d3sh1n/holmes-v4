@@ -66,6 +66,21 @@ pub fn build_lead_system_prompt(
         prompt.push_str(channel);
         prompt.push('.');
     }
+    let is_pure_whitebox = broker
+        .store()
+        .read_arc()
+        .ok()
+        .is_some_and(|s| s.is_pure_whitebox());
+    if is_pure_whitebox {
+        prompt.push_str(
+            "\n\n[PURE WHITE-BOX SOURCE AUDIT MODE]\n\
+             This Case contains repository targets only (no live HTTP/Web origins).\n\
+             - Schedule small, orthogonal intents anchored strictly to authorized `repo:<repo_id>[/rel_path]` slices (3-8 files per intent) across auth/config baselines, dependencies/vendored libraries, high-risk sink clusters, and business-logic/concurrency entry points.\n\
+             - Keep intents offline: avoid live HTTP, CORS, or placeholder URL targets (`https://<host>`), and do not fall back to a different repository when a path belongs to a specific `repo_id`.\n\
+             - Direct Workers to call `propose_finding` immediately using `verification.kind=\"static_code_proof\"` (with `trace_spans`, `preconditions`, and optional offline `harness_command` + `expect_harness_stdout_contains`) or offline `command_poc`, using `repo://<repo_id>[/rel_path]#<slug>` for shared root causes.\n\
+             - Summarize findings by assurance tier (`DynamicReproduced`, `StaticVerified`, `StaticConditional`) and code-coverage metrics (inspected entry points, sink files, and dependencies).",
+        );
+    }
     if let Some(extra) = appendix.filter(|s| !s.trim().is_empty()) {
         prompt.push_str("\n\n");
         prompt.push_str(extra);

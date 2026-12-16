@@ -4,8 +4,8 @@
 pub use holmes_kernel::redact::{is_sensitive_header_name, mask_header_value, mask_token_atom};
 use holmes_kernel::{
     AssetProgram, CaseState, CaseStore, Finding, FindingGranularity, FindingStatus,
-    InstanceVerificationStatus, SeverityCandidate, VerificationOutcome, VerificationSpec,
-    harvest_case_vault_secret_literals,
+    InstanceVerificationStatus, SeverityCandidate, VerificationAssurance, VerificationOutcome,
+    VerificationSpec, harvest_case_vault_secret_literals,
     redact::{
         redact_inline_credentials_in_text as kernel_redact_inline, redact_with_extra_secrets,
         scrub_extra_secrets, scrub_extra_secrets_in_value,
@@ -377,6 +377,18 @@ pub fn finding_for_json_export_with_store(
                 }
             }
         }
+    }
+    if let Some(obj) = val.as_object_mut()
+        && let Some(assurance) = finding_verification_assurance(f)
+    {
+        obj.insert(
+            "assurance_level".into(),
+            serde_json::to_value(assurance).unwrap_or(Value::Null),
+        );
+        obj.insert(
+            "verification_level".into(),
+            Value::String(assurance_report_label(assurance).to_string()),
+        );
     }
     val
 }
@@ -773,7 +785,25 @@ fn render_finding_markdown(
         f.class
     ));
     out.push_str(&format!("- **ID**: `{}`\n", f.id));
+    if let Some(assurance) = finding_verification_assurance(f) {
+        out.push_str(&format!(
+            "- **Verification Level**: `{}`\n",
+            assurance_report_label(assurance)
+        ));
+    }
     out.push_str(&format!("- **Target**: `{}`\n", maybe_redact(&f.target)));
+    if let Some(parents) = store
+        .and_then(|s| s.read_arc().ok())
+        .and_then(|st| st.finding_chained_from.get(&f.id).cloned())
+        .filter(|set| !set.is_empty())
+    {
+        let joined = parents
+            .iter()
+            .map(|pid| format!("`{pid}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("- **Chained From Findings**: {joined}\n"));
+    }
     if f.granularity != FindingGranularity::EndpointLogic || f.root_cause_key.is_some() {
         out.push_str(&format!(
             "- **Root-Cause Granularity**: `{:?}`{}\n",
@@ -805,6 +835,70 @@ fn render_finding_markdown(
             .collect::<Vec<_>>()
             .join(", ")
     ));
+    if let VerificationSpec::StaticCodeProof {
+        repo_target_id,
+        file_path,
+        start_line,
+        end_line,
+        dataflow_summary,
+        harness_command,
+        trace_spans,
+        preconditions,
+        ..
+    } = &f.verification
+    {
+        out.push_str("\n#### Code Trace (`StaticCodeProof`)\n\n");
+        out.push_str("| Role | Repository | Location | Note |\n");
+        out.push_str("| :--- | :--- | :--- | :--- |\n");
+        let primary_loc =
+            maybe_redact(&format!("{file_path}:{start_line}-{end_line}")).replace('|', "\\|");
+        let primary_repo = maybe_redact(repo_target_id).replace('|', "\\|");
+        out.push_str(&format!(
+            "| `primary` | `{primary_repo}` | `{primary_loc}` | primary anchor |\n"
+        ));
+        for sp in trace_spans {
+            let role = serde_json::to_value(sp.role)
+                .ok()
+                .and_then(|v| v.as_str().map(ToOwned::to_owned))
+                .unwrap_or_else(|| "propagator".to_string());
+            let rid = sp
+                .repo_target_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(repo_target_id.as_str());
+            let loc = maybe_redact(&format!(
+                "{}:{}-{}",
+                sp.file_path, sp.start_line, sp.end_line
+            ))
+            .replace('|', "\\|");
+            let note = sp
+                .note
+                .as_deref()
+                .map(|n| maybe_redact(n).replace('|', "\\|").replace('\n', " "))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "| `{role}` | `{}` | `{loc}` | {note} |\n",
+                maybe_redact(rid).replace('|', "\\|")
+            ));
+        }
+        if !dataflow_summary.trim().is_empty() {
+            out.push_str(&format!(
+                "\n- **Dataflow Summary**: {}\n",
+                maybe_redact(dataflow_summary.trim())
+            ));
+        }
+        if !preconditions.is_empty() {
+            let joined = preconditions
+                .iter()
+                .map(|p| format!("`{}`", maybe_redact(p)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!("- **Preconditions**: {joined}\n"));
+        }
+        if let Some(cmd) = harness_command.as_deref().filter(|s| !s.trim().is_empty()) {
+            out.push_str(&format!("- **Offline Harness**: `{}`\n", maybe_redact(cmd)));
+        }
+    }
     if !f.instances.is_empty() {
         out.push_str(&format!(
             "\n#### Affected Instances ({})\n\n",
@@ -1224,11 +1318,83 @@ pub fn sarif_report_with_store_and_options(
                 SeverityCandidate::Medium => "warning",
                 SeverityCandidate::Low | SeverityCandidate::Info => "note",
             };
-            let mut locations = vec![json!({
-                "physicalLocation": {
-                    "artifactLocation": { "uri": redact_if_needed(&f.target) }
+            let mut locations = match &f.verification {
+                VerificationSpec::StaticCodeProof {
+                    repo_target_id,
+                    file_path,
+                    start_line,
+                    end_line,
+                    ..
+                } => vec![json!({
+                    "physicalLocation": {
+                        "artifactLocation": { "uri": redact_if_needed(&format!("repo:{repo_target_id}/{file_path}")) },
+                        "region": { "startLine": start_line, "endLine": end_line }
+                    }
+                })],
+                _ => vec![json!({
+                    "physicalLocation": {
+                        "artifactLocation": { "uri": redact_if_needed(&f.target) }
+                    }
+                })],
+            };
+            let code_flows: Option<Value> = match &f.verification {
+                VerificationSpec::StaticCodeProof {
+                    repo_target_id,
+                    file_path,
+                    start_line,
+                    end_line,
+                    trace_spans,
+                    ..
+                } if !trace_spans.is_empty() => {
+                    let mut thread_locs: Vec<Value> = trace_spans
+                        .iter()
+                        .map(|sp| {
+                            let role = serde_json::to_value(sp.role)
+                                .ok()
+                                .and_then(|v| v.as_str().map(ToOwned::to_owned))
+                                .unwrap_or_else(|| "propagator".to_string());
+                            let rid = sp
+                                .repo_target_id
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or(repo_target_id.as_str());
+                            let msg = match sp.note.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                            {
+                                Some(n) => format!("[{role}] {}", redact_if_needed(n)),
+                                None => format!("[{role}]"),
+                            };
+                            json!({
+                                "location": {
+                                    "physicalLocation": {
+                                        "artifactLocation": { "uri": redact_if_needed(&format!("repo:{rid}/{}", sp.file_path)) },
+                                        "region": { "startLine": sp.start_line, "endLine": sp.end_line }
+                                    },
+                                    "message": { "text": msg }
+                                }
+                            })
+                        })
+                        .collect();
+                    let primary_already = trace_spans.iter().any(|sp| {
+                        sp.file_path == *file_path
+                            && sp.start_line == *start_line
+                            && sp.end_line == *end_line
+                    });
+                    if !primary_already {
+                        thread_locs.push(json!({
+                            "location": {
+                                "physicalLocation": {
+                                    "artifactLocation": { "uri": redact_if_needed(&format!("repo:{repo_target_id}/{file_path}")) },
+                                    "region": { "startLine": start_line, "endLine": end_line }
+                                },
+                                "message": { "text": "[primary]" }
+                            }
+                        }));
+                    }
+                    Some(json!([{ "threadFlows": [{ "locations": thread_locs }] }]))
                 }
-            })];
+                _ => None,
+            };
+            let assurance = finding_verification_assurance(f);
             let mut exported_instances = Vec::with_capacity(f.instances.len());
             for inst in &f.instances {
                 let red_loc = redact_if_needed(&inst.location);
@@ -1254,7 +1420,7 @@ pub fn sarif_report_with_store_and_options(
                     "artifact_hashes": inst.artifact_hashes,
                 }));
             }
-            json!({
+            let mut result_obj = json!({
                 "ruleId": format!("holmes/{:?}", f.class).to_ascii_lowercase(),
                 "level": level,
                 "message": {
@@ -1269,6 +1435,8 @@ pub fn sarif_report_with_store_and_options(
                 "properties": {
                     "finding_id": f.id,
                     "status": f.status,
+                    "assurance_level": assurance,
+                    "verification_level": assurance.map(assurance_report_label),
                     "granularity": f.granularity,
                     "root_cause_key": f.root_cause_key.as_deref().map(redact_if_needed),
                     "appends_to": f.appends_to,
@@ -1280,7 +1448,13 @@ pub fn sarif_report_with_store_and_options(
                     "instances": exported_instances,
                     "verification_receipts": f.verifications.len(),
                 }
-            })
+            });
+            if let Some(cf) = code_flows
+                && let Some(map) = result_obj.as_object_mut()
+            {
+                map.insert("codeFlows".into(), cf);
+            }
+            result_obj
         })
         .collect();
 
@@ -1307,5 +1481,31 @@ fn status_label(s: FindingStatus) -> &'static str {
         FindingStatus::Verified => "VERIFIED",
         FindingStatus::Candidate => "CANDIDATE",
         FindingStatus::Rejected => "REJECTED",
+    }
+}
+
+fn finding_verification_assurance(f: &Finding) -> Option<VerificationAssurance> {
+    if !matches!(f.status, FindingStatus::Verified | FindingStatus::Signed) {
+        return None;
+    }
+    let rec = f
+        .verifications
+        .iter()
+        .rev()
+        .find(|r| r.outcome == VerificationOutcome::Verified);
+    Some(rec.and_then(|r| r.assurance_level).unwrap_or(
+        if matches!(f.verification, VerificationSpec::StaticCodeProof { .. }) {
+            VerificationAssurance::StaticVerified
+        } else {
+            VerificationAssurance::DynamicReproduced
+        },
+    ))
+}
+
+fn assurance_report_label(a: VerificationAssurance) -> &'static str {
+    match a {
+        VerificationAssurance::DynamicReproduced => "Verified (Dynamic)",
+        VerificationAssurance::StaticVerified => "Verified (Static)",
+        VerificationAssurance::StaticConditional => "Verified (Static Conditional)",
     }
 }

@@ -1137,6 +1137,7 @@ impl RuntimeBroker {
             intel_usage: usage,
             denial_kind,
             attempt_id: None,
+            capability_receipts: Vec::new(),
         });
     }
 

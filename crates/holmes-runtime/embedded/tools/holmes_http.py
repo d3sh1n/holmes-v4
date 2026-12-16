@@ -36,6 +36,10 @@ import urllib.request
 __all__ = ["request", "Response", "holmes_get", "holmes_post"]
 
 _METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
+_DEFAULT_BROWSER_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 
 
 def _build_proxy_aware_opener():
@@ -114,7 +118,10 @@ def request(method, url, headers=None, body=None, role="none", timeout=15):
         raise ValueError("unsupported HTTP method: %s" % method)
     data = body.encode("utf-8") if isinstance(body, str) else body
     req = urllib.request.Request(url, data=data, method=method)
-    for key, value in (headers or {}).items():
+    hdr_map = dict(headers or {})
+    if not any(str(k).lower() == "user-agent" for k in hdr_map):
+        req.add_header("User-Agent", _DEFAULT_BROWSER_UA)
+    for key, value in hdr_map.items():
         req.add_header(key, value)
     started = time.time()
 

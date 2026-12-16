@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use holmes_kernel::{
-    ActorRole, CaseOperationalState, ExecutionStatus, FindingStatus, VerificationOutcome,
-    VerificationReceipt, VerificationSpec,
+    ActorRole, CaseOperationalState, ExecutionStatus, FindingStatus, VerificationAssurance,
+    VerificationOutcome, VerificationReceipt, VerificationSpec,
 };
 use url::Url;
 use uuid::Uuid;
@@ -256,6 +256,7 @@ impl RuntimeBroker {
                             session_slot: None,
                             follow_redirects: false,
                             auth_role: None,
+                            suppress_ambient_headers: std::collections::BTreeSet::new(),
                         },
                     )
                     .await
@@ -348,6 +349,7 @@ impl RuntimeBroker {
                                     session_slot: None,
                                     follow_redirects: false,
                                     auth_role: None,
+                                    suppress_ambient_headers: std::collections::BTreeSet::new(),
                                 },
                             )
                             .await
@@ -587,6 +589,30 @@ impl RuntimeBroker {
                     let neg_body = negative_control_body
                         .clone()
                         .or_else(|| if neg_url == url { body.clone() } else { None });
+                    let mut suppress_ambient: BTreeSet<String> = headers
+                        .keys()
+                        .filter(|k| {
+                            !holmes_kernel::is_sensitive_header_name(k)
+                                && !negative_control_headers
+                                    .keys()
+                                    .any(|nk| nk.eq_ignore_ascii_case(k))
+                        })
+                        .map(|k| k.trim().to_ascii_lowercase())
+                        .collect();
+                    if headers
+                        .keys()
+                        .any(|k| holmes_kernel::is_client_ip_header_name(k))
+                    {
+                        for k in headers.keys() {
+                            if holmes_kernel::is_client_ip_header_name(k)
+                                && !negative_control_headers
+                                    .keys()
+                                    .any(|nk| nk.eq_ignore_ascii_case(k))
+                            {
+                                suppress_ambient.insert(k.trim().to_ascii_lowercase());
+                            }
+                        }
+                    }
                     let neg = match self
                         .execute_verification_control_probe(
                             verifier_id,
@@ -600,6 +626,7 @@ impl RuntimeBroker {
                                 session_slot: None,
                                 follow_redirects: false,
                                 auth_role: None,
+                                suppress_ambient_headers: suppress_ambient,
                             },
                         )
                         .await
@@ -727,6 +754,7 @@ impl RuntimeBroker {
                                 session_slot: None,
                                 follow_redirects: false,
                                 auth_role: None,
+                                suppress_ambient_headers: std::collections::BTreeSet::new(),
                             },
                         )
                         .await
@@ -921,6 +949,7 @@ impl RuntimeBroker {
                                     session_slot: None,
                                     follow_redirects: false,
                                     auth_role: None,
+                                    suppress_ambient_headers: std::collections::BTreeSet::new(),
                                 },
                             )
                             .await
@@ -1064,6 +1093,7 @@ impl RuntimeBroker {
                                     session_slot: None,
                                     follow_redirects: false,
                                     auth_role: None,
+                                    suppress_ambient_headers: std::collections::BTreeSet::new(),
                                 },
                             )
                             .await
@@ -1255,11 +1285,38 @@ impl RuntimeBroker {
                         || uncommented.contains("sys.stdout.write")
                         || uncommented.contains("console.log(")
                 };
+                let repo_roots_cmd: Vec<String> = self
+                    .store
+                    .read_arc()
+                    .ok()
+                    .map(|st| {
+                        st.targets
+                            .values()
+                            .filter_map(|t| match t {
+                                holmes_kernel::TargetSpec::RepoPath { path, .. } => {
+                                    let mut roots = vec![path.clone()];
+                                    if let Ok(c) = std::fs::canonicalize(path) {
+                                        let cs = c.to_string_lossy().into_owned();
+                                        if cs != *path {
+                                            roots.push(cs);
+                                        }
+                                    }
+                                    Some(roots)
+                                }
+                                _ => None,
+                            })
+                            .flatten()
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let is_inline_dash_c = args.iter().any(|a| a == "-c") || cmd_lc.contains(" -c ");
                 let touches_local_target = (is_local_only_target && !is_inline_dash_c)
                     || ["/targets/", "repo:", "binary:"]
                         .iter()
-                        .any(|kw| full_inline.contains(kw));
+                        .any(|kw| full_inline.contains(kw))
+                    || repo_roots_cmd
+                        .iter()
+                        .any(|r| !r.is_empty() && full_inline.contains(r.as_str()));
                 let self_echoing = matches!(cmd_lc.as_str(), "echo" | "printf" | "true")
                     || (inline_contains_needle
                         && !observed_proxy_wire
@@ -1318,23 +1375,166 @@ impl RuntimeBroker {
                 file_path,
                 start_line,
                 end_line,
+                dataflow_summary,
                 harness_command,
+                expect_harness_stdout_contains,
+                trace_spans,
+                preconditions,
                 ..
             } => {
-                let excerpt = match self.fs_read(
-                    &format!("repo:{repo_target_id}/{file_path}"),
-                    Some(*start_line as usize),
-                    Some(*end_line as usize),
+                const MAX_SPAN_LINES: u32 = 80;
+                const MAX_SPAN_BYTES: usize = 2_560;
+                const MAX_TOTAL_SPANS_BYTES: usize = 12_288;
+
+                let mut remaining_budget = MAX_TOTAL_SPANS_BYTES;
+                let mut ok = true;
+                let mut notes: Vec<String> = Vec::new();
+                let mut step_artifacts: Vec<String> = Vec::new();
+
+                let mut read_span = |role_label: &str,
+                                     rid: &str,
+                                     rel: &str,
+                                     s_line: u32,
+                                     e_line: u32,
+                                     note_opt: Option<&str>|
+                 -> std::result::Result<serde_json::Value, (bool, String)> {
+                    let s_eff = s_line.max(1);
+                    let e_eff = e_line.max(s_eff);
+                    let capped_end = e_eff.min(s_eff.saturating_add(MAX_SPAN_LINES - 1));
+                    let lines_clipped = capped_end < e_eff;
+                    let spec_path = format!("repo:{rid}/{rel}");
+                    let raw_excerpt = match self.fs_read(
+                        &spec_path,
+                        Some(s_eff as usize),
+                        Some(capped_end as usize),
+                    ) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            if matches!(
+                                err,
+                                RuntimeError::ApprovalRejected(_)
+                                    | RuntimeError::ApprovalTimedOut(_)
+                            ) {
+                                return Err((true, err.to_string()));
+                            }
+                            return Err((false, format!("could not read {spec_path}: {err}")));
+                        }
+                    };
+                    if raw_excerpt.trim().is_empty() {
+                        return Err((
+                            false,
+                            format!("empty source span at {spec_path}:{s_eff}-{capped_end}"),
+                        ));
+                    }
+                    let sanitized = crate::code_graph::sanitize_untrusted_repo_slice(&raw_excerpt);
+                    let budget = remaining_budget.min(MAX_SPAN_BYTES);
+                    let mut clipped = clip_str_utf8(&sanitized, budget);
+                    remaining_budget = remaining_budget.saturating_sub(clipped.len());
+                    if lines_clipped {
+                        clipped.push_str(&format!(
+                            "\n[SPAN CLIPPED to {MAX_SPAN_LINES} lines (requested {s_eff}-{e_eff})]"
+                        ));
+                    }
+                    let wrapped =
+                        format!("<untrusted_repo_slice>\n{clipped}\n</untrusted_repo_slice>");
+                    let mut obj = serde_json::json!({
+                        "role": role_label,
+                        "repo_target_id": rid,
+                        "file_path": rel,
+                        "start_line": s_eff,
+                        "end_line": e_eff,
+                        "excerpt_bytes": clipped.len(),
+                        "excerpt": wrapped,
+                    });
+                    if let Some(n) = note_opt.map(str::trim).filter(|s| !s.is_empty())
+                        && let Some(map) = obj.as_object_mut()
+                    {
+                        map.insert(
+                            "note".into(),
+                            serde_json::json!(clip_str_utf8(
+                                &holmes_kernel::strip_ansi_and_control_chars(n),
+                                200
+                            )),
+                        );
+                    }
+                    Ok(obj)
+                };
+
+                let primary_span = match read_span(
+                    "primary",
+                    repo_target_id,
+                    file_path,
+                    *start_line,
+                    *end_line,
+                    None,
                 ) {
-                    Ok(s) => s,
-                    Err(err) => match verification_not_executed_reason(&err) {
-                        Some(why) => {
+                    Ok(v) => {
+                        let bytes = v
+                            .get("excerpt_bytes")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0);
+                        notes.push(format!(
+                            "verified primary source slice {repo_target_id}/{file_path}:{start_line}-{end_line} ({bytes} bytes)"
+                        ));
+                        Some(v)
+                    }
+                    Err((true, why)) => {
+                        return self.record_inconclusive_receipt(
+                            verifier_id,
+                            verifier_model,
+                            finding_id,
+                            Some(spec_hash),
+                            format!("static_code_proof was not executed: {why}"),
+                            serde_json::json!({
+                                "kind": "static_code_proof",
+                                "status": "inconclusive_not_executed",
+                                "reason": why,
+                            }),
+                        );
+                    }
+                    Err((false, why)) => {
+                        ok = false;
+                        notes.push(format!("falsified: {why}"));
+                        None
+                    }
+                };
+
+                let mut resolved_trace_spans: Vec<serde_json::Value> = Vec::with_capacity(
+                    trace_spans
+                        .len()
+                        .min(holmes_kernel::MAX_STATIC_CODE_PROOF_SPANS),
+                );
+                for span in trace_spans
+                    .iter()
+                    .take(holmes_kernel::MAX_STATIC_CODE_PROOF_SPANS)
+                {
+                    let rid = span
+                        .repo_target_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(repo_target_id.as_str())
+                        .trim_start_matches("repo:");
+                    let role_str = serde_json::to_value(span.role)
+                        .ok()
+                        .and_then(|v| v.as_str().map(ToOwned::to_owned))
+                        .unwrap_or_else(|| "propagator".to_string());
+                    match read_span(
+                        &role_str,
+                        rid,
+                        &span.file_path,
+                        span.start_line,
+                        span.end_line,
+                        span.note.as_deref(),
+                    ) {
+                        Ok(v) => resolved_trace_spans.push(v),
+                        Err((true, why)) => {
                             return self.record_inconclusive_receipt(
                                 verifier_id,
                                 verifier_model,
                                 finding_id,
                                 Some(spec_hash),
-                                format!("static_code_proof was not executed: {why}"),
+                                format!("static_code_proof trace span was not executed: {why}"),
                                 serde_json::json!({
                                     "kind": "static_code_proof",
                                     "status": "inconclusive_not_executed",
@@ -1342,76 +1542,258 @@ impl RuntimeBroker {
                                 }),
                             );
                         }
-                        None => return Err(err),
-                    },
-                };
-                let mut ok = !excerpt.trim().is_empty();
-                let mut notes = vec![format!(
-                    "verified source slice {file_path}:{start_line}-{end_line} ({} bytes)",
-                    excerpt.len()
-                )];
-                if ok && let Some(cmd_str) = harness_command {
-                    let harness_args = vec!["-c".to_string(), cmd_str.clone()];
-                    let harness_class = verifier_command_action_class(
-                        self.store.workspace_dir().as_path(),
-                        "sh",
-                        &harness_args,
-                    );
-                    let res = match self
-                        .exec_shell(
-                            ActorRole::Verifier,
-                            verifier_id,
-                            ShellExecRequest {
-                                command: "sh".into(),
-                                args: harness_args,
-                                cwd: None,
-                                env: BTreeMap::new(),
-                                stdin: None,
-                                timeout_secs: 60,
-                                action_class: harness_class,
-                                target: Some(finding.target.clone()),
-                                intent_id: None,
-                                session_slot: None,
-                            },
-                        )
-                        .await
-                    {
-                        Ok(r) => r,
-                        Err(err) => match verification_not_executed_reason(&err) {
-                            Some(why) => {
-                                return self.record_inconclusive_receipt(
-                                    verifier_id,
-                                    verifier_model,
-                                    finding_id,
-                                    Some(spec_hash),
-                                    format!("static_code_proof harness was not executed: {why}"),
-                                    serde_json::json!({
-                                        "kind": "static_code_proof",
-                                        "status": "inconclusive_not_executed",
-                                        "reason": why,
-                                    }),
-                                );
-                            }
-                            None => return Err(err),
-                        },
-                    };
-                    if res.exit_code != Some(0) {
-                        ok = false;
-                        notes.push(format!("harness failed exit={:?}", res.exit_code));
-                    } else {
-                        notes.push("harness exited 0".into());
+                        Err((false, why)) => {
+                            ok = false;
+                            notes.push(format!("falsified trace_span: {why}"));
+                        }
                     }
                 }
+                if !resolved_trace_spans.is_empty() {
+                    notes.push(format!(
+                        "resolved {} trace_span(s)",
+                        resolved_trace_spans.len()
+                    ));
+                }
+
+                let sanitized_summary = clip_str_utf8(
+                    &holmes_kernel::strip_ansi_and_control_chars(dataflow_summary),
+                    1_536,
+                );
+                let mut all_spans: Vec<serde_json::Value> = Vec::new();
+                if let Some(ref p) = primary_span {
+                    all_spans.push(p.clone());
+                }
+                all_spans.extend(resolved_trace_spans.iter().cloned());
+
+                let mut slice_artifact_hash: Option<String> = None;
+                if primary_span.is_some() || !resolved_trace_spans.is_empty() {
+                    let bundle = serde_json::json!({
+                        "schema": "holmes.code_slice.v1",
+                        "repo_target_id": repo_target_id,
+                        "primary_span": primary_span,
+                        "trace_spans": resolved_trace_spans,
+                        "dataflow_summary_unverified_claim": sanitized_summary,
+                        "preconditions": preconditions,
+                    });
+                    if let Ok(bytes) = serde_json::to_vec(&bundle)
+                        && let Ok(meta) = self.store.store_artifact(
+                            ActorRole::Verifier,
+                            verifier_id,
+                            "application/vnd.holmes.code-slice+json",
+                            format!("code-slice:{}", finding_id.0),
+                            &bytes,
+                        )
+                    {
+                        step_artifacts.push(meta.hash.clone());
+                        slice_artifact_hash = Some(meta.hash);
+                    }
+                }
+
+                let mut harness_passed = false;
+                let mut harness_report: Option<serde_json::Value> = None;
+                if ok && let Some(cmd_raw) = harness_command.as_deref() {
+                    let cmd_str = cmd_raw.trim();
+                    let harness_args = vec!["-c".to_string(), cmd_str.to_string()];
+                    let full_inline = collect_command_and_referenced_scripts(
+                        self.store.workspace_dir().as_path(),
+                        None,
+                        "sh",
+                        &harness_args,
+                        None,
+                    );
+                    let repo_roots: Vec<String> = self
+                        .store
+                        .read_arc()
+                        .ok()
+                        .map(|st| {
+                            st.targets
+                                .values()
+                                .filter_map(|t| match t {
+                                    holmes_kernel::TargetSpec::RepoPath { path, .. } => {
+                                        let mut roots = vec![path.clone()];
+                                        if let Ok(c) = std::fs::canonicalize(path) {
+                                            let cs = c.to_string_lossy().into_owned();
+                                            if cs != *path {
+                                                roots.push(cs);
+                                            }
+                                        }
+                                        Some(roots)
+                                    }
+                                    _ => None,
+                                })
+                                .flatten()
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let cmd_lc = cmd_str.to_ascii_lowercase();
+                    let first_tok = cmd_lc.split_whitespace().next().unwrap_or("");
+                    let bare_trivial = matches!(first_tok, "echo" | "printf" | "true");
+                    let touches_local_target = ["/targets/", "repo:", "binary:"]
+                        .iter()
+                        .any(|kw| full_inline.contains(kw))
+                        || repo_roots
+                            .iter()
+                            .any(|r| !r.is_empty() && full_inline.contains(r.as_str()));
+                    let needle_opt = expect_harness_stdout_contains
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let inline_contains_needle =
+                        needle_opt.is_some_and(|n| full_inline.contains(n));
+                    let inline_prints_literal = {
+                        let lc = full_inline.to_ascii_lowercase();
+                        lc.contains("echo ")
+                            || lc.contains("echo\"")
+                            || lc.contains("echo'")
+                            || lc.contains("printf ")
+                            || lc.contains("print(")
+                            || lc.contains("sys.stdout.write")
+                            || lc.contains("console.log(")
+                    };
+                    let self_echoing = (bare_trivial && !touches_local_target)
+                        || (inline_contains_needle
+                            && inline_prints_literal
+                            && !touches_local_target);
+                    if self_echoing {
+                        ok = false;
+                        notes.push(
+                            "falsified: self-echoing harness_command prints expected output without touching an authorized repository target"
+                                .into(),
+                        );
+                        harness_report = Some(serde_json::json!({
+                            "command": clip_str_utf8(cmd_str, 1_024),
+                            "rejected_self_echo": true,
+                        }));
+                    } else {
+                        let harness_class = verifier_command_action_class(
+                            self.store.workspace_dir().as_path(),
+                            "sh",
+                            &harness_args,
+                        );
+                        let res = match self
+                            .exec_shell(
+                                ActorRole::Verifier,
+                                verifier_id,
+                                ShellExecRequest {
+                                    command: "sh".into(),
+                                    args: harness_args,
+                                    cwd: None,
+                                    env: BTreeMap::new(),
+                                    stdin: None,
+                                    timeout_secs: 60,
+                                    action_class: harness_class,
+                                    target: Some(finding.target.clone()),
+                                    intent_id: None,
+                                    session_slot: None,
+                                },
+                            )
+                            .await
+                        {
+                            Ok(r) => r,
+                            Err(err) => match verification_not_executed_reason(&err) {
+                                Some(why) => {
+                                    return self.record_inconclusive_receipt(
+                                        verifier_id,
+                                        verifier_model,
+                                        finding_id,
+                                        Some(spec_hash),
+                                        format!(
+                                            "static_code_proof harness was not executed: {why}"
+                                        ),
+                                        serde_json::json!({
+                                            "kind": "static_code_proof",
+                                            "status": "inconclusive_not_executed",
+                                            "reason": why,
+                                        }),
+                                    );
+                                }
+                                None => return Err(err),
+                            },
+                        };
+                        let full_stdout = self
+                            .load_captured_json_str(&res.artifact_hash, "/stdout")
+                            .unwrap_or_else(|| res.stdout_preview.clone());
+                        let full_stderr = self
+                            .load_captured_json_str(&res.artifact_hash, "/stderr")
+                            .unwrap_or_else(|| res.stderr_preview.clone());
+                        if !res.artifact_hash.is_empty() {
+                            step_artifacts.push(res.artifact_hash.clone());
+                        }
+                        let mut run_ok = !res.timed_out && res.exit_code == Some(0);
+                        if res.timed_out {
+                            notes.push("harness timed out".into());
+                        } else if res.exit_code != Some(0) {
+                            notes.push(format!("harness failed exit={:?}", res.exit_code));
+                        } else {
+                            notes.push("harness exited 0".into());
+                        }
+                        if run_ok
+                            && let Some(needle) = needle_opt
+                            && !full_stdout.contains(needle)
+                        {
+                            run_ok = false;
+                            notes.push(format!("harness stdout missing '{needle}'"));
+                        } else if run_ok && needle_opt.is_some() {
+                            notes.push("harness stdout matched expected marker".into());
+                        }
+                        harness_passed = run_ok;
+                        if !run_ok {
+                            ok = false;
+                        }
+                        let clean_out = clip_str_utf8(
+                            &holmes_kernel::strip_ansi_and_control_chars(&full_stdout),
+                            2_048,
+                        );
+                        let clean_err = clip_str_utf8(
+                            &holmes_kernel::strip_ansi_and_control_chars(&full_stderr),
+                            2_048,
+                        );
+                        harness_report = Some(serde_json::json!({
+                            "command": clip_str_utf8(cmd_str, 1_024),
+                            "script_source": clip_str_utf8(&full_inline, 4_096),
+                            "exit_code": res.exit_code,
+                            "timed_out": res.timed_out,
+                            "artifact_hash": res.artifact_hash,
+                            "stdout": clean_out,
+                            "stderr": clean_err,
+                            "passed": run_ok,
+                        }));
+                    }
+                }
+
                 let verdict = if ok {
                     VerificationOutcome::Verified
                 } else {
                     VerificationOutcome::Falsified
                 };
-                (
-                    verdict,
-                    notes.join("; "),
-                    serde_json::json!({ "kind": "static_code_proof", "ok": ok, "excerpt": excerpt }),
-                )
+                let primary_excerpt_legacy = primary_span
+                    .as_ref()
+                    .and_then(|v| v.get("excerpt"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let mut report = serde_json::json!({
+                    "kind": "static_code_proof",
+                    "ok": ok,
+                    "excerpt": primary_excerpt_legacy,
+                    "primary_span": primary_span,
+                    "trace_spans": resolved_trace_spans,
+                    "spans": all_spans,
+                    "dataflow_summary": sanitized_summary,
+                    "preconditions": preconditions,
+                    "has_preconditions": !preconditions.is_empty(),
+                    "harness_passed": harness_passed,
+                    "step_artifacts": step_artifacts,
+                });
+                if let Some(obj) = report.as_object_mut() {
+                    if let Some(ah) = slice_artifact_hash {
+                        obj.insert("artifact".into(), serde_json::json!(ah));
+                    }
+                    if let Some(hr) = harness_report {
+                        obj.insert("harness".into(), hr);
+                    }
+                }
+                (verdict, notes.join("; "), report)
             }
 
             VerificationSpec::CrashTrace {
@@ -1664,6 +2046,7 @@ impl RuntimeBroker {
         let mut verifier_model = verifier_model;
         let mut repair_hint: Option<String> = None;
         let mut judge_max_severity: Option<holmes_kernel::SeverityCandidate> = None;
+        let mut judge_conditional = false;
         if !matches!(
             outcome,
             VerificationOutcome::Inconclusive
@@ -1736,6 +2119,7 @@ impl RuntimeBroker {
                         }
                         outcome = VerificationOutcome::Verified;
                         judge_max_severity = rep.max_severity;
+                        judge_conditional = rep.conditional;
                         summary.push_str(&format!(
                             "; [tier2_blind_judge=verified_representative:{}] {}",
                             rep.finding_id,
@@ -1803,8 +2187,10 @@ impl RuntimeBroker {
                                     judge_model: judge_label.clone(),
                                     reason: decision.reason.clone(),
                                     max_severity: decision.max_severity,
+                                    conditional: decision.conditional,
                                 });
                                 judge_max_severity = decision.max_severity;
+                                judge_conditional = decision.conditional;
                                 apply_tier2_judge_decision(
                                     true,
                                     &judge_label,
@@ -1847,6 +2233,7 @@ impl RuntimeBroker {
                                 verifier_model = Some(judge_label.clone());
                             }
                             judge_max_severity = decision.max_severity;
+                            judge_conditional = decision.conditional;
                             apply_tier2_judge_decision(
                                 tier1_passed,
                                 &judge_label,
@@ -1957,6 +2344,32 @@ impl RuntimeBroker {
             }
         }
 
+        let receipt_assurance: Option<VerificationAssurance> = if outcome
+            == VerificationOutcome::Verified
+        {
+            if matches!(target_spec, VerificationSpec::StaticCodeProof { .. }) {
+                let harness_passed = raw_report
+                    .get("harness_passed")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let has_preconditions = raw_report
+                    .get("has_preconditions")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if harness_passed {
+                    Some(VerificationAssurance::DynamicReproduced)
+                } else if judge_conditional || has_preconditions || receipt_max_severity.is_some() {
+                    Some(VerificationAssurance::StaticConditional)
+                } else {
+                    Some(VerificationAssurance::StaticVerified)
+                }
+            } else {
+                Some(VerificationAssurance::DynamicReproduced)
+            }
+        } else {
+            None
+        };
+
         let artifact_src = match instance_id {
             Some(iid) => format!("verify:{finding_id}:{iid}"),
             None => format!("verify:{finding_id}"),
@@ -1969,6 +2382,18 @@ impl RuntimeBroker {
             &serde_json::to_vec_pretty(&raw_report)?,
         )?;
         let mut receipt_artifacts: BTreeSet<String> = [report_meta.hash].into();
+        if let Some(ah) = raw_report.get("artifact").and_then(|v| v.as_str())
+            && !ah.is_empty()
+        {
+            receipt_artifacts.insert(ah.to_string());
+        }
+        if let Some(hh) = raw_report
+            .pointer("/harness/artifact_hash")
+            .and_then(|v| v.as_str())
+            && !hh.is_empty()
+        {
+            receipt_artifacts.insert(hh.to_string());
+        }
         if let Some(step_arr) = raw_report.get("step_artifacts").and_then(|v| v.as_array()) {
             for h in step_arr.iter().filter_map(|v| v.as_str()) {
                 if receipt_artifacts.len() < 16 {
@@ -2001,6 +2426,7 @@ impl RuntimeBroker {
             summary,
             repair_hint,
             max_severity: receipt_max_severity,
+            assurance_level: receipt_assurance,
             artifact_hashes: receipt_artifacts.clone(),
             verified_at_ms: now_ms(),
         };
@@ -2231,6 +2657,7 @@ fn apply_tier2_judge_decision(
                 "reason": decision.reason,
                 "repair_hint": *repair_hint,
                 "max_severity": decision.max_severity,
+                "conditional": decision.conditional,
             }),
         );
     }
@@ -2701,6 +3128,7 @@ impl RuntimeBroker {
                         session_slot: None,
                         follow_redirects: false,
                         auth_role: step.auth_profile.clone(),
+                        suppress_ambient_headers: std::collections::BTreeSet::new(),
                     },
                 ));
             }
@@ -2922,6 +3350,7 @@ impl RuntimeBroker {
                             session_slot: None,
                             follow_redirects: false,
                             auth_role: Some("verifier".into()),
+                            suppress_ambient_headers: std::collections::BTreeSet::new(),
                         },
                     )
                     .await;
@@ -3093,6 +3522,7 @@ impl RuntimeBroker {
                 ),
                 repair_hint: None,
                 max_severity: None,
+                assurance_level: None,
                 artifact_hashes: [meta.hash].into(),
                 verified_at_ms: now_ms(),
             };

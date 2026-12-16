@@ -29,19 +29,118 @@ const MAX_BB_TOOLS: usize = 25;
 const MAX_BB_HINTS: usize = 20;
 const MAX_BB_STALE: usize = 30;
 
-/// Split a potentially composite target expression (e.g. `"http://127.0.0.1:3333, http://127.0.0.1:18080"`
-/// or `"https://fe.acme.test | https://api.acme.test"`) into non-empty trimmed target atoms.
+fn push_repo_plus_atoms<'a>(raw: &'a str, out: &mut Vec<&'a str>) {
+    let t = raw.trim();
+    if t.is_empty() {
+        return;
+    }
+    let starts_repo = t.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("repo:"));
+    if !starts_repo || !t.contains('+') {
+        out.push(t);
+        return;
+    }
+    let bytes = t.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'+'
+            && t.get(i + 1..i + 6)
+                .is_some_and(|p| p.eq_ignore_ascii_case("repo:"))
+        {
+            let seg = t[start..i].trim();
+            if !seg.is_empty() {
+                out.push(seg);
+            }
+            start = i + 1;
+            i += 6;
+            continue;
+        }
+        i += 1;
+    }
+    let tail = t[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+}
+
+/// Split a potentially composite target expression (e.g. `"http://127.0.0.1:3333, http://127.0.0.1:18080"`,
+/// `"https://fe.acme.test | https://api.acme.test"`, or `"repo:a/x.php + repo:b/y.php"`) into
+/// non-empty trimmed target atoms.
 pub fn split_target_spec_atoms(raw: &str) -> Vec<&str> {
     let mut out = Vec::new();
     for part in raw.split([',', ';']) {
-        for sub in part.split(" | ") {
-            let t = sub.trim();
-            if !t.is_empty() {
-                out.push(t);
+        for pipe_sub in part.split(" | ") {
+            for plus_sub in pipe_sub.split(" + ") {
+                push_repo_plus_atoms(plus_sub, &mut out);
             }
         }
     }
     out
+}
+
+/// Parse a `repo:<repo_id>[/rel_path[:line[-line]]]` target atom, stripping optional trailing prose
+/// annotations (such as whitespace, parenthesized file lists, or `+` suffixes).
+/// Returns `(repo_id, rel_path)` where `rel_path` is empty for whole-repository targets.
+pub fn parse_repo_target_atom(raw: &str) -> Option<(&str, &str)> {
+    let s = raw.trim();
+    let rest = if s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("repo:")) {
+        &s[5..]
+    } else {
+        return None;
+    };
+    let rest = rest.strip_prefix("//").unwrap_or(rest);
+    let token_end = rest
+        .find(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '(' | ')' | '+' | ',' | ';' | '|' | '#' | '"' | '\'' | '`'
+                )
+        })
+        .unwrap_or(rest.len());
+    let token = &rest[..token_end];
+    let (raw_id, raw_rel) = match token.split_once('/') {
+        Some((id, rel)) => (id, rel),
+        None => (token, ""),
+    };
+    let repo_id = raw_id.trim();
+    if repo_id.is_empty()
+        || repo_id == "."
+        || repo_id == ".."
+        || repo_id.contains('\\')
+        || repo_id.contains(':')
+    {
+        return None;
+    }
+    let rel_no_line = match raw_rel.rsplit_once(':') {
+        Some((before, after))
+            if !after.is_empty() && after.chars().all(|c| c.is_ascii_digit() || c == '-') =>
+        {
+            before
+        }
+        _ => raw_rel,
+    };
+    let rel_path = rel_no_line.trim_matches('/');
+    Some((repo_id, rel_path))
+}
+
+/// True when `cand_rel` lies at or beneath `focus_rel` on a `/`-separated POSIX path boundary
+/// (rejecting `..` traversal segments when `focus_rel` narrows below the repository root).
+pub(crate) fn repo_rel_path_within(cand_rel: &str, focus_rel: &str) -> bool {
+    let ft = focus_rel.trim_matches('/');
+    if ft.is_empty() {
+        return true;
+    }
+    let cand = cand_rel.trim_matches('/');
+    if cand.is_empty() || cand.split('/').any(|seg| seg == "..") {
+        return false;
+    }
+    cand.eq_ignore_ascii_case(ft)
+        || (cand.len() > ft.len()
+            && cand.as_bytes()[ft.len()] == b'/'
+            && cand
+                .get(..ft.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(ft)))
 }
 
 /// Canonicalize a single target atom by stripping optional leading HTTP method qualifiers
@@ -265,6 +364,14 @@ fn single_targets_match(
     }
     let cand_trim = normalize_target_spec_atom(cand_raw);
     if cand_trim.eq_ignore_ascii_case(focus_trim) {
+        return true;
+    }
+    if let (Some((cid, crel)), Some((fid, frel))) = (
+        parse_repo_target_atom(cand_trim),
+        parse_repo_target_atom(focus_trim),
+    ) && cid.eq_ignore_ascii_case(fid)
+        && (repo_rel_path_within(crel, frel) || repo_rel_path_within(frel, crel))
+    {
         return true;
     }
     if let (Some((h1, p1)), Some((h2, p2))) = (

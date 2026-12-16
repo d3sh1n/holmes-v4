@@ -470,6 +470,7 @@ impl RuntimeBroker {
                     intel_usage: None,
                     denial_kind: None,
                     attempt_id: None,
+                    capability_receipts: Vec::new(),
                 });
 
                 // Spawn asynchronous background fuzzing supervisor (`0` LLM turn blocking!).

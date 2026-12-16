@@ -328,19 +328,45 @@ impl ToolExecutor {
                     if let Some(profile) = &role {
                         apply_auth_profile_for_url(&self.broker, profile, url, &mut headers)?;
                     }
-                    let body = match request.get("body") {
-                        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
-                        Some(Value::Object(_) | Value::Array(_)) => {
-                            if !headers
-                                .keys()
-                                .any(|k| k.eq_ignore_ascii_case("content-type"))
-                            {
-                                headers.insert("Content-Type".into(), "application/json".into());
-                            }
-                            request.get("body").map(|v| v.to_string())
+                    let body = if let Some(mp_arr) =
+                        request.get("multipart_parts").and_then(Value::as_array)
+                        && !mp_arr.is_empty()
+                    {
+                        if request
+                            .get("body")
+                            .is_some_and(|b| !b.is_null() && b.as_str() != Some(""))
+                        {
+                            return Err(format!(
+                                "requests[{index}] cannot set both `body` and `multipart_parts`"
+                            ));
                         }
-                        Some(Value::Number(n)) => Some(n.to_string()),
-                        _ => None,
+                        let raw_parts: Vec<holmes_kernel::MultipartPartSpec> =
+                            serde_json::from_value(Value::Array(mp_arr.clone()))
+                                .map_err(|e| format!("requests[{index}].multipart_parts: {e}"))?;
+                        let expanded =
+                            holmes_runtime::expand_run_scoped_macros_in_multipart_parts(&raw_parts);
+                        let (ct, encoded_body) =
+                            holmes_runtime::encode_multipart_form_data_raw(&expanded)
+                                .map_err(|e| e.to_string())?;
+                        headers.retain(|k, _| !k.eq_ignore_ascii_case("content-type"));
+                        headers.insert("Content-Type".into(), ct);
+                        Some(encoded_body)
+                    } else {
+                        match request.get("body") {
+                            Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+                            Some(Value::Object(_) | Value::Array(_)) => {
+                                if !headers
+                                    .keys()
+                                    .any(|k| k.eq_ignore_ascii_case("content-type"))
+                                {
+                                    headers
+                                        .insert("Content-Type".into(), "application/json".into());
+                                }
+                                request.get("body").map(|v| v.to_string())
+                            }
+                            Some(Value::Number(n)) => Some(n.to_string()),
+                            _ => None,
+                        }
                     };
                     if let Some(ref b) = body
                         && b.len() > MAX_AGENT_HTTP_BATCH_SINGLE_BODY_BYTES
@@ -364,6 +390,7 @@ impl ToolExecutor {
                             .and_then(Value::as_bool)
                             .unwrap_or(false),
                         auth_role: role.clone(),
+                        suppress_ambient_headers: std::collections::BTreeSet::new(),
                     };
                     if parsed_race_mode.is_none()
                         && self.ablation.endpoint_ledger
@@ -668,6 +695,132 @@ impl ToolExecutor {
                 Ok((res, None))
             }
 
+            "diff_browser_wire_headers" => {
+                let blocked_hash = req_str(&args, "blocked_artifact_hash")?;
+                let probe_url = opt_str(&args, "browser_probe_url");
+                let res = self
+                    .broker
+                    .diff_browser_wire_headers(
+                        ctx.actor,
+                        &ctx.actor_id,
+                        blocked_hash.trim(),
+                        probe_url.as_deref(),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok((res, None))
+            }
+
+            "upsert_origin_transport_profile" => {
+                let raw_origin = req_str(&args, "origin")?;
+                let origin = holmes_kernel::normalize_web_origin_url(&raw_origin)
+                    .ok_or_else(|| format!("invalid http/https Web Origin '{raw_origin}'"))?;
+                let mut default_headers: BTreeMap<String, String> = BTreeMap::new();
+                if let Some(hmap) = args.get("default_headers").and_then(Value::as_object) {
+                    for (k, v) in hmap {
+                        if let Some(s) = v.as_str() {
+                            if holmes_kernel::is_sensitive_header_name(k) {
+                                return Err(format!(
+                                    "default_headers forbids sensitive credential header '{k}'; store credentials via `save_auth_profile`"
+                                ));
+                            }
+                            default_headers.insert(k.trim().to_string(), s.to_string());
+                        }
+                    }
+                }
+                let pinned_user_agent = opt_str(&args, "pinned_user_agent")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let min_pacing_ms = args.get("min_pacing_ms").and_then(Value::as_u64);
+                let ip_header_strategy = match opt_str(&args, "ip_rotation_mode")
+                    .as_deref()
+                    .map(str::trim)
+                {
+                    None | Some("") | Some("disabled") => {
+                        holmes_kernel::IpHeaderRotationMode::Disabled
+                    }
+                    Some("per_attempt") => {
+                        holmes_kernel::IpHeaderRotationMode::PerAttemptFreshIpv4 {
+                            header_name: opt_str(&args, "ip_rotation_header")
+                                .unwrap_or_else(|| "X-Forwarded-For".to_string()),
+                        }
+                    }
+                    Some("per_request") => {
+                        holmes_kernel::IpHeaderRotationMode::PerRequestFreshIpv4 {
+                            header_name: opt_str(&args, "ip_rotation_header")
+                                .unwrap_or_else(|| "X-Forwarded-For".to_string()),
+                        }
+                    }
+                    Some(other) => {
+                        return Err(format!(
+                            "invalid ip_rotation_mode '{other}' (expected 'disabled' | 'per_attempt' | 'per_request')"
+                        ));
+                    }
+                };
+                let anchor_artifact_hash = opt_str(&args, "anchor_artifact_hash")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if ctx.actor != ActorRole::Operator {
+                    let anchor = anchor_artifact_hash.as_deref().ok_or(
+                        "upsert_origin_transport_profile requires `anchor_artifact_hash` proving a non-blocked on-wire response on this origin",
+                    )?;
+                    let raw = store
+                        .read_artifact(anchor)
+                        .map_err(|_| format!("unknown anchor_artifact_hash '{anchor}'"))?;
+                    let art_json: Value = serde_json::from_slice(&raw).map_err(|_| {
+                        format!("anchor_artifact_hash '{anchor}' is not an http+json wire capture")
+                    })?;
+                    let req_u = art_json
+                        .get("request")
+                        .and_then(|r| r.get("url"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let art_orig =
+                        holmes_kernel::normalize_web_origin_url(req_u).unwrap_or_default();
+                    if !art_orig.eq_ignore_ascii_case(&origin) {
+                        return Err(format!(
+                            "anchor_artifact_hash '{anchor}' belongs to origin '{art_orig}', expected '{origin}'"
+                        ));
+                    }
+                    let resp_status = art_json
+                        .get("response")
+                        .and_then(|r| r.get("status"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    if matches!(resp_status, 0 | 403 | 429 | 503) {
+                        return Err(format!(
+                            "anchor_artifact_hash '{anchor}' recorded blocked/error HTTP status {resp_status}; verify a non-blocked response first before persisting OriginTransportProfile"
+                        ));
+                    }
+                }
+                let profile = holmes_kernel::OriginTransportProfile {
+                    origin: origin.clone(),
+                    pinned_user_agent,
+                    default_headers,
+                    ip_header_strategy,
+                    min_pacing_ms,
+                    anchor_artifact_hash,
+                    bound_primitive_id: None,
+                    updated_at_revision: 0,
+                };
+                let st = store
+                    .upsert_origin_transport_profile(ctx.actor, &ctx.actor_id, profile)
+                    .map_err(|e| e.to_string())?;
+                let _ = self.broker.events().send(RuntimeEvent::CaseUpdated {
+                    case_id: st.case_id.clone(),
+                    revision: st.revision,
+                });
+                Ok((
+                    json!({
+                        "ok": true,
+                        "origin": origin,
+                        "perimeter_state": "clear",
+                        "revision": st.revision,
+                    }),
+                    None,
+                ))
+            }
+
             "http_request" => {
                 let method = req_str(&args, "method")?;
                 let url = req_str(&args, "url")?;
@@ -697,21 +850,46 @@ impl ToolExecutor {
                 if let Some(ref prof) = used_profile {
                     apply_auth_profile_for_url(&self.broker, prof, &url, &mut headers)?;
                 }
-                // Accept both raw string bodies AND JSON objects/arrays directly!
-                let body = match args.get("body") {
-                    Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
-                    Some(Value::Object(_) | Value::Array(_)) => {
-                        let has_ct = headers
-                            .keys()
-                            .any(|k| k.eq_ignore_ascii_case("content-type"));
-                        if !has_ct {
-                            headers.insert("Content-Type".into(), "application/json".into());
-                        }
-                        args.get("body").map(|v| v.to_string())
+                // Accept structured `multipart_parts` (`VC5`), raw string bodies, or JSON objects/arrays!
+                let body = if let Some(mp_arr) =
+                    args.get("multipart_parts").and_then(Value::as_array)
+                    && !mp_arr.is_empty()
+                {
+                    if args
+                        .get("body")
+                        .is_some_and(|b| !b.is_null() && b.as_str() != Some(""))
+                    {
+                        return Err(
+                            "http_request cannot set both `body` and `multipart_parts`".into()
+                        );
                     }
-                    Some(Value::Number(n)) => Some(n.to_string()),
-                    Some(Value::Bool(b)) => Some(b.to_string()),
-                    _ => None,
+                    let raw_parts: Vec<holmes_kernel::MultipartPartSpec> =
+                        serde_json::from_value(Value::Array(mp_arr.clone()))
+                            .map_err(|e| format!("invalid multipart_parts: {e}"))?;
+                    let expanded =
+                        holmes_runtime::expand_run_scoped_macros_in_multipart_parts(&raw_parts);
+                    let (ct, encoded_body) =
+                        holmes_runtime::encode_multipart_form_data_raw(&expanded)
+                            .map_err(|e| e.to_string())?;
+                    headers.retain(|k, _| !k.eq_ignore_ascii_case("content-type"));
+                    headers.insert("Content-Type".into(), ct);
+                    Some(encoded_body)
+                } else {
+                    match args.get("body") {
+                        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+                        Some(Value::Object(_) | Value::Array(_)) => {
+                            let has_ct = headers
+                                .keys()
+                                .any(|k| k.eq_ignore_ascii_case("content-type"));
+                            if !has_ct {
+                                headers.insert("Content-Type".into(), "application/json".into());
+                            }
+                            args.get("body").map(|v| v.to_string())
+                        }
+                        Some(Value::Number(n)) => Some(n.to_string()),
+                        Some(Value::Bool(b)) => Some(b.to_string()),
+                        _ => None,
+                    }
                 };
                 let follow_redirects = args
                     .get("follow_redirects")
@@ -729,6 +907,7 @@ impl ToolExecutor {
                     session_slot: opt_str(&args, "session_slot"),
                     follow_redirects,
                     auth_role: used_profile.clone(),
+                    suppress_ambient_headers: std::collections::BTreeSet::new(),
                 };
                 let (res, was_dedup_cached) = if self.ablation.endpoint_ledger
                     && !force
@@ -1050,6 +1229,7 @@ pub(super) async fn execute_auth_diff_probe(
                     session_slot: None,
                     follow_redirects: false,
                     auth_role: Some(prof.clone()),
+                    suppress_ambient_headers: std::collections::BTreeSet::new(),
                 },
             )
             .await
@@ -1522,6 +1702,7 @@ pub(super) async fn execute_oob_probe(
                         session_slot: None,
                         follow_redirects: false,
                         auth_role: None,
+                        suppress_ambient_headers: std::collections::BTreeSet::new(),
                     },
                 )
                 .await

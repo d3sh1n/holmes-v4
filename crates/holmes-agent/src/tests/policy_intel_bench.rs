@@ -1709,6 +1709,7 @@ fn eval_fixture_ground_truth_and_decoys_trigger_only_through_their_requests() {
             )]),
             expect_json_pointer_equals: std::collections::BTreeMap::new(),
             expect_json_pointer_ne_var: std::collections::BTreeMap::new(),
+            ..Default::default()
         }],
         race_requests: vec![
             holmes_kernel::HttpSequenceStep {
@@ -1725,6 +1726,7 @@ fn eval_fixture_ground_truth_and_decoys_trigger_only_through_their_requests() {
                 extract_json_pointers: std::collections::BTreeMap::new(),
                 expect_json_pointer_equals: std::collections::BTreeMap::new(),
                 expect_json_pointer_ne_var: std::collections::BTreeMap::new(),
+                ..Default::default()
             };
             2
         ],
@@ -1746,6 +1748,7 @@ fn eval_fixture_ground_truth_and_decoys_trigger_only_through_their_requests() {
             extract_json_pointers: std::collections::BTreeMap::new(),
             expect_json_pointer_equals: std::collections::BTreeMap::new(),
             expect_json_pointer_ne_var: std::collections::BTreeMap::new(),
+            ..Default::default()
         }],
     };
     let g11_match = classify_spec(&g11_spec, &facts);
@@ -4551,6 +4554,7 @@ async fn stage3_system1_chat_hold_fast_release_toctou_and_ambiguous_envelope_pro
         envelope_verdict: Some(EnvelopeVerdict::Ambiguous),
         business_code: Some("1".into()),
         attempt_id: None,
+        explicit_ban_signature: false,
     };
     store
         .record_execution(ExecutionRecord {
@@ -4571,6 +4575,7 @@ async fn stage3_system1_chat_hold_fast_release_toctou_and_ambiguous_envelope_pro
             intel_usage: None,
             denial_kind: None,
             attempt_id: None,
+            capability_receipts: Vec::new(),
         })
         .unwrap();
 
@@ -4647,6 +4652,7 @@ async fn stage3_system1_chat_hold_fast_release_toctou_and_ambiguous_envelope_pro
         envelope_verdict: Some(EnvelopeVerdict::Ambiguous),
         business_code: Some("9999".into()),
         attempt_id: None,
+        explicit_ban_signature: false,
     };
     store
         .record_execution(ExecutionRecord {
@@ -4667,6 +4673,7 @@ async fn stage3_system1_chat_hold_fast_release_toctou_and_ambiguous_envelope_pro
             intel_usage: None,
             denial_kind: None,
             attempt_id: None,
+            capability_receipts: Vec::new(),
         })
         .unwrap();
 

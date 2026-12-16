@@ -899,7 +899,11 @@ fn encode_h2_request_header_block(stream: &PreparedRaceStream, body_len: usize) 
         hpack_encode_literal_without_indexing(&mut block, "content-length", &body_len.to_string());
     }
     if !has_ua {
-        hpack_encode_literal_without_indexing(&mut block, "user-agent", "holmes-race/4.6");
+        hpack_encode_literal_without_indexing(
+            &mut block,
+            "user-agent",
+            crate::broker::DEFAULT_BROWSER_USER_AGENT,
+        );
     }
     block
 }
@@ -1328,7 +1332,13 @@ fn build_h1_request_bytes(st: &PreparedRaceStream) -> Vec<u8> {
         req.extend_from_slice(format!("Content-Length: {}\r\n", body_bytes.len()).as_bytes());
     }
     if !has_ua {
-        req.extend_from_slice(b"User-Agent: holmes-race/4.6\r\n");
+        req.extend_from_slice(
+            format!(
+                "User-Agent: {}\r\n",
+                crate::broker::DEFAULT_BROWSER_USER_AGENT
+            )
+            .as_bytes(),
+        );
     }
     if !has_conn {
         req.extend_from_slice(b"Connection: close\r\n");
@@ -1889,6 +1899,7 @@ impl RuntimeBroker {
             intel_usage: None,
             denial_kind: None,
             attempt_id: None,
+            capability_receipts: Vec::new(),
         })?;
 
         if let Some(ref obs) = recorded_obs

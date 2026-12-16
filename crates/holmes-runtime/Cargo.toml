@@ -26,7 +26,7 @@ uuid = { version = "1", features = ["v4"] }
 webpki-roots = "1"
 htmd = "0.7"
 sha2 = "0.10"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "2", default-features = false, features = ["deflate", "aes-crypto"] }
 
 [features]
 # Compile-time seams for the #90 strict-public transport (loopback endpoints and pinned

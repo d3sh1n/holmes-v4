@@ -431,12 +431,21 @@ pub(crate) async fn run_spec_repair_pass(
         curate_had_error: false,
     };
 
+    let mut spec_repair_system = SPEC_REPAIR_SYSTEM_PROMPT.to_string();
+    if broker
+        .store()
+        .read_arc()
+        .ok()
+        .is_some_and(|s| s.is_pure_whitebox())
+    {
+        spec_repair_system.push_str(crate::prompts::CURATOR_WHITEBOX_ADDENDUM);
+    }
     let runner_cfg = TurnRunnerConfig {
         broker: broker.clone(),
         usage: usage_tracker,
         actor_role: ActorRole::Curator,
         actor_id: ctx.actor_id.clone(),
-        system: SPEC_REPAIR_SYSTEM_PROMPT.to_string(),
+        system: spec_repair_system,
         priority_lane: PriorityLane::VipForeground,
         model_route,
         operational_gate: OperationalGate::RequireActive,

@@ -135,6 +135,12 @@ pub fn plan_post_worker_anomaly_triage(
     footprint: Option<&holmes_runtime::SessionWireFootprint>,
 ) -> TriageSynthesisPlan {
     let mut plan = TriageSynthesisPlan::default();
+    if state.is_pure_whitebox() {
+        // `v4.6.4`: Black-box auto `DeepStrike` (`int-strike-*` / `int-cap-strike-*`) and
+        // error-oracle fast-verify intents are disabled in pure white-box Cases to prevent
+        // placeholder `https://<host>` URLs and cross-repository fallback attribution.
+        return plan;
+    }
     let mut planned_intent_ids: BTreeSet<String> = state.intents.keys().cloned().collect();
 
     let fallback_setup_chain: Vec<String> = footprint
@@ -1043,7 +1049,10 @@ pub fn evaluate_e8_completion_gate_with_options(
             !state.is_surface_blocked_without_delta(s, false, false, state.credential_epoch)
         })
         .collect();
-    let has_sweepable_gaps = if directed_mode {
+    let is_pure_whitebox = state.is_pure_whitebox();
+    let has_sweepable_gaps = if is_pure_whitebox {
+        false
+    } else if directed_mode {
         !audit.open_risk_follow_ups.is_empty()
     } else {
         !v45_honest_gate

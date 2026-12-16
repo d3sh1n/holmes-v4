@@ -34,11 +34,13 @@ pub use execution::{
     normalize_risk_area, valid_oob_token,
 };
 pub use finding::{
-    DeferralKind, DeferredDirection, ErrorOracleClassification, ErrorOracleTier, Finding,
-    FindingClaimKind, FindingClass, FindingCurationPatch, FindingGranularity, FindingInstance,
-    FindingSignoff, FindingStatus, HttpRaceMode, HttpSequenceStep, InstanceVerificationStatus,
-    MAX_FINDING_INSTANCES, MAX_INSTANCE_ARTIFACTS, MAX_ROOT_CAUSE_KEY_BYTES, ResolvedObjectIdSlot,
-    SeverityCandidate, VerificationOutcome, VerificationReceipt, VerificationSpec,
+    CHAIN_PREREQ_STEP_ID_PREFIX, CodeProofSpan, CodeSpanRole, DeferralKind, DeferredDirection,
+    ErrorOracleClassification, ErrorOracleTier, Finding, FindingClaimKind, FindingClass,
+    FindingCurationPatch, FindingGranularity, FindingInstance, FindingSignoff, FindingStatus,
+    HttpRaceMode, HttpSequenceStep, InstanceVerificationStatus, MAX_FINDING_INSTANCES,
+    MAX_INSTANCE_ARTIFACTS, MAX_ROOT_CAUSE_KEY_BYTES, MAX_STATIC_CODE_PRECONDITIONS,
+    MAX_STATIC_CODE_PROOF_SPANS, MultipartPartSpec, ResolvedObjectIdSlot, SeverityCandidate,
+    VerificationAssurance, VerificationOutcome, VerificationReceipt, VerificationSpec,
     can_auto_append_to_primary, can_auto_append_to_primary_in_state, classify_error_oracle,
     extract_finding_origins, extract_single_finding_origin, extract_target_web_origins,
     finding_classes_compatible_for_consolidation, hosts_belong_to_same_app_family,
@@ -46,7 +48,8 @@ pub use finding::{
     matches_same_root_cause_in_state, normalize_web_origin_url, resolve_url_object_id_slot,
     rewrite_url_object_id, sanitize_sequence_template_url, sentinel_matches_id_shape,
     substitute_fallback_random_sentinel_url, synthesize_sentinel_for_id,
-    url_has_explicit_non_empty_path, validate_root_cause_key,
+    url_authority_contains_random_ipv4_macro, url_has_explicit_non_empty_path,
+    validate_root_cause_key,
 };
 pub use fixtures::{DomainFixture, DomainFixtureBag, MAX_ACTIVE_FIXTURES_PER_ENTITY_ROLE};
 pub use hypergraph::{
@@ -68,7 +71,9 @@ pub(crate) use policy::{
 pub use target::{
     ActorRole, AssetConfidence, AssetPromotionStatus, COMPLETION_GATE_SETTLED_NOTE_ID,
     CRITIC_INCONCLUSIVE_NOTE_ID, CaseExecutionPhase, CaseOperationalState, DiscoveredAsset,
-    PARTIAL_COMPLETION_GATE_NOTE_ID, TargetSpec, canonical_origin_dedup_key,
-    expand_cidr_or_ip_range_spec, expand_target_specs, host_matches_domain_rule,
-    ipv4_range_to_minimal_cidrs, ipv6_range_to_minimal_cidrs, upsert_target_deduping_origin,
+    IpHeaderRotationMode, OriginPerimeterState, OriginTransportProfile,
+    PARTIAL_COMPLETION_GATE_NOTE_ID, SurfaceBlockRecord, SurfaceGateKind, TargetSpec,
+    canonical_origin_dedup_key, expand_cidr_or_ip_range_spec, expand_target_specs,
+    host_matches_domain_rule, ipv4_range_to_minimal_cidrs, ipv6_range_to_minimal_cidrs,
+    upsert_target_deduping_origin,
 };

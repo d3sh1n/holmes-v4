@@ -144,6 +144,15 @@ impl RuntimeBroker {
         let mut ok = true;
 
         for (idx, step) in steps.iter().enumerate() {
+            if idx > 0 {
+                let fresh_ip1 = generate_fresh_public_test_ipv4();
+                let mut fresh_ip2 = generate_fresh_public_test_ipv4();
+                if fresh_ip2 == fresh_ip1 {
+                    fresh_ip2 = generate_fresh_public_test_ipv4();
+                }
+                vars.insert("random_ipv4".to_string(), fresh_ip1);
+                vars.insert("random_ipv4_2".to_string(), fresh_ip2);
+            }
             let step_url = match interpolate_sequence_vars(&step.url, &vars) {
                 Ok(u) => u,
                 Err(missing) => {
@@ -154,7 +163,7 @@ impl RuntimeBroker {
                     break;
                 }
             };
-            let step_body = match step.body.as_deref() {
+            let mut step_body = match step.body.as_deref() {
                 Some(b) => match interpolate_sequence_vars(b, &vars) {
                     Ok(s) => Some(s),
                     Err(missing) => {
@@ -187,6 +196,65 @@ impl RuntimeBroker {
                 ));
                 break;
             }
+            if !step.multipart_parts.is_empty() {
+                let mut rendered_parts = Vec::with_capacity(step.multipart_parts.len());
+                let mut mp_err = None;
+                for part in &step.multipart_parts {
+                    let fname = match part.filename.as_deref() {
+                        Some(f) => match interpolate_sequence_vars(f, &vars) {
+                            Ok(sf) => Some(sf),
+                            Err(m) => {
+                                mp_err = Some(m);
+                                break;
+                            }
+                        },
+                        None => None,
+                    };
+                    let val = match interpolate_sequence_vars(&part.value, &vars) {
+                        Ok(sv) => sv,
+                        Err(m) => {
+                            mp_err = Some(m);
+                            break;
+                        }
+                    };
+                    let val_b64 = match part.value_base64.as_deref() {
+                        Some(b64) => match interpolate_sequence_vars(b64, &vars) {
+                            Ok(sb) => Some(sb),
+                            Err(m) => {
+                                mp_err = Some(m);
+                                break;
+                            }
+                        },
+                        None => None,
+                    };
+                    rendered_parts.push(holmes_kernel::MultipartPartSpec {
+                        name: part.name.clone(),
+                        filename: fname,
+                        content_type: part.content_type.clone(),
+                        value: val,
+                        value_base64: val_b64,
+                    });
+                }
+                if let Some(missing) = mp_err {
+                    ok = false;
+                    notes.push(format!(
+                        "step {idx}: unresolved template variable '{{{{{missing}}}}}' in multipart_parts"
+                    ));
+                    break;
+                }
+                match crate::broker::encode_multipart_form_data_raw(&rendered_parts) {
+                    Ok((ct, encoded_body)) => {
+                        interpolated_hdrs.retain(|k, _| !k.eq_ignore_ascii_case("content-type"));
+                        interpolated_hdrs.insert("Content-Type".into(), ct);
+                        step_body = Some(encoded_body);
+                    }
+                    Err(err) => {
+                        ok = false;
+                        notes.push(format!("step {idx}: invalid multipart_parts: {err}"));
+                        break;
+                    }
+                }
+            }
             let step_state = self.store.read_arc()?;
             let merged_headers = match self.resolve_verifier_headers(
                 step.auth_profile.as_deref(),
@@ -215,6 +283,28 @@ impl RuntimeBroker {
                 }
             };
 
+            // Suppress ambient backfill on negative-control sequence steps for any non-auth header
+            // explicitly supplied by another step in the same sequence and omitted here (`v4.6.3` `BP4`).
+            let is_neg_control_step = step.expect_status.is_some_and(|s| s >= 400)
+                || step.step_id.as_deref().is_some_and(|sid| {
+                    let sl = sid.to_ascii_lowercase();
+                    sl.contains("neg") || sl.contains("control") || sl.contains("baseline")
+                });
+            let mut suppress_ambient_headers = std::collections::BTreeSet::new();
+            if is_neg_control_step {
+                for other in steps {
+                    for ok_hdr in other.headers.keys() {
+                        if !holmes_kernel::is_sensitive_header_name(ok_hdr)
+                            && !merged_headers
+                                .keys()
+                                .any(|mk| mk.eq_ignore_ascii_case(ok_hdr))
+                        {
+                            suppress_ambient_headers.insert(ok_hdr.trim().to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+
             let resp = match self
                 .http_request(
                     ActorRole::Verifier,
@@ -229,6 +319,7 @@ impl RuntimeBroker {
                         session_slot: None,
                         follow_redirects: false,
                         auth_role: step.auth_profile.clone(),
+                        suppress_ambient_headers,
                     },
                 )
                 .await
@@ -304,12 +395,27 @@ impl RuntimeBroker {
                 step.method, resp.status, resp.body_len
             ));
 
-            if let Some(want) = step.expect_status
-                && resp.status != want
-            {
+            if let Some(want) = step.expect_status {
+                if resp.status != want {
+                    ok = false;
+                    notes.push(format!(
+                        "step {idx}: expected status {want}, got {}",
+                        resp.status
+                    ));
+                }
+            } else if step.is_chained_prerequisite() && resp.status >= 400 {
+                // Fail-Fast Abort (`v4.6.2` `CS2` / Negative Gate #8): a prepended setup step
+                // returning HTTP >= 400 without an explicit error `expect_status` must immediately
+                // abort the sequence so partial/failed setup never produces a false Verified chain.
                 ok = false;
                 notes.push(format!(
-                    "step {idx}: expected status {want}, got {}",
+                    "step {idx}: chained prerequisite step aborted fail-fast on HTTP {}",
+                    resp.status
+                ));
+            } else if idx + 1 < steps.len() && resp.status >= 500 {
+                ok = false;
+                notes.push(format!(
+                    "step {idx}: intermediate setup step aborted fail-fast on server error HTTP {}",
                     resp.status
                 ));
             }
@@ -714,12 +820,66 @@ pub(crate) fn response_headers_contain(headers: &BTreeMap<String, String>, needl
     false
 }
 
+/// Generates a fresh, non-reserved, non-loopback, non-private IPv4 test literal (`v4.6.1` `VC5`)
+/// suitable for client-IP spoofing headers (`X-Forwarded-For`, `X-Real-IP`, etc.) across replays.
+pub fn generate_fresh_public_test_ipv4() -> String {
+    const SAFE_FIRST_OCTETS: [u8; 16] = [
+        11, 13, 15, 23, 31, 45, 52, 64, 74, 88, 93, 104, 138, 149, 157, 185,
+    ];
+    let raw = uuid::Uuid::new_v4();
+    let b = raw.as_bytes();
+    let o1 = SAFE_FIRST_OCTETS[(b[0] as usize) % SAFE_FIRST_OCTETS.len()];
+    let o2 = (b[1] % 253) + 1;
+    let o3 = (b[2] % 253) + 1;
+    let o4 = (b[3] % 253) + 1;
+    format!("{o1}.{o2}.{o3}.{o4}")
+}
+
+/// Canonical valid `1x1` transparent RGBA PNG (`68` bytes) accepted by `sharp`/`libvips`/`libpng`/Pillow (`VC5.1`).
+pub const MINIMAL_VALID_1X1_PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
 pub(crate) fn seed_run_scoped_random_vars() -> BTreeMap<String, String> {
     let mut vars = BTreeMap::new();
     vars.insert("random_uuid".to_string(), uuid::Uuid::new_v4().to_string());
     let hex10 = &uuid::Uuid::new_v4().simple().to_string()[..10];
     vars.insert("random_slug".to_string(), format!("hlm{hex10}"));
+    let ip1 = generate_fresh_public_test_ipv4();
+    let mut ip2 = generate_fresh_public_test_ipv4();
+    if ip2 == ip1 {
+        ip2 = generate_fresh_public_test_ipv4();
+    }
+    vars.insert("random_ipv4".to_string(), ip1);
+    vars.insert("random_ipv4_2".to_string(), ip2);
+    vars.insert(
+        "minimal_png_base64".to_string(),
+        MINIMAL_VALID_1X1_PNG_BASE64.to_string(),
+    );
     vars
+}
+
+/// Losslessly expand built-in run-scoped macros (`{{random_uuid}}`, `{{random_slug}}`,
+/// `{{random_ipv4}}`, `{{random_ipv4_2}}`, `{{minimal_png_base64}}`) across `multipart_parts`
+/// while preserving any unknown `{{...}}` template literals (`VC5.1`).
+pub fn expand_run_scoped_macros_in_multipart_parts(
+    parts: &[holmes_kernel::MultipartPartSpec],
+) -> Vec<holmes_kernel::MultipartPartSpec> {
+    let vars = seed_run_scoped_random_vars();
+    parts
+        .iter()
+        .map(|p| holmes_kernel::MultipartPartSpec {
+            name: p.name.clone(),
+            filename: p
+                .filename
+                .as_deref()
+                .map(|f| interpolate_known_vars_lossless(f, &vars)),
+            content_type: p.content_type.clone(),
+            value: interpolate_known_vars_lossless(&p.value, &vars),
+            value_base64: p
+                .value_base64
+                .as_deref()
+                .map(|b| interpolate_known_vars_lossless(b, &vars)),
+        })
+        .collect()
 }
 
 /// Register all canonical & alias step-variable bindings (`{var}`, `step{idx}.{var}`, `s{idx}.{var}`,

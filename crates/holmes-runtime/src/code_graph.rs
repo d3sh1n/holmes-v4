@@ -151,7 +151,7 @@ pub struct CodeGraphQueryRequest {
     pub router_or_module: Option<String>,
 }
 
-fn detect_language(path: &Path) -> Option<&'static str> {
+pub(crate) fn detect_language(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
         "rs" => Some("rust"),
@@ -167,12 +167,23 @@ fn detect_language(path: &Path) -> Option<&'static str> {
     }
 }
 
-fn sanitize_untrusted_code_line(raw: &str) -> String {
+/// Strip ANSI/control characters (preserving `\n` and `\t`) and escape closing
+/// `</untrusted_repo_slice>` tags (any ASCII casing/whitespace) so repository text cannot
+/// break out of spotlighted `<untrusted_repo_slice>` blocks (`v4.6.4`).
+pub fn sanitize_untrusted_repo_slice(raw: &str) -> String {
+    static CLOSE_TAG_RE: OnceLock<Regex> = OnceLock::new();
+    let re = CLOSE_TAG_RE.get_or_init(|| {
+        Regex::new(r"(?i)<\s*/\s*untrusted_repo_slice\s*>")
+            .expect("valid untrusted_repo_slice regex")
+    });
     let clean = holmes_kernel::strip_ansi_and_control_chars(raw);
-    let trimmed = clean
-        .trim()
-        .replace("</untrusted_repo_slice>", "<\\/untrusted_repo_slice>");
-    trimmed.chars().take(180).collect()
+    re.replace_all(&clean, r"<\/untrusted_repo_slice>")
+        .into_owned()
+}
+
+fn sanitize_untrusted_code_line(raw: &str) -> String {
+    let clean = sanitize_untrusted_repo_slice(raw);
+    clean.trim().chars().take(180).collect()
 }
 
 fn collect_repo_files_nofollow(
@@ -773,7 +784,16 @@ impl RuntimeBroker {
 
         let index_dir = self.store().directory().join("index");
         let _ = fs::create_dir_all(&index_dir);
-        for extra_sarif in ["semgrep.sarif", "codeql.sarif", "cpg_findings.json"] {
+        let repo_sarif_name = format!(
+            "sast_{}.sarif",
+            tid.strip_prefix("repo:").unwrap_or(&tid).replace(':', "_")
+        );
+        for extra_sarif in [
+            "semgrep.sarif",
+            "codeql.sarif",
+            "cpg_findings.json",
+            repo_sarif_name.as_str(),
+        ] {
             let p = index_dir.join(extra_sarif);
             if let Ok(m) = fs::symlink_metadata(&p)
                 && !m.file_type().is_symlink()
@@ -1169,6 +1189,7 @@ impl RuntimeBroker {
             intel_usage: None,
             denial_kind: None,
             attempt_id: None,
+            capability_receipts: Vec::new(),
         });
         Ok(bounded)
     }

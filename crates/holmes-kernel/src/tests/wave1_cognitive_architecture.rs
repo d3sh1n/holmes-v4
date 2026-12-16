@@ -84,6 +84,7 @@ fn attempt_lifecycle_indices_legacy_synthesis_and_crash_recovery() {
             intel_usage: None,
             denial_kind: None,
             attempt_id: None,
+            capability_receipts: Vec::new(),
         })
         .unwrap();
 
@@ -175,6 +176,7 @@ fn attempt_lifecycle_indices_legacy_synthesis_and_crash_recovery() {
             intel_usage: None,
             denial_kind: None,
             attempt_id: Some("att-wave1-1".into()),
+            capability_receipts: Vec::new(),
         })
         .unwrap();
 
@@ -745,6 +747,7 @@ fn hypothesis_deep_evidence_backing_and_finding_claim_hash_invalidation() {
         summary: "Stale claim hash".into(),
         repair_hint: None,
         max_severity: None,
+        assurance_level: None,
         artifact_hashes: [ver_art.hash.clone()].into(),
         verified_at_ms: 1_500,
     };
@@ -770,6 +773,7 @@ fn hypothesis_deep_evidence_backing_and_finding_claim_hash_invalidation() {
         summary: "Verified exact claim contract".into(),
         repair_hint: None,
         max_severity: None,
+        assurance_level: None,
         artifact_hashes: [ver_art.hash].into(),
         verified_at_ms: 1_600,
     };
@@ -930,6 +934,7 @@ fn wp8_b1_core_protocol_extractors_256_op_vector_overflow_dynamic_envelope_and_s
             intel_usage: None,
             denial_kind: None,
             attempt_id: None,
+            capability_receipts: Vec::new(),
         })
         .unwrap();
 
@@ -1618,6 +1623,7 @@ fn wp9_b4_greybox_ledger_isolation_8192_eviction_and_async_oob_e8_posture() {
                 summary: "Awaiting OOB callback within TTL".into(),
                 repair_hint: None,
                 max_severity: None,
+                assurance_level: None,
                 artifact_hashes: [oob_ver_art.hash.clone()].into(),
                 verified_at_ms: 2_000,
             },
@@ -1649,6 +1655,7 @@ fn wp9_b4_greybox_ledger_isolation_8192_eviction_and_async_oob_e8_posture() {
                 summary: "Async OOB TTL expired with 0 hits".into(),
                 repair_hint: None,
                 max_severity: None,
+                assurance_level: None,
                 artifact_hashes: [oob_ver_art.hash].into(),
                 verified_at_ms: 950_000,
             },
@@ -1757,6 +1764,7 @@ fn wp6_projection_sqlite_index_delete_and_rebuild_and_atomic_watermark() {
             intel_usage: None,
             denial_kind: None,
             attempt_id: Some("att-sql-1".into()),
+            capability_receipts: Vec::new(),
         })
         .unwrap();
 
@@ -2570,6 +2578,7 @@ fn wave0_g02_completion_audit_coverage_levels_deep_hypotheses_and_incremental_sq
                 summary: "Verified reproducible".into(),
                 repair_hint: None,
                 max_severity: None,
+                assurance_level: None,
                 artifact_hashes: [art_ok].into(),
                 verified_at_ms: 500,
             },
@@ -2800,6 +2809,7 @@ fn wave3_v4_5_mechanism_template_validation_and_wire_plan_nonce_window() {
                     headers: BTreeMap::new(),
                     body: None,
                     follow_redirects: false,
+                    ..Default::default()
                 },
                 auth_profile: Some("user_b".into()),
                 via_browser_slot: None,
@@ -2830,6 +2840,7 @@ fn wave3_v4_5_mechanism_template_validation_and_wire_plan_nonce_window() {
                         r#"{"action":"op:ApprovePayout","payout_id":"{{payout_id}}"}"#.into(),
                     ),
                     follow_redirects: false,
+                    ..Default::default()
                 },
                 auth_profile: Some("user_b".into()),
                 via_browser_slot: None,
@@ -2945,6 +2956,7 @@ fn wave3_v4_5_mechanism_template_validation_and_wire_plan_nonce_window() {
             headers: hdrs,
             body: None,
             follow_redirects: false,
+            ..Default::default()
         },
         auth_profile: Some("user_a".into()),
         via_browser_slot: None,
@@ -3214,6 +3226,16 @@ fn wave3_v4_5_capability_ttl_typed_gap_autochain_cross_endpoint_denial_and_oob_a
                 verified: true,
                 credential_epoch: cur_epoch,
                 expires_at_ms: Some(expires_at),
+                layer: None,
+                principal: None,
+                verification_stage: None,
+                proof_kind: None,
+                proof_artifacts: std::collections::BTreeSet::new(),
+                bypass_proof: None,
+                tactical_recipe: None,
+                revoked_reason: None,
+                created_by_actor: None,
+                created_at_revision: 0,
             },
         )
         .unwrap();
@@ -3473,6 +3495,7 @@ fn wave3_v4_5_capability_ttl_typed_gap_autochain_cross_endpoint_denial_and_oob_a
                 summary: "Waiting for async OOB callback".into(),
                 repair_hint: None,
                 max_severity: None,
+                assurance_level: None,
                 artifact_hashes: [art_ownerless_403].into(),
                 verified_at_ms: 5_000,
             },

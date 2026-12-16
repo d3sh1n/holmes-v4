@@ -84,6 +84,10 @@ pub struct ExecutionRecord {
     pub intel_usage: Option<WebIntelUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub denial_kind: Option<DenialKind>,
+    /// Runtime capability consumption receipts recorded on this execution (`v4.6.3` `WCP`).
+    /// Piggybacked on `ExecutionRecord` to avoid a second ledger append per HTTP request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capability_receipts: Vec<crate::capability::CapabilityConsumptionReceipt>,
 }
 
 /// Usage and derived permissions of one `web_search` / `web_fetch` execution (`#90`).
@@ -522,6 +526,7 @@ impl ImportedTrafficSummary {
             response_envelope_deny_hint: false,
             envelope_verdict: None,
             business_code: None,
+            explicit_ban_signature: false,
         }
     }
 }

@@ -78,6 +78,7 @@ fn make_wire_obs(
         envelope_verdict: None,
         business_code: None,
         attempt_id: None,
+        explicit_ban_signature: false,
     }
 }
 
@@ -1859,6 +1860,7 @@ async fn a5_complete_intent_deterministic_ids_prefix_filtered_lens_notes_and_cur
                     .into(),
                 repair_hint: None,
                 max_severity: None,
+                assurance_level: None,
                 artifact_hashes: [art.hash].into(),
                 verified_at_ms: 1_700_000_000_000,
                 claim_hash: None,

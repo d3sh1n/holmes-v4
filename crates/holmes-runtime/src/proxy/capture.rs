@@ -263,6 +263,7 @@ pub(super) fn proxy_observation(
         envelope_verdict,
         business_code,
         attempt_id: None,
+        explicit_ban_signature: false,
     };
     observation.validate().ok()?;
     Some(observation)
@@ -301,6 +302,7 @@ pub(super) async fn refuse_proxy_request(
             intel_usage: None,
             denial_kind: Some(denial_kind),
             attempt_id: None,
+            capability_receipts: Vec::new(),
         },
     )
     .await;

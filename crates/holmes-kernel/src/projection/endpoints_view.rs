@@ -1219,6 +1219,9 @@ impl CaseState {
                         _ if i.deferred_by_focus => "HOLD_DEFERRED(focus)".to_string(),
                         _ => "HOLD_DEFERRED".to_string(),
                     },
+                    IntentStatus::Open if self.is_intent_out_of_focus(i) => {
+                        "OUT_OF_FOCUS".to_string()
+                    }
                     IntentStatus::Open if !ready => format!(
                         "DAG_BLOCKED(deps={:?}, caps={:?})",
                         i.depends_on_intent_ids, i.required_capabilities

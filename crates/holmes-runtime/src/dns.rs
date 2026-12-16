@@ -289,6 +289,7 @@ impl RuntimeBroker {
                 intel_usage: None,
                 denial_kind: Some(DenialKind::RiskGateDenied),
                 attempt_id: None,
+                capability_receipts: Vec::new(),
             });
             return Err(RuntimeError::Denied(reason));
         }
@@ -326,6 +327,7 @@ impl RuntimeBroker {
                     intel_usage: None,
                     denial_kind: Some(DenialKind::HardDenyRule),
                     attempt_id: None,
+                    capability_receipts: Vec::new(),
                 });
                 return Err(err);
             }
@@ -352,6 +354,7 @@ impl RuntimeBroker {
                     intel_usage: None,
                     denial_kind: Some(DenialKind::PendingChatHold),
                     attempt_id: None,
+                    capability_receipts: Vec::new(),
                 });
                 return Err(err);
             }
@@ -416,6 +419,7 @@ impl RuntimeBroker {
                 intel_usage: None,
                 denial_kind: Some(DenialKind::RiskGateDenied),
                 attempt_id: None,
+                capability_receipts: Vec::new(),
             });
             return Err(err);
         }
@@ -697,6 +701,7 @@ impl RuntimeBroker {
             intel_usage: None,
             denial_kind: None,
             attempt_id: None,
+            capability_receipts: Vec::new(),
         })?;
 
         let _ = self.events().send(RuntimeEvent::ExecutionFinished {

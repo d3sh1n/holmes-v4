@@ -10,8 +10,9 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::model::{
-    EnvelopeVerdict, HttpRaceMode, HttpSequenceStep, VerificationSpec,
-    sanitize_sequence_template_url, validate_bounded_json_pointer,
+    EnvelopeVerdict, HttpRaceMode, HttpSequenceStep, MultipartPartSpec, VerificationSpec,
+    sanitize_sequence_template_url, url_authority_contains_random_ipv4_macro,
+    validate_bounded_json_pointer,
 };
 use crate::redact::{is_sensitive_header_name, is_sensitive_json_key_name};
 use crate::{Error, Result, ensure, valid_hash, valid_id, valid_text};
@@ -45,6 +46,8 @@ pub struct WireRequestTemplate {
     pub headers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub multipart_parts: Vec<MultipartPartSpec>,
     #[serde(default)]
     pub follow_redirects: bool,
 }
@@ -70,6 +73,10 @@ impl WireRequestTemplate {
             ),
             format!("{ctx_label}: unsupported HTTP method '{}'", self.method),
         )?;
+        ensure(
+            !url_authority_contains_random_ipv4_macro(self.url.trim()),
+            format!("{ctx_label}: URL forbids `{{{{random_ipv4}}}}` in host/authority position"),
+        )?;
         let sanitized = sanitize_sequence_template_url(self.url.trim());
         let parsed = Url::parse(&sanitized)
             .map_err(|_| Error::Denied(format!("{ctx_label}: invalid URL '{}'", self.url)))?;
@@ -86,6 +93,19 @@ impl WireRequestTemplate {
                 b.len() <= 256 * 1024,
                 format!("{ctx_label}: request body exceeds 256 KiB cap"),
             )?;
+        }
+        ensure(
+            self.multipart_parts.len() <= 32,
+            format!("{ctx_label}: multipart_parts cannot exceed 32 parts"),
+        )?;
+        if !self.multipart_parts.is_empty() {
+            ensure(
+                self.body.as_deref().unwrap_or("").is_empty(),
+                format!("{ctx_label}: cannot set both `body` and `multipart_parts`"),
+            )?;
+            for (pidx, part) in self.multipart_parts.iter().enumerate() {
+                part.validate(&format!("{ctx_label}: multipart_parts[{pidx}]"))?;
+            }
         }
         Ok(())
     }
@@ -547,6 +567,15 @@ fn validate_template_placeholders_against_dag(
     if let Some(ref b) = req.body {
         collect_placeholders(b, &mut refs);
     }
+    for p in &req.multipart_parts {
+        if let Some(ref fname) = p.filename {
+            collect_placeholders(fname, &mut refs);
+        }
+        collect_placeholders(&p.value, &mut refs);
+        if let Some(ref b64) = p.value_base64 {
+            collect_placeholders(b64, &mut refs);
+        }
+    }
     for a in assertions {
         match a {
             StepAssertion::BodyContains { needle }
@@ -559,7 +588,13 @@ fn validate_template_placeholders_against_dag(
     for r in refs {
         if matches!(
             r.as_str(),
-            "random_uuid" | "random_slug" | "race_idx" | "race_uuid"
+            "random_uuid"
+                | "random_slug"
+                | "race_idx"
+                | "race_uuid"
+                | "random_ipv4"
+                | "random_ipv4_2"
+                | "minimal_png_base64"
         ) || r.starts_with("graph:")
         {
             continue;
@@ -1007,7 +1042,13 @@ fn select_bounded_verification_window<'a>(
     for r in &refs {
         if matches!(
             r.as_str(),
-            "random_uuid" | "random_slug" | "race_idx" | "race_uuid"
+            "random_uuid"
+                | "random_slug"
+                | "race_idx"
+                | "race_uuid"
+                | "random_ipv4"
+                | "random_ipv4_2"
+                | "minimal_png_base64"
         ) || r.starts_with("graph:")
         {
             continue;
@@ -1138,7 +1179,13 @@ fn step_has_unresolved_external_placeholder(
     refs.into_iter().any(|r| {
         if matches!(
             r.as_str(),
-            "random_uuid" | "random_slug" | "race_idx" | "race_uuid"
+            "random_uuid"
+                | "random_slug"
+                | "race_idx"
+                | "race_uuid"
+                | "random_ipv4"
+                | "random_ipv4_2"
+                | "minimal_png_base64"
         ) {
             return false;
         }
@@ -1345,6 +1392,40 @@ fn compile_template_to_sequence_step(
         }
     }
 
+    let multipart_parts: Vec<MultipartPartSpec> = req
+        .multipart_parts
+        .iter()
+        .map(|p| MultipartPartSpec {
+            name: p.name.clone(),
+            filename: p.filename.as_ref().map(|f| {
+                rewrite_template_for_frozen_verification(
+                    f,
+                    frozen_bindings,
+                    refreshable_nonce_vars,
+                    live_step_ids,
+                    live_produced_vars,
+                )
+            }),
+            content_type: p.content_type.clone(),
+            value: rewrite_template_for_frozen_verification(
+                &p.value,
+                frozen_bindings,
+                refreshable_nonce_vars,
+                live_step_ids,
+                live_produced_vars,
+            ),
+            value_base64: p.value_base64.as_ref().map(|b64| {
+                rewrite_template_for_frozen_verification(
+                    b64,
+                    frozen_bindings,
+                    refreshable_nonce_vars,
+                    live_step_ids,
+                    live_produced_vars,
+                )
+            }),
+        })
+        .collect();
+
     HttpSequenceStep {
         step_id: None,
         method: req.normalized_method(),
@@ -1352,6 +1433,7 @@ fn compile_template_to_sequence_step(
         auth_profile: auth_profile.map(ToOwned::to_owned),
         headers,
         body,
+        multipart_parts,
         expect_status,
         expect_body_contains,
         expect_body_not_contains,

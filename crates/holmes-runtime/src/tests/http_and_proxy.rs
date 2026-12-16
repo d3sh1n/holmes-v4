@@ -51,6 +51,7 @@ async fn live_risk_approval_hub_and_egress_proxy_enforce_scope_and_capture_traff
                 session_slot: None,
                 follow_redirects: false,
                 auth_role: None,
+                suppress_ambient_headers: std::collections::BTreeSet::new(),
             },
         )
         .await;
@@ -71,6 +72,7 @@ async fn live_risk_approval_hub_and_egress_proxy_enforce_scope_and_capture_traff
                 session_slot: None,
                 follow_redirects: false,
                 auth_role: None,
+                suppress_ambient_headers: std::collections::BTreeSet::new(),
             },
         )
         .await
@@ -98,6 +100,7 @@ async fn live_risk_approval_hub_and_egress_proxy_enforce_scope_and_capture_traff
                     session_slot: None,
                     follow_redirects: false,
                     auth_role: None,
+                    suppress_ambient_headers: std::collections::BTreeSet::new(),
                 },
             )
             .await
@@ -141,6 +144,7 @@ async fn live_risk_approval_hub_and_egress_proxy_enforce_scope_and_capture_traff
                 session_slot: None,
                 follow_redirects: false,
                 auth_role: None,
+                suppress_ambient_headers: std::collections::BTreeSet::new(),
             },
         )
         .await
@@ -235,6 +239,7 @@ async fn http_request_and_proxy_preserve_multiple_set_cookie_headers() {
                 session_slot: None,
                 follow_redirects: false,
                 auth_role: None,
+                suppress_ambient_headers: std::collections::BTreeSet::new(),
             },
         )
         .await
@@ -2202,6 +2207,7 @@ async fn issue_100_post_intel_approved_pattern_and_live_pending_auto_drain() {
                 }),
                 denial_kind: None,
                 attempt_id: None,
+                capability_receipts: Vec::new(),
             })
             .unwrap();
     }

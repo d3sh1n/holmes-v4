@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { api, getStoredToken, setStoredToken } from "./api";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { MAX_REPO_ZIP_BYTES, api, formatByteSize, getStoredToken, setStoredToken } from "./api";
 import { CaseWorkbench, type WorkbenchTab } from "./components/CaseWorkbench";
 import { EvolutionPanel } from "./components/EvolutionPanel";
 import {
@@ -17,6 +17,7 @@ import {
   IconShieldAlert,
   IconSliders,
   IconTrash,
+  IconUpload,
   IconX,
   Switch,
 } from "./components/Icons";
@@ -37,6 +38,7 @@ import type {
   McpServerConfig,
   MindPalaceHit,
   ProviderConfig,
+  RepoZipUploadProgress,
   TargetSpec,
   WebIntelBackendKind,
 } from "./types";
@@ -286,6 +288,13 @@ export function App() {
   const [newOrgIcp, setNewOrgIcp] = useState("");
   const [newWildcardExcl, setNewWildcardExcl] = useState("");
   const [stagedTargets, setStagedTargets] = useState<TargetSpec[]>([]);
+  const [stagedZipFiles, setStagedZipFiles] = useState<Array<{ file: File; id?: string }>>([]);
+  const [zipPassword, setZipPassword] = useState("");
+  const [zipDragOver, setZipDragOver] = useState(false);
+  const [zipCreating, setZipCreating] = useState(false);
+  const [zipUploadProgress, setZipUploadProgress] = useState<RepoZipUploadProgress | null>(null);
+  const zipInputRef = useRef<HTMLInputElement | null>(null);
+  const zipAbortRef = useRef<AbortController | null>(null);
   const [newAutoPromote, setNewAutoPromote] = useState(true);
   const [newIgnoreRisk, setNewIgnoreRisk] = useState(false);
   const [formMsg, setFormMsg] = useState<string | null>(null);
@@ -464,8 +473,72 @@ export function App() {
     setNewTargetId(`target-${stagedTargets.length + addedCount + 1}`);
   }
 
+  function stageZipFiles(incoming: FileList | File[]) {
+    setFormMsg(null);
+    const list = Array.from(incoming);
+    if (list.length === 0) return;
+    const validIdRe = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+    const customIdCandidate = newTargetId.trim();
+    const useCustomId =
+      list.length === 1 && customIdCandidate.length > 0 && !/^target-\d+$/.test(customIdCandidate);
+    if (useCustomId && !validIdRe.test(customIdCandidate)) {
+      setFormMsg(
+        lang === "zh"
+          ? "仓库 ID 需为 1–64 位 ASCII 字母、数字、- 或 _，且不能以 - 开头。"
+          : "Repo ID must be 1–64 ASCII letters, digits, '-' or '_', not starting with '-'."
+      );
+      return;
+    }
+    const existingCount = stagedZipFiles.length;
+    if (existingCount + list.length > 16) {
+      setFormMsg(
+        lang === "zh"
+          ? "单次创建最多上传 16 个 .zip 源码包。"
+          : "At most 16 .zip archives can be uploaded when creating a Case."
+      );
+      return;
+    }
+    let totalBytes = stagedZipFiles.reduce((acc, item) => acc + item.file.size, 0);
+    for (const f of list) {
+      if (!f.name.toLowerCase().endsWith(".zip")) {
+        setFormMsg(
+          lang === "zh"
+            ? `仅支持 .zip 格式压缩包（当前文件：${f.name}）。`
+            : `Only .zip archives are supported (got: ${f.name}).`
+        );
+        return;
+      }
+      if (f.size <= 0) {
+        setFormMsg(
+          lang === "zh"
+            ? `文件 ${f.name} 为空，无法上传。`
+            : `File ${f.name} is empty.`
+        );
+        return;
+      }
+      totalBytes += f.size;
+      if (totalBytes > MAX_REPO_ZIP_BYTES) {
+        setFormMsg(
+          lang === "zh"
+            ? `所选 .zip 文件总大小超过 5 GiB 上限（当前 ${formatByteSize(totalBytes)}）。`
+            : `Selected .zip files exceed the 5 GiB total limit (got ${formatByteSize(totalBytes)}).`
+        );
+        return;
+      }
+    }
+    const nextItems = list.map((file, idx) => ({
+      file,
+      id: useCustomId && idx === 0 ? customIdCandidate : undefined,
+    }));
+    setStagedZipFiles((prev) => [...prev, ...nextItems]);
+    if (useCustomId) {
+      setNewTargetId(`target-${stagedTargets.length + existingCount + list.length + 1}`);
+    }
+  }
+
   async function handleCreateProgram(e: React.FormEvent) {
     e.preventDefault();
+    if (zipCreating) return;
     setFormMsg(null);
     const targets = [...stagedTargets];
     if (newTargetVal.trim()) {
@@ -480,32 +553,67 @@ export function App() {
       }
       targets.push(...parsed.targets);
     }
-    if (targets.length === 0) {
+    const activeZips = createWizardMode === "single_case" ? stagedZipFiles : [];
+    if (targets.length === 0 && activeZips.length === 0) {
       setFormMsg(
         lang === "zh"
-          ? "请至少添加一个授权目标（如公司/资产名、泛域名 *.corp.com 或具体 Web 源站）。"
-          : "At least one authorized target is required."
+          ? createWizardMode === "single_case"
+            ? "请至少添加一个授权目标（或选择要上传的源码 .zip 压缩包）。"
+            : "请至少添加一个授权目标（如公司/资产名、泛域名 *.corp.com 或具体 Web 源站）。"
+          : createWizardMode === "single_case"
+            ? "At least one authorized target or source .zip archive is required."
+            : "At least one authorized target is required."
       );
       return;
     }
     if (createWizardMode === "single_case") {
       const targetLabels = targets.map(formatTargetLabel).join(", ");
+      const zipLabels = activeZips.map((z) => z.file.name).join(", ");
       const objective =
         singleCaseObj.trim() ||
-        (lang === "zh"
-          ? `对 ${targetLabels} 开展单点独立 Scope 全量安全评估与渗透测试，覆盖敏感信息/配置泄露、认证会话缺陷、CORS/重定向、注入/XSS/SSRF、越权及业务逻辑问题并逐一取证入库`
-          : `Single-point isolated-scope full-spectrum security assessment of ${targetLabels}`);
+        (activeZips.length > 0 && targets.length === 0
+          ? lang === "zh"
+            ? `对上传的源码仓库 ${zipLabels} 开展白盒代码安全审计，覆盖敏感信息/硬编码凭证、认证鉴权缺陷、注入/命令执行/SSRF/反序列化/路径穿越及业务逻辑问题并逐一取证入库`
+            : `White-box source code security audit of uploaded archive(s): ${zipLabels}`
+          : activeZips.length > 0
+            ? lang === "zh"
+              ? `对 ${targetLabels}（结合上传源码 ${zipLabels}）开展灰盒独立 Scope 全量安全评估，覆盖敏感信息泄露、认证会话缺陷、注入/XSS/SSRF、越权及业务逻辑问题并逐一取证入库`
+              : `Grey-box isolated-scope security assessment of ${targetLabels} with uploaded source ${zipLabels}`
+            : lang === "zh"
+              ? `对 ${targetLabels} 开展单点独立 Scope 全量安全评估与渗透测试，覆盖敏感信息/配置泄露、认证会话缺陷、CORS/重定向、注入/XSS/SSRF、越权及业务逻辑问题并逐一取证入库`
+              : `Single-point isolated-scope full-spectrum security assessment of ${targetLabels}`);
+      const basePayload = {
+        case_id: singleCaseId.trim() || undefined,
+        objective,
+        targets,
+        sandbox: { mode: "local_workspace" as const },
+        max_concurrent_workers: Math.max(1, Math.min(8, singleCaseWorkers || 2)),
+        isolate_case_scope: true,
+        auto_promote_high_confidence_assets: false,
+        ignore_risk_approvals: newIgnoreRisk,
+      };
       try {
-        const created = await api.createCase({
-          case_id: singleCaseId.trim() || undefined,
-          objective,
-          targets,
-          sandbox: { mode: "local_workspace" },
-          max_concurrent_workers: Math.max(1, Math.min(8, singleCaseWorkers || 2)),
-          isolate_case_scope: true,
-          auto_promote_high_confidence_assets: false,
-          ignore_risk_approvals: newIgnoreRisk,
-        });
+        let created: { case_id: string };
+        if (activeZips.length > 0) {
+          const ctrl = new AbortController();
+          zipAbortRef.current = ctrl;
+          setZipCreating(true);
+          setZipUploadProgress({
+            loaded: 0,
+            total: activeZips.reduce((acc, z) => acc + z.file.size, 0),
+            percent: 0,
+            phase: "uploading",
+          });
+          created = await api.createCaseFromRepoZip({
+            files: activeZips,
+            password: zipPassword || undefined,
+            metadata: basePayload,
+            onProgress: setZipUploadProgress,
+            signal: ctrl.signal,
+          });
+        } else {
+          created = await api.createCase(basePayload);
+        }
         setSingleCaseId("");
         setSingleCaseObj("");
         setNewTargetVal("");
@@ -513,13 +621,23 @@ export function App() {
         setNewOrgIcp("");
         setNewWildcardExcl("");
         setStagedTargets([]);
+        setStagedZipFiles([]);
+        setZipPassword("");
+        setZipUploadProgress(null);
         setNewIgnoreRisk(false);
         await loadAll();
         setActiveProgramId(null);
         setActiveCaseTab("exec");
         setActiveCaseId(created.case_id);
       } catch (err) {
-        setFormMsg((err as Error).message);
+        if (err instanceof DOMException && err.name === "AbortError") {
+          setFormMsg(lang === "zh" ? "已取消上传。" : "Upload cancelled.");
+        } else {
+          setFormMsg((err as Error).message);
+        }
+      } finally {
+        setZipCreating(false);
+        zipAbortRef.current = null;
       }
       return;
     }
@@ -1986,7 +2104,13 @@ export function App() {
                                   ? "*.lixiangoa.com"
                                   : newTargetKind === "cidr"
                                     ? "192.168.1.10, 192.168.1.10-192.168.1.20, 10.0.0.0/24"
-                                    : "https://user-center-api.lixiangoa.com"
+                                    : newTargetKind === "host_port"
+                                      ? "10.0.0.5:8080"
+                                      : newTargetKind === "repo_path"
+                                        ? "/path/to/repo"
+                                        : newTargetKind === "binary_file"
+                                          ? "/path/to/binary"
+                                          : "https://user-center-api.lixiangoa.com"
                             }
                           />
                         </div>
@@ -2037,23 +2161,107 @@ export function App() {
                         </div>
                       )}
 
+                      {(newTargetKind === "repo_path" || stagedZipFiles.length > 0) &&
+                        createWizardMode === "single_case" && (
+                        <div
+                          className={`zip-dropzone${zipDragOver ? " is-dragover" : ""}${zipCreating ? " is-disabled" : ""}`}
+                          onDragOver={(e) => {
+                            e.preventDefault();
+                            if (!zipCreating) setZipDragOver(true);
+                          }}
+                          onDragLeave={() => setZipDragOver(false)}
+                          onDrop={(e) => {
+                            e.preventDefault();
+                            setZipDragOver(false);
+                            if (!zipCreating && e.dataTransfer.files?.length) {
+                              stageZipFiles(e.dataTransfer.files);
+                            }
+                          }}
+                        >
+                          <input
+                            ref={zipInputRef}
+                            type="file"
+                            accept=".zip,application/zip"
+                            multiple
+                            style={{ display: "none" }}
+                            disabled={zipCreating}
+                            onChange={(e) => {
+                              if (e.target.files?.length) {
+                                stageZipFiles(e.target.files);
+                              }
+                              e.target.value = "";
+                            }}
+                          />
+                          <div className="zip-dropzone-row">
+                            <span style={{ fontSize: 12 }}>
+                              {lang === "zh"
+                                ? "或直接上传源码 .zip 压缩包（支持拖拽，单次合计 ≤ 5 GiB，自动安全解压并注册为 repo_path）"
+                                : "Or upload source .zip archive(s) (drag & drop, ≤ 5 GiB total; safely extracted & registered as repo_path)"}
+                            </span>
+                            <button
+                              type="button"
+                              className="btn btn-sm td-nowrap"
+                              disabled={zipCreating}
+                              onClick={() => zipInputRef.current?.click()}
+                            >
+                              <IconUpload size={13} />
+                              {lang === "zh" ? "选择 .zip 文件" : "Choose .zip"}
+                            </button>
+                          </div>
+                          <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                            <input
+                              className="input input-compact mono"
+                              type="password"
+                              autoComplete="new-password"
+                              style={{ flex: "0 1 300px" }}
+                              value={zipPassword}
+                              disabled={zipCreating}
+                              onChange={(e) => setZipPassword(e.target.value)}
+                              placeholder={
+                                lang === "zh"
+                                  ? "解压密码（加密 ZIP 必填，留空表示无密码）"
+                                  : "ZIP password (optional; shared across batch)"
+                              }
+                            />
+                            <span className="muted" style={{ fontSize: 11 }}>
+                              {lang === "zh"
+                                ? "支持 ZipCrypto / AES-256，默认剥离顶层单目录，跳过符号链接与 __MACOSX。"
+                                : "Supports ZipCrypto & AES-256; unwraps single top-level folder and skips symlinks / __MACOSX."}
+                            </span>
+                          </div>
+                        </div>
+                      )}
+
+                      {newTargetKind === "repo_path" && createWizardMode === "program" && (
+                        <div className="muted" style={{ fontSize: 11, marginBottom: 10 }}>
+                          {lang === "zh"
+                            ? "提示：源码 .zip 可在「单点测试」模式、进入项目后的「在此资产下新建专项 Case」或 Case 的「源码 / 审批」页中上传。"
+                            : "Tip: upload .zip archives in Single-Point mode, inside a Program's 'New Case' form, or in a Case's Files/Policy tab."}
+                        </div>
+                      )}
+
                       <div className="staged-box">
                         <div className="stat-label" style={{ marginBottom: 6 }}>
-                          {t(lang, "stagedTargets")} ({stagedTargets.length})
+                          {t(lang, "stagedTargets")} (
+                          {stagedTargets.length +
+                            (createWizardMode === "single_case" ? stagedZipFiles.length : 0)}
+                          )
                         </div>
-                        {stagedTargets.length === 0 ? (
+                        {stagedTargets.length === 0 &&
+                        (createWizardMode !== "single_case" || stagedZipFiles.length === 0) ? (
                           <div className="muted" style={{ fontSize: 12 }}>
                             {t(lang, "noTargetsStaged")}
                           </div>
                         ) : (
-                          <div className="row" style={{ gap: 6 }}>
+                          <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
                             {stagedTargets.map((st, idx) => (
-                              <span key={idx} className="target-pill mono">
+                              <span key={`t-${idx}`} className="target-pill mono">
                                 <span className="badge">{st.kind}</span>
                                 <span>{formatTargetLabel(st)}</span>
                                 <button
                                   type="button"
                                   className="btn-ghost-xs"
+                                  disabled={zipCreating}
                                   aria-label={t(lang, "remove")}
                                   onClick={() =>
                                     setStagedTargets((prev) => prev.filter((_, i) => i !== idx))
@@ -2063,6 +2271,27 @@ export function App() {
                                 </button>
                               </span>
                             ))}
+                            {createWizardMode === "single_case" &&
+                              stagedZipFiles.map((zf, idx) => (
+                                <span key={`z-${idx}`} className="target-pill mono">
+                                  <span className="badge b-cyan">zip</span>
+                                  <span>
+                                    {zf.id ? `${zf.id} ← ` : ""}
+                                    {zf.file.name} ({formatByteSize(zf.file.size)})
+                                  </span>
+                                  <button
+                                    type="button"
+                                    className="btn-ghost-xs"
+                                    disabled={zipCreating}
+                                    aria-label={t(lang, "remove")}
+                                    onClick={() =>
+                                      setStagedZipFiles((prev) => prev.filter((_, i) => i !== idx))
+                                    }
+                                  >
+                                    <IconX size={12} />
+                                  </button>
+                                </span>
+                              ))}
                           </div>
                         )}
                       </div>
@@ -2089,12 +2318,45 @@ export function App() {
                         />
                       </div>
 
-                      <button className="btn btn-primary" type="submit">
-                        {createWizardMode === "single_case"
+                      {zipCreating && zipUploadProgress && (
+                        <div className="zip-upload-status">
+                          <div className="zip-dropzone-row">
+                            <span className="mono" style={{ fontSize: 12 }}>
+                              {zipUploadProgress.phase === "extracting"
+                                ? lang === "zh"
+                                  ? "上传完成，正在服务端安全解压并注册目标…"
+                                  : "Upload complete — safely extracting & registering target…"
+                                : lang === "zh"
+                                  ? `正在上传 .zip：${zipUploadProgress.percent ?? 0}%（${formatByteSize(zipUploadProgress.loaded)} / ${formatByteSize(zipUploadProgress.total)}）`
+                                  : `Uploading .zip: ${zipUploadProgress.percent ?? 0}% (${formatByteSize(zipUploadProgress.loaded)} / ${formatByteSize(zipUploadProgress.total)})`}
+                            </span>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() => zipAbortRef.current?.abort()}
+                            >
+                              {lang === "zh" ? "取消上传" : "Cancel"}
+                            </button>
+                          </div>
+                          <div className="curator-progress-track">
+                            <div
+                              className="curator-progress-fill"
+                              style={{ width: `${zipUploadProgress.percent ?? 100}%` }}
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      <button className="btn btn-primary" type="submit" disabled={zipCreating}>
+                        {zipCreating
                           ? lang === "zh"
-                            ? "创建并进入单点作战台"
-                            : "Create & Enter Single-Point Workbench"
-                          : t(lang, "createAndOpenProgram")}
+                            ? "上传并创建中…"
+                            : "Uploading & Creating…"
+                          : createWizardMode === "single_case"
+                            ? lang === "zh"
+                              ? "创建并进入单点作战台"
+                              : "Create & Enter Single-Point Workbench"
+                            : t(lang, "createAndOpenProgram")}
                         <IconChevronRight size={14} />
                       </button>
                     </form>

@@ -360,6 +360,7 @@ async fn minified_js_search_fs_append_redirect_scope_binary_and_proxy_chunked_ho
                 session_slot: None,
                 follow_redirects: true,
                 auth_role: None,
+                suppress_ambient_headers: std::collections::BTreeSet::new(),
             },
         )
         .await
@@ -387,6 +388,7 @@ async fn minified_js_search_fs_append_redirect_scope_binary_and_proxy_chunked_ho
                 session_slot: None,
                 follow_redirects: true,
                 auth_role: None,
+                suppress_ambient_headers: std::collections::BTreeSet::new(),
             },
         )
         .await
@@ -411,6 +413,7 @@ async fn minified_js_search_fs_append_redirect_scope_binary_and_proxy_chunked_ho
                 session_slot: None,
                 follow_redirects: false,
                 auth_role: None,
+                suppress_ambient_headers: std::collections::BTreeSet::new(),
             },
         )
         .await

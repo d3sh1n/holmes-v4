@@ -10,6 +10,7 @@
 //! are validated for structural integrity only and never impose bureaucratic ceremony.
 
 mod apply;
+pub mod backward_subgoals;
 mod clock;
 mod leads;
 mod penetration;
@@ -26,7 +27,9 @@ use crate::attempt::{
     Attempt, AttemptOutcome, AttemptStatus, AttributionConfidence, CoverageEvidenceLevel,
     EvidenceLink, EvidenceRelation, EvidenceSubject,
 };
-use crate::capability::{CapabilityContract, CrossOriginTrustEdge, PrerequisiteSet};
+use crate::capability::{
+    CapabilityContract, CrossOriginTrustEdge, FindingCapabilityYield, PrerequisiteSet,
+};
 use crate::cognition::{
     AnomalyLead, BlockedEdge, CognitionNote, DeadEnd, Gap, Goal, Hypothesis,
     ImplementationAssumption, Intent, IntentStatus, Invariant, Primitive, ProductModel,
@@ -40,8 +43,9 @@ use crate::model::{
     CrystallizedTool, DiscoveredAsset, DomainFixtureBag, EndpointCoverageNode, EndpointObservation,
     EndpointSignal, ExecutionRecord, Finding, FindingStatus, FiveDimOperationKey, OobCanaryRecord,
     OperationPenetrationRecord, OriginEnvelopeCalibration, OriginFaultSignature,
-    OriginProtocolExtractors, OuterGateEquivalenceClass, PenetrationDepth, RequiredAxis,
-    RiskCoverageEntry, RiskCoverageOutcome, TargetSpec, VerificationOutcome,
+    OriginPerimeterState, OriginProtocolExtractors, OriginTransportProfile,
+    OuterGateEquivalenceClass, PenetrationDepth, RequiredAxis, RiskCoverageEntry,
+    RiskCoverageOutcome, SurfaceBlockRecord, TargetSpec, VerificationOutcome,
     endpoint_path_template, is_static_asset_path, normalize_web_origin_url,
 };
 use crate::wire_plan::{
@@ -252,6 +256,17 @@ pub struct CaseState {
     pub surface_prerequisites: BTreeMap<String, PrerequisiteSet>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cross_origin_trust_edges: BTreeMap<String, CrossOriginTrustEdge>,
+    // --- Compositional Chaining & Perimeter Resilience (`v4.6.1` `VC1`–`VC3`) ---
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub finding_capability_yields: BTreeMap<String, FindingCapabilityYield>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub finding_chained_from: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub origin_transport_profiles: BTreeMap<String, OriginTransportProfile>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub origin_perimeter_states: BTreeMap<String, OriginPerimeterState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub surface_block_records: BTreeMap<String, SurfaceBlockRecord>,
 
     // --- Deterministic In-Memory Secondary Indices (Symmetric #[serde(skip)]) ---
     #[serde(skip)]
@@ -262,6 +277,22 @@ pub struct CaseState {
     pub evidence_by_subject: BTreeMap<String, Vec<usize>>,
     #[serde(skip)]
     pub evidence_by_artifact: BTreeMap<String, Vec<usize>>,
+    #[serde(skip)]
+    pub origin_prior_working_paths: BTreeMap<String, BTreeSet<String>>,
+    #[serde(skip)]
+    pub origin_recent_block_window: BTreeMap<String, Vec<(String, u16, Option<String>)>>,
+    #[serde(skip)]
+    pub origin_consecutive_live_responses: BTreeMap<String, u32>,
+    #[serde(skip)]
+    pub origin_provisional_clean_reads: BTreeMap<String, u32>,
+    #[serde(skip)]
+    pub origin_ban_roles_by_path: BTreeMap<(String, String), BTreeSet<String>>,
+    #[serde(skip)]
+    pub capability_consecutive_blocked: BTreeMap<String, u32>,
+    #[serde(skip)]
+    pub capability_failed_targets: BTreeSet<(String, String)>,
+    #[serde(skip)]
+    pub capability_unlocked_reverify_findings: BTreeMap<String, u64>,
 
     // --- Holmes v4.2.2 P3.3: Effective Active Elapsed Clock (Symmetric #[serde(skip)]) ---
     #[serde(skip)]
@@ -352,16 +383,73 @@ impl Default for CaseState {
             gap_prerequisites: BTreeMap::new(),
             surface_prerequisites: BTreeMap::new(),
             cross_origin_trust_edges: BTreeMap::new(),
+            finding_capability_yields: BTreeMap::new(),
+            finding_chained_from: BTreeMap::new(),
+            origin_transport_profiles: BTreeMap::new(),
+            origin_perimeter_states: BTreeMap::new(),
+            surface_block_records: BTreeMap::new(),
             executions_by_attempt: BTreeMap::new(),
             attempts_by_intent: BTreeMap::new(),
             evidence_by_subject: BTreeMap::new(),
             evidence_by_artifact: BTreeMap::new(),
+            origin_prior_working_paths: BTreeMap::new(),
+            origin_recent_block_window: BTreeMap::new(),
+            origin_consecutive_live_responses: BTreeMap::new(),
+            origin_provisional_clean_reads: BTreeMap::new(),
+            origin_ban_roles_by_path: BTreeMap::new(),
+            capability_consecutive_blocked: BTreeMap::new(),
+            capability_failed_targets: BTreeSet::new(),
+            capability_unlocked_reverify_findings: BTreeMap::new(),
             active_clock: RuntimeActiveClock::default(),
         }
     }
 }
 
+/// Derived Case execution domain profile (`v4.6.4`), computed purely from `CaseState.targets`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaseDomainProfile {
+    /// Only local source repository targets (plus optional `BinaryFile`), no network/web origins.
+    PureWhitebox,
+    /// Combines at least one `RepoPath` with at least one network/web/container target.
+    Greybox,
+    /// Network/web/binary/container targets with no `RepoPath` (0-byte delta vs legacy black-box).
+    BlackboxNetwork,
+}
+
 impl CaseState {
+    pub fn has_repo_target(&self) -> bool {
+        self.targets
+            .values()
+            .any(|t| matches!(t, TargetSpec::RepoPath { .. }))
+    }
+
+    pub fn has_network_target(&self) -> bool {
+        self.targets.values().any(|t| {
+            matches!(
+                t,
+                TargetSpec::Organization { .. }
+                    | TargetSpec::DomainWildcard { .. }
+                    | TargetSpec::WebOrigin { .. }
+                    | TargetSpec::HostPort { .. }
+                    | TargetSpec::Cidr { .. }
+                    | TargetSpec::ContainerLab { .. }
+            )
+        })
+    }
+
+    pub fn domain_profile(&self) -> CaseDomainProfile {
+        match (self.has_repo_target(), self.has_network_target()) {
+            (true, false) => CaseDomainProfile::PureWhitebox,
+            (true, true) => CaseDomainProfile::Greybox,
+            (false, _) => CaseDomainProfile::BlackboxNetwork,
+        }
+    }
+
+    pub fn is_pure_whitebox(&self) -> bool {
+        self.domain_profile() == CaseDomainProfile::PureWhitebox
+    }
+
     /// Apply one verified `LedgerEntry` deterministically, validating security
     /// and integrity invariants before mutating state.
     pub fn apply(&mut self, entry: &LedgerEntry) -> Result<()> {

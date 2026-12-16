@@ -23,6 +23,6 @@ pub use events_view::{EventQuery, EventQueryPage, EventRecordView};
 pub(crate) use events_view::{extract_event_record_view, run_event_query};
 pub use lens::{
     AnchorView, BlackboardView, ScopedContextLens, normalize_target_spec_atom,
-    split_target_spec_atoms,
+    parse_repo_target_atom, split_target_spec_atoms,
 };
 pub(crate) use lens::{parse_http_url_host_port, primitive_matches_intent_target};

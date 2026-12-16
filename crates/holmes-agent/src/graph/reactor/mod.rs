@@ -106,6 +106,12 @@ pub(super) enum InflightTaskTag {
     Estate {
         dispatched_rev: u64,
     },
+    PerimeterReflex {
+        origin: String,
+    },
+    CandidateCapVerify {
+        primitive_id: String,
+    },
 }
 
 enum GraphTaskOutcome {
@@ -122,6 +128,12 @@ enum GraphTaskOutcome {
     Critic,
     EstateProjected {
         projected_rev: Option<u64>,
+    },
+    PerimeterReflex {
+        origin: String,
+    },
+    CandidateCapVerify {
+        primitive_id: String,
     },
 }
 
@@ -213,6 +225,9 @@ pub struct GraphReactor {
     last_completion_gate_credential_epoch: u64,
     last_estate_dispatched_rev: u64,
     pub(super) last_e75_synthesized_rev: u64,
+    pub(super) e74_inflight_origins: BTreeSet<String>,
+    pub(super) e74_inflight_candidates: BTreeSet<String>,
+    pub(super) e74_checked_candidates: BTreeSet<String>,
     estate_checked_rev: u64,
     estate_pending_from_rev: Option<u64>,
     estate_debounce_deadline: Option<tokio::time::Instant>,
@@ -270,11 +285,17 @@ impl GraphReactor {
         if config.enable_proxy {
             let _ = broker.ensure_proxy().await?;
         }
-        if broker.store().read_arc().is_ok_and(|st| {
-            st.targets
-                .values()
-                .any(|t| matches!(t, holmes_kernel::TargetSpec::RepoPath { .. }))
-        }) {
+        let is_pure_whitebox = broker
+            .store()
+            .read_arc()
+            .is_ok_and(|st| st.is_pure_whitebox());
+        if !is_pure_whitebox
+            && broker.store().read_arc().is_ok_and(|st| {
+                st.targets
+                    .values()
+                    .any(|t| matches!(t, holmes_kernel::TargetSpec::RepoPath { .. }))
+            })
+        {
             let _ = broker.seed_greybox_repo_candidates(
                 holmes_kernel::ActorRole::Runtime,
                 "e0-greybox-seeder",
@@ -286,10 +307,14 @@ impl GraphReactor {
                     &broker,
                     config.enable_strategist && config.ablation.tactical_priority,
                 )?;
-                ensure_origin_baseline_intents(&broker);
+                if !is_pure_whitebox {
+                    ensure_origin_baseline_intents(&broker);
+                }
             }
             Some(holmes_kernel::MissionMode::Directed) => {
-                ensure_directed_origin_baseline_intents(&broker);
+                if !is_pure_whitebox {
+                    ensure_directed_origin_baseline_intents(&broker);
+                }
             }
             Some(holmes_kernel::MissionMode::Solo) => {}
         }
@@ -531,6 +556,9 @@ impl GraphReactor {
             last_completion_gate_credential_epoch: init_cred_epoch,
             last_estate_dispatched_rev: 0,
             last_e75_synthesized_rev: 0,
+            e74_inflight_origins: BTreeSet::new(),
+            e74_inflight_candidates: BTreeSet::new(),
+            e74_checked_candidates: BTreeSet::new(),
             estate_checked_rev: init_estate_checked_rev,
             estate_pending_from_rev: None,
             estate_debounce_deadline: None,

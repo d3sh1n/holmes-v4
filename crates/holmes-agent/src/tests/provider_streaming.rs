@@ -2119,6 +2119,7 @@ async fn issue_102_slice1_kv_cache_breakpoints_frozen_tools_and_cached_token_met
         claim_kind: None,
         tier1_witness_audit: None,
         origin_auth_transport: None,
+        static_code_audit: None,
     };
     let _ = holmes_runtime::SemanticTruthJudge::judge(&judge, &pkt)
         .await

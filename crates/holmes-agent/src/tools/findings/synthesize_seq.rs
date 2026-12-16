@@ -486,6 +486,7 @@ pub(super) fn auto_synthesize_verification_from_artifacts(
                     extract_json_pointers: BTreeMap::new(),
                     expect_json_pointer_equals: Default::default(),
                     expect_json_pointer_ne_var: Default::default(),
+                    ..Default::default()
                 })
                 .collect();
             wire_sequence_dynamic_json_pointers(&resp_snapshots, &mut steps, class);

@@ -163,10 +163,12 @@ fn issue_101_slice5_embedded_estate_graph_projection_watermark_and_restart_hydra
                     envelope_verdict: None,
                     business_code: None,
                     attempt_id: None,
+                    explicit_ban_signature: false,
                 }),
                 intel_usage: None,
                 denial_kind: None,
                 attempt_id: None,
+                capability_receipts: Vec::new(),
             },
         },
     );
@@ -215,10 +217,12 @@ fn issue_101_slice5_embedded_estate_graph_projection_watermark_and_restart_hydra
                     envelope_verdict: None,
                     business_code: None,
                     attempt_id: None,
+                    explicit_ban_signature: false,
                 }),
                 intel_usage: None,
                 denial_kind: None,
                 attempt_id: None,
+                capability_receipts: Vec::new(),
             },
         },
     );
@@ -443,6 +447,7 @@ fn issue_101_slice5_embedded_estate_graph_projection_watermark_and_restart_hydra
                 outcome: VerificationOutcome::Verified,
                 summary: "Reproduced 200 OK cross-tenant order read".into(),
                 repair_hint: None,
+                assurance_level: None,
                 artifact_hashes: [wire_hash.clone()].into(),
                 verified_at_ms: now_ms + 60,
                 max_severity: None,
@@ -1242,6 +1247,7 @@ fn estate_multi_case_same_primitive_id_revocation_four_path_parity() {
                 outcome: VerificationOutcome::Verified,
                 summary: "ok".into(),
                 repair_hint: None,
+                assurance_level: None,
                 artifact_hashes: [art_a.clone()].into(),
                 verified_at_ms: now_ms + 20,
                 max_severity: None,
@@ -1438,6 +1444,7 @@ fn estate_multi_case_same_primitive_id_revocation_four_path_parity() {
                 outcome: VerificationOutcome::Verified,
                 summary: "ok".into(),
                 repair_hint: None,
+                assurance_level: None,
                 artifact_hashes: [art_b.clone()].into(),
                 verified_at_ms: now_ms + 25,
                 max_severity: None,
@@ -1915,6 +1922,7 @@ fn estate_large_case_full_reconcile_delta_only_performance() {
                 envelope_verdict: None,
                 business_code: None,
                 attempt_id: None,
+                explicit_ban_signature: false,
             });
         }
         append_test_event(
