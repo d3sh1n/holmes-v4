@@ -732,6 +732,107 @@ fn read_nofollow_text(path: &Path) -> Option<String> {
     Some(text)
 }
 
+/// Return `true` when a `name=value` pair inside a multi-cookie `Cookie:` / `Set-Cookie:` header
+/// is clearly a standard cookie attribute or non-secret UI/region/locale/telemetry preference
+/// rather than authentication material.
+///
+/// High-entropy tokens (JWTs or `>= 24`-byte multi-class values) ALWAYS return `false` so genuine
+/// secrets are never skipped regardless of cookie name.
+pub fn is_non_secret_cookie_pair(name: &str, value: &str) -> bool {
+    let k_lc = name.trim().to_ascii_lowercase();
+    if matches!(
+        k_lc.as_str(),
+        "path"
+            | "domain"
+            | "expires"
+            | "max-age"
+            | "samesite"
+            | "priority"
+            | "httponly"
+            | "secure"
+            | "partitioned"
+    ) {
+        return true;
+    }
+    let v = value.trim().trim_matches(['"', '\'']);
+    if v.is_empty() {
+        return true;
+    }
+    let looks_high_entropy = {
+        let is_jwt = v.starts_with("eyJ") && v.matches('.').count() >= 2 && v.len() >= 24;
+        let has_lower = v.bytes().any(|b| b.is_ascii_lowercase());
+        let has_upper = v.bytes().any(|b| b.is_ascii_uppercase());
+        let has_digit = v.bytes().any(|b| b.is_ascii_digit());
+        let has_sym = v
+            .bytes()
+            .any(|b| !b.is_ascii_alphanumeric() && !matches!(b, b'-' | b'_' | b'.'));
+        let classes = usize::from(has_lower)
+            + usize::from(has_upper)
+            + usize::from(has_digit)
+            + usize::from(has_sym);
+        is_jwt || (v.len() >= 24 && classes >= 2)
+    };
+    if looks_high_entropy {
+        return false;
+    }
+    let is_preference_or_telemetry_key = k_lc.starts_with("utm_")
+        || k_lc.contains("_utm")
+        || k_lc.starts_with("_ga")
+        || k_lc == "_gid"
+        || k_lc.starts_with("_gcl_")
+        || k_lc.starts_with("referrer")
+        || k_lc.starts_with("landing_")
+        || k_lc == "region"
+        || k_lc.ends_with("_region")
+        || k_lc.ends_with("_zone")
+        || k_lc == "locale"
+        || k_lc.ends_with("_locale")
+        || k_lc == "lang"
+        || k_lc == "language"
+        || k_lc.ends_with("_lang")
+        || k_lc.ends_with("_language")
+        || k_lc == "theme"
+        || k_lc.ends_with("_theme")
+        || k_lc == "timezone"
+        || k_lc.ends_with("_timezone")
+        || k_lc == "tz"
+        || k_lc == "currency"
+        || k_lc.contains("consent")
+        || k_lc.ends_with("_active_time")
+        || k_lc.ends_with("_login_method")
+        || k_lc.ends_with("loginmethod")
+        || k_lc.starts_with("sidebar")
+        || k_lc.starts_with("layout");
+    if is_preference_or_telemetry_key {
+        return true;
+    }
+    let is_auth_hint_key = [
+        "auth", "token", "sess", "sid", "secret", "pass", "pwd", "key", "jwt", "csrf", "xsrf",
+        "digest", "cred", "ticket", "oauth", "sso", "sig", "hmac", "nonce", "bearer", "cookie",
+        "user", "account", "login", "access", "refresh",
+    ]
+    .iter()
+    .any(|kw| k_lc.contains(kw));
+    if !is_auth_hint_key && v.len() < 16 {
+        let is_plain_lower_slug = v
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || matches!(b, b'-' | b'_' | b'.'))
+            && v.bytes().any(|b| b.is_ascii_lowercase());
+        let is_short_numeric = v.len() <= 13 && v.bytes().all(|b| b.is_ascii_digit());
+        let vb = v.as_bytes();
+        let is_locale_tag = vb.len() == 5
+            && vb[0].is_ascii_alphabetic()
+            && vb[1].is_ascii_alphabetic()
+            && matches!(vb[2], b'-' | b'_')
+            && vb[3].is_ascii_alphabetic()
+            && vb[4].is_ascii_alphabetic();
+        if is_plain_lower_slug || is_short_numeric || is_locale_tag {
+            return true;
+        }
+    }
+    false
+}
+
 /// Extract raw secret literals (`>= min_len` bytes, excluding masked projections) from an
 /// `auth_profiles.json` JSON value.
 pub fn extract_auth_profiles_secret_literals(val: &Value, min_len: usize) -> Vec<String> {
@@ -776,8 +877,10 @@ pub fn extract_auth_profiles_secret_literals(val: &Value, min_len: usize) -> Vec
         if trimmed.contains(';') {
             for seg in trimmed.split(';') {
                 let seg = seg.trim();
-                if let Some((_, cv)) = seg.split_once('=') {
-                    push_atom(cv);
+                if let Some((ck, cv)) = seg.split_once('=') {
+                    if !is_non_secret_cookie_pair(ck, cv) {
+                        push_atom(cv);
+                    }
                 } else {
                     push_atom(seg);
                 }

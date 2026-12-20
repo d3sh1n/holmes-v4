@@ -19,6 +19,9 @@ pub mod broker;
 pub mod browser;
 pub mod browser_bundle;
 pub mod code_graph;
+pub mod discovery;
+pub mod discovery_external;
+pub mod discovery_pipeline;
 pub mod dns;
 pub mod fuzz_runner;
 pub mod oob_daemon;
@@ -27,6 +30,7 @@ pub mod redaction;
 pub mod sandbox;
 pub mod session_bus;
 pub mod telemetry;
+pub mod toolchain;
 pub mod traffic;
 pub mod vault;
 pub mod vault_structure;
@@ -90,6 +94,26 @@ pub use code_graph::{
     MAX_CODE_GRAPH_FILES, MAX_CODE_GRAPH_OUTPUT_BYTES, SinkClass, SinkOccurrence,
     sanitize_untrusted_repo_slice,
 };
+pub use discovery::{
+    BatchDnsItem, BatchHttpProbeItem, RdapOrgInfo, SubdomainEnumResult, discovery_ct_search,
+    discovery_ct_search_with_proxy, discovery_dns_lookup, discovery_dns_lookup_batch,
+    discovery_doh_records, discovery_http_probe, discovery_http_probe_batch,
+    discovery_http_probe_with_proxy, discovery_ip_is_public, discovery_rdap_lookup,
+    discovery_rdap_lookup_with_proxy, discovery_seeds_allow_host, discovery_subdomain_enum,
+    is_reserved_test_domain, normalize_discovery_host, url_asset_host,
+};
+pub use discovery_external::{
+    ExternalIntelImportReport, ScopeSentryStatusView, ScopeSentrySyncReport, SpaHarvestSiteResult,
+    extract_js_api_endpoints_and_routes, fofa_search_assets, harvest_spa_static_endpoints,
+    hunter_search_assets, import_external_intel_into_program, parse_spa_chunk_urls,
+    scopesentry_list_projects, scopesentry_list_tasks, scopesentry_sync_into_program,
+    scopesentry_test_status,
+};
+pub use discovery_pipeline::{
+    CrossDomainLead, LocalPipelineReport, LocalPipelineRequest, approximate_root_domain,
+    detect_wildcard_dns_ips, is_shared_cdn_certificate, run_local_discovery_pipeline,
+    sync_observation_parts_into_store,
+};
 pub use dns::{
     DEFAULT_OSINT_CIRCUIT_COOLDOWN_MS, DanglingCnameHint, DnsLookupRequest, DnsLookupResponse,
     DnsNameResolution, DnsRecord, MAX_DNS_LOOKUP_NAMES, OSINT_CIRCUIT_FAILURE_THRESHOLD,
@@ -125,6 +149,19 @@ pub use session_bus::{
 pub use telemetry::{
     HttpTelemetryOutcome, detect_spa_soft_404, detect_waf_or_ratelimit, harvest_http_telemetry,
     is_anonymous_or_failed_auth_response, is_calibrated_hard_spa_soft_404,
+};
+pub use toolchain::{
+    ALL_MANAGED_DISCOVERY_TOOLS, CORE_DISCOVERY_TOOLS, DeclaredShellToolStatus,
+    EXTENDED_DISCOVERY_TOOLS, LocalToolchainStatus, ManagedToolStatus, ManagedWordlistStatus,
+    PINNED_TOOL_SPECS, PinnedToolSpec, ToolArchiveKind, ToolFingerprintKind, ToolResolutionState,
+    ToolchainDoctorCheck, ToolchainDoctorReport, ensure_local_resolvers_file,
+    ensure_wordlist_for_tier, find_pinned_tool_spec, fingerprint_gau_binary,
+    fingerprint_projectdiscovery_binary, fingerprint_tool_binary, inspect_declared_shell_tools,
+    inspect_tool_status, install_managed_tool, install_tool_from_url_with_expected_sha256,
+    local_toolchain_doctor, local_toolchain_status, resolve_managed_or_path_tool, resolvers_path,
+    runtime_configs_dir, runtime_tools_bin_dir, runtime_tools_dir, runtime_wordlists_dir,
+    sanitize_dns_wordlist, sync_managed_wordlist, sync_wordlist_from_urls, wordlist_download_urls,
+    wordlist_filename, wordlist_path,
 };
 pub use traffic::{
     DEFAULT_TRAFFIC_SEARCH_LIMIT, MAX_BODY_SEARCH_TEXT_BYTES, MAX_HAR_ENTRY_BYTES,

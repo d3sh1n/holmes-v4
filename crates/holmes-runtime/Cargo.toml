@@ -26,6 +26,7 @@ uuid = { version = "1", features = ["v4"] }
 webpki-roots = "1"
 htmd = "0.7"
 sha2 = "0.10"
+flate2 = "1"
 zip = { version = "2", default-features = false, features = ["deflate", "aes-crypto"] }
 
 [features]

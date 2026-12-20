@@ -18,7 +18,9 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::time::UNIX_EPOCH;
 
 use crate::events::LedgerEntry;
-use crate::projection::{EventRecordView, extract_event_record_view};
+use crate::projection::{
+    CaseOverview, EventRecordView, build_case_overview, extract_event_record_view,
+};
 use crate::state::CaseState;
 use crate::{Error, Result};
 
@@ -138,6 +140,7 @@ struct CachedLedger {
     line_count: usize,
     state: Arc<CaseState>,
     events: Arc<Vec<EventRecordView>>,
+    overview: Arc<OnceLock<CaseOverview>>,
     last_used: Arc<AtomicU64>,
 }
 
@@ -238,6 +241,50 @@ pub(crate) fn update_in_memory(
     );
     notify_revision_observers(&key, rev);
     Ok(state_arc)
+}
+
+/// Return a lazily memoized `CaseOverview` for the current ledger stamp, computing
+/// `build_case_overview` at most once per `(case, stamp/revision)` so `GET /api/cases`
+/// and dashboard polls remain O(1) across idle/unchanged cases.
+pub(crate) fn load_or_replay_overview(log_path: &Path, file: &mut File) -> Result<CaseOverview> {
+    let meta = file.metadata()?;
+    let stamp = FileStamp::from_metadata(&meta);
+    let key = cache_key(log_path);
+
+    let maybe_cached = {
+        let guard = cache_map().read().ok();
+        guard.and_then(|map| map.get(&key).cloned())
+    };
+    if let Some(cached) = maybe_cached
+        && cached.stamp == stamp
+    {
+        cached.last_used.store(next_tick(), Ordering::Relaxed);
+        if !cached.state.initialized {
+            return Err(Error::NotInitialized);
+        }
+        let ov = cached
+            .overview
+            .get_or_init(|| build_case_overview(&cached.state, cached.events.last().cloned()));
+        return Ok(ov.clone());
+    }
+
+    let (state, views) = load_or_replay(log_path, file)?;
+    if !state.initialized {
+        return Err(Error::NotInitialized);
+    }
+    let post_cached = {
+        let guard = cache_map().read().ok();
+        guard.and_then(|map| map.get(&key).cloned())
+    };
+    if let Some(cached) = post_cached
+        && Arc::ptr_eq(&cached.state, &state)
+    {
+        let ov = cached
+            .overview
+            .get_or_init(|| build_case_overview(&cached.state, cached.events.last().cloned()));
+        return Ok(ov.clone());
+    }
+    Ok(build_case_overview(&state, views.last().cloned()))
 }
 
 pub(crate) fn load_or_replay(
@@ -409,6 +456,7 @@ fn store_cached(
                 line_count,
                 state,
                 events,
+                overview: Arc::new(OnceLock::new()),
                 last_used: Arc::new(AtomicU64::new(next_tick())),
             },
         );

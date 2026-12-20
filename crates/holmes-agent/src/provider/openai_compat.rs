@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -22,7 +22,8 @@ use super::{
     ChatRequest, DeltaCallback, LlmMessage, LlmProvider, LlmResponse, LruCallStore,
     System1RawRequest, System1RawResponse, System1TokenLogprob, TokenUsage, ToolCall,
     ToolChoicePolicy, active_llm_session_id, select_provider_semaphore, shared_provider_semaphore,
-    shared_provider_semaphore_with_limit, shared_vip_provider_semaphore,
+    shared_provider_semaphore_with_limit, shared_system1_provider_semaphore,
+    shared_vip_provider_semaphore,
 };
 use crate::trace::estimate_tokens_conservative;
 use crate::{AgentError, Result};
@@ -113,6 +114,7 @@ pub struct OpenAiCompatibleProvider {
     client: reqwest::Client,
     semaphore: Arc<Semaphore>,
     vip_semaphore: Arc<Semaphore>,
+    system1_semaphore: Arc<Semaphore>,
     max_output_tokens: Option<u32>,
     opencode_mode: bool,
     extra_headers: BTreeMap<String, String>,
@@ -629,6 +631,74 @@ impl ResponsesStreamAccumulator {
     }
 }
 
+/// Remember `(base_url, model)` pairs whose System-1 micro-calls returned `reasoning_exhausted`
+/// (always-thinking models that consume `max_tokens <= 16` entirely in `reasoning_content`),
+/// so subsequent System-1 calls allocate a compact `256`-token thinking headroom directly
+/// without wasting a round-trip (`RSI Cycle #4`).
+const SYSTEM1_ALWAYS_THINKING_MAX_TOKENS: u32 = 256;
+
+fn system1_always_thinking_cache() -> &'static Mutex<HashSet<String>> {
+    static CACHE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn system1_model_cache_key(base_url: &str, model: &str) -> String {
+    format!(
+        "{}|{}",
+        base_url.trim_end_matches('/').to_ascii_lowercase(),
+        model.trim().to_ascii_lowercase()
+    )
+}
+
+fn is_latched_always_thinking_system1(base_url: &str, model: &str) -> bool {
+    system1_always_thinking_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&system1_model_cache_key(base_url, model))
+}
+
+fn latch_always_thinking_system1(base_url: &str, model: &str) {
+    system1_always_thinking_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(system1_model_cache_key(base_url, model));
+}
+
+fn apply_always_thinking_system1_budget(payload: &mut Value, proto: OpenAiWireProtocol) {
+    let Some(obj) = payload.as_object_mut() else {
+        return;
+    };
+    match proto {
+        OpenAiWireProtocol::ChatCompletions => {
+            if obj.contains_key("max_completion_tokens") {
+                obj.insert(
+                    "max_completion_tokens".into(),
+                    json!(SYSTEM1_ALWAYS_THINKING_MAX_TOKENS),
+                );
+            } else {
+                obj.insert(
+                    "max_tokens".into(),
+                    json!(SYSTEM1_ALWAYS_THINKING_MAX_TOKENS),
+                );
+            }
+            obj.remove("logprobs");
+            obj.remove("top_logprobs");
+        }
+        OpenAiWireProtocol::Responses => {
+            obj.insert(
+                "max_output_tokens".into(),
+                json!(SYSTEM1_ALWAYS_THINKING_MAX_TOKENS),
+            );
+        }
+        OpenAiWireProtocol::AnthropicMessages => {
+            obj.insert(
+                "max_tokens".into(),
+                json!(SYSTEM1_ALWAYS_THINKING_MAX_TOKENS),
+            );
+        }
+    }
+}
+
 impl OpenAiCompatibleProvider {
     pub fn new(name: String, base_url: String, api_key: String) -> Result<Self> {
         let norm_url = base_url.trim_end_matches('/').to_string();
@@ -636,6 +706,7 @@ impl OpenAiCompatibleProvider {
         let opencode_mode = is_opencode_endpoint(&norm_url);
         let semaphore = shared_provider_semaphore(&norm_url, &api_key);
         let vip_semaphore = shared_vip_provider_semaphore(&norm_url, &api_key);
+        let system1_semaphore = shared_system1_provider_semaphore(&norm_url, &api_key);
         Ok(Self {
             name,
             base_url: norm_url,
@@ -643,6 +714,7 @@ impl OpenAiCompatibleProvider {
             client,
             semaphore,
             vip_semaphore,
+            system1_semaphore,
             max_output_tokens: None,
             opencode_mode,
             extra_headers: BTreeMap::new(),
@@ -1239,12 +1311,22 @@ impl LlmProvider for OpenAiCompatibleProvider {
         Some(Arc::clone(&self.semaphore))
     }
 
+    fn provider_system1_semaphore(&self) -> Option<Arc<Semaphore>> {
+        Some(Arc::clone(&self.system1_semaphore))
+    }
+
     async fn complete_system1(&self, req: System1RawRequest) -> Result<System1RawResponse> {
         let (url, proto) =
             resolve_openai_wire_route(&self.base_url, &req.model, self.opencode_mode);
         let mut payload = self.build_system1_payload_for_protocol(&req, proto);
+        let mut thinking_budget_applied =
+            is_latched_always_thinking_system1(&self.base_url, &req.model);
+        if thinking_budget_applied {
+            apply_always_thinking_system1_budget(&mut payload, proto);
+        }
         let deadline = std::time::Instant::now() + Duration::from_millis(req.timeout_ms.max(100));
-        let mut stripped_optional = false;
+        let mut stripped_logprobs = false;
+        let mut stripped_thinking = false;
 
         loop {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -1274,26 +1356,30 @@ impl LlmProvider for OpenAiCompatibleProvider {
             if !status.is_success() {
                 if status == reqwest::StatusCode::BAD_REQUEST
                     && proto == OpenAiWireProtocol::ChatCompletions
-                    && !stripped_optional
                     && deadline.saturating_duration_since(std::time::Instant::now())
                         >= Duration::from_millis(80)
                     && let Some(obj) = payload.as_object_mut()
                 {
                     let lc = text.to_ascii_lowercase();
                     let mut changed = false;
-                    if lc.contains("logprob")
-                        || (!lc.contains("thinking") && obj.contains_key("logprobs"))
+                    // Strip `logprobs` first without unnecessarily stripping `thinking: disabled`
+                    // on non-English generic 400 errors; only strip `thinking` when explicitly
+                    // named OR when `logprobs` is no longer present.
+                    if !stripped_logprobs
+                        && obj.contains_key("logprobs")
+                        && (lc.contains("logprob") || !lc.contains("thinking"))
                     {
                         changed |= obj.remove("logprobs").is_some();
                         changed |= obj.remove("top_logprobs").is_some();
-                    }
-                    if lc.contains("thinking")
-                        || (!lc.contains("logprob") && obj.contains_key("thinking"))
+                        stripped_logprobs = true;
+                    } else if !stripped_thinking
+                        && obj.contains_key("thinking")
+                        && (lc.contains("thinking") || !obj.contains_key("logprobs"))
                     {
                         changed |= obj.remove("thinking").is_some();
+                        stripped_thinking = true;
                     }
                     if changed {
-                        stripped_optional = true;
                         continue;
                     }
                 }
@@ -1312,6 +1398,16 @@ impl LlmProvider for OpenAiCompatibleProvider {
                 ))
             })?;
             let parsed = Self::parse_body_for_protocol(&body, proto)?;
+            if parsed.reasoning_exhausted
+                && !thinking_budget_applied
+                && deadline.saturating_duration_since(std::time::Instant::now())
+                    >= Duration::from_millis(150)
+            {
+                latch_always_thinking_system1(&self.base_url, &req.model);
+                apply_always_thinking_system1_budget(&mut payload, proto);
+                thinking_budget_applied = true;
+                continue;
+            }
             let token_logprobs = if proto == OpenAiWireProtocol::ChatCompletions {
                 Self::parse_system1_chat_logprobs(&body)
             } else {

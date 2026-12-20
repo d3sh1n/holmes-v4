@@ -2,12 +2,14 @@
 
 mod browser;
 mod cases;
+pub(crate) mod discovery;
 mod evolution;
 mod findings_reports;
 mod missions;
 mod policy_bans;
 mod programs;
 mod settings_proxy_mcp;
+mod settings_tools;
 mod telemetry;
 mod traffic;
 mod uploads;
@@ -35,6 +37,16 @@ use self::cases::{
     bind_case_program, case_stream, create_case, delete_case, get_case, get_case_events,
     get_case_graph, list_cases,
 };
+use self::discovery::{
+    delete_program_discovery_schedule, get_program_discovery, get_program_discovery_diff,
+    get_program_discovery_export, get_program_discovery_schedules, patch_inventory_asset_metadata,
+    post_batch_inventory_decision, post_cancel_program_discovery, post_import_assets_from_cases,
+    post_import_external_intel, post_inventory_asset_decision, post_launch_discovery_scan,
+    post_manual_batch_inventory_assets, post_manual_inventory_asset, post_mark_inventory_reviewed,
+    post_run_discovery_triage, post_run_program_discovery_schedule_now,
+    post_start_program_discovery, post_sync_scopesentry_assets,
+    post_upsert_program_discovery_schedule,
+};
 use self::evolution::{
     get_evolution, get_evolution_dr_report, get_experience_telemetry, patch_evolution_operator,
     post_evolution_challenger, post_evolution_challenger_promote, post_evolution_operator,
@@ -61,6 +73,12 @@ use self::settings_proxy_mcp::{
     add_mcp, delete_mcp, delete_provider, get_global_proxy, list_mcp, list_providers,
     put_global_proxy, save_provider, test_provider, test_upstream_proxy,
 };
+use self::settings_tools::{
+    get_asset_gate, get_declared_shell_tools, get_discovery_sources, get_local_tools_status,
+    get_scopesentry_projects, get_scopesentry_status, get_scopesentry_tasks, get_tool_task,
+    post_install_local_tools, post_local_tools_doctor, post_sync_local_wordlists, put_asset_gate,
+    put_declared_shell_tools, put_discovery_sources,
+};
 use self::telemetry::get_case_trace;
 use self::traffic::{
     get_artifact, get_case_endpoints, get_case_risk_coverage, get_case_traffic,
@@ -84,6 +102,82 @@ pub fn router(state: AppState) -> Router {
             get(get_program).patch(patch_program).delete(delete_program),
         )
         .route("/programs/{program_id}/targets", post(post_program_targets))
+        .route(
+            "/programs/{program_id}/discovery",
+            get(get_program_discovery),
+        )
+        .route(
+            "/programs/{program_id}/discovery/export",
+            get(get_program_discovery_export),
+        )
+        .route(
+            "/programs/{program_id}/discovery/start",
+            post(post_start_program_discovery),
+        )
+        .route(
+            "/programs/{program_id}/discovery/launch-scan",
+            post(post_launch_discovery_scan),
+        )
+        .route(
+            "/programs/{program_id}/discovery/triage",
+            post(post_run_discovery_triage),
+        )
+        .route(
+            "/programs/{program_id}/discovery/runs/{run_id}/cancel",
+            post(post_cancel_program_discovery),
+        )
+        .route(
+            "/programs/{program_id}/discovery/diff",
+            get(get_program_discovery_diff),
+        )
+        .route(
+            "/programs/{program_id}/discovery/schedules",
+            get(get_program_discovery_schedules).post(post_upsert_program_discovery_schedule),
+        )
+        .route(
+            "/programs/{program_id}/discovery/schedules/{schedule_id}",
+            delete(delete_program_discovery_schedule),
+        )
+        .route(
+            "/programs/{program_id}/discovery/schedules/{schedule_id}/run-now",
+            post(post_run_program_discovery_schedule_now),
+        )
+        .route(
+            "/programs/{program_id}/discovery/sync/scopesentry",
+            post(post_sync_scopesentry_assets),
+        )
+        .route(
+            "/programs/{program_id}/discovery/import/intel",
+            post(post_import_external_intel),
+        )
+        .route(
+            "/programs/{program_id}/discovery/import/from-cases",
+            post(post_import_assets_from_cases),
+        )
+        .route(
+            "/programs/{program_id}/inventory/manual",
+            post(post_manual_inventory_asset),
+        )
+        .route(
+            "/programs/{program_id}/inventory/manual-batch",
+            post(post_manual_batch_inventory_assets),
+        )
+        .route(
+            "/programs/{program_id}/inventory/batch-decision",
+            post(post_batch_inventory_decision),
+        )
+        .route(
+            "/programs/{program_id}/inventory/mark-reviewed",
+            post(post_mark_inventory_reviewed),
+        )
+        .route(
+            "/programs/{program_id}/inventory/{asset_id}",
+            patch(patch_inventory_asset_metadata),
+        )
+        .route(
+            "/programs/{program_id}/inventory/{asset_id}/decision",
+            post(post_inventory_asset_decision),
+        )
         .route(
             "/programs/{program_id}/assets/{asset_id}/decision",
             post(decide_program_asset),
@@ -197,6 +291,44 @@ pub fn router(state: AppState) -> Router {
         .route("/settings/proxy/test", post(test_upstream_proxy))
         .route("/settings/mcp", get(list_mcp).post(add_mcp))
         .route("/settings/mcp/{server_name}", delete(delete_mcp))
+        .route("/settings/tools/local", get(get_local_tools_status))
+        .route(
+            "/settings/tools/local/install",
+            post(post_install_local_tools),
+        )
+        .route(
+            "/settings/tools/local/wordlists/sync",
+            post(post_sync_local_wordlists),
+        )
+        .route(
+            "/settings/tools/local/doctor",
+            post(post_local_tools_doctor),
+        )
+        .route("/settings/tools/tasks/{task_id}", get(get_tool_task))
+        .route(
+            "/settings/tools/declared",
+            get(get_declared_shell_tools).put(put_declared_shell_tools),
+        )
+        .route(
+            "/settings/asset-gate",
+            get(get_asset_gate).put(put_asset_gate),
+        )
+        .route(
+            "/settings/discovery-sources",
+            get(get_discovery_sources).put(put_discovery_sources),
+        )
+        .route(
+            "/settings/discovery-sources/scopesentry/status",
+            get(get_scopesentry_status),
+        )
+        .route(
+            "/settings/discovery-sources/scopesentry/projects",
+            get(get_scopesentry_projects),
+        )
+        .route(
+            "/settings/discovery-sources/scopesentry/tasks",
+            get(get_scopesentry_tasks),
+        )
         .route("/evolution", get(get_evolution))
         .route(
             "/evolution/experience-telemetry",

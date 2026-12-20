@@ -42,10 +42,10 @@ use crate::trace::UsageTracker;
 
 /// Bounded wait time when acquiring 1 permit from `provider_regular_semaphore`.
 const SEMAPHORE_ACQUIRE_TIMEOUT_MS: u64 = 150;
-/// Per-probe HTTP timeout budget (`800ms`).
-const SINGLE_PROBE_TIMEOUT_MS: u64 = 800;
-/// Total wall-clock budget across Tier-B dual-permutation probes (`1,500ms`).
-const DUAL_PROBE_WALL_BUDGET_MS: u64 = 1500;
+/// Per-probe HTTP timeout budget (`4,500ms` so real cloud HTTPS gateways + TTFT complete reliably).
+const SINGLE_PROBE_TIMEOUT_MS: u64 = 4500;
+/// Total wall-clock budget across Tier-B dual-permutation probes (`8,000ms`).
+const DUAL_PROBE_WALL_BUDGET_MS: u64 = 8000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -238,6 +238,7 @@ pub struct HolmesSystem1Engine {
     model_version: String,
     provider: Arc<dyn LlmProvider>,
     usage: Arc<UsageTracker>,
+    trace_broker: Option<holmes_runtime::RuntimeBroker>,
     temperature_tau: f64,
     cache: Mutex<System1LruCache<ScopedCacheKey, CachedDecisionValue>>,
     budget: System1CaseBudget,
@@ -260,6 +261,7 @@ impl HolmesSystem1Engine {
             model_version: model.into(),
             provider,
             usage,
+            trace_broker: None,
             temperature_tau: 1.0,
             cache: Mutex::new(System1LruCache::new_default()),
             budget: System1CaseBudget::new(),
@@ -273,6 +275,11 @@ impl HolmesSystem1Engine {
         if tau.is_finite() && tau > 0.0 {
             self.temperature_tau = tau;
         }
+        self
+    }
+
+    pub fn with_trace_broker(mut self, broker: holmes_runtime::RuntimeBroker) -> Self {
+        self.trace_broker = Some(broker);
         self
     }
 
@@ -365,7 +372,7 @@ impl HolmesSystem1Engine {
     async fn acquire_regular_permit(
         &self,
     ) -> std::result::Result<Option<OwnedSemaphorePermit>, ()> {
-        let Some(sem) = self.provider.provider_regular_semaphore() else {
+        let Some(sem) = self.provider.provider_system1_semaphore() else {
             return Ok(None);
         };
         let wait = Duration::from_millis(SEMAPHORE_ACQUIRE_TIMEOUT_MS);
@@ -391,15 +398,52 @@ impl HolmesSystem1Engine {
         }
     }
 
+    fn emit_system1_error_trace(
+        &self,
+        is_high_stakes: bool,
+        model: &str,
+        latency_ms: u64,
+        prompt_chars: usize,
+        error_msg: &str,
+    ) {
+        if let Some(ref broker) = self.trace_broker {
+            let preview: String = error_msg.chars().take(240).collect();
+            crate::trace::append_case_trace(
+                broker,
+                &serde_json::json!({
+                    "ts_ms": holmes_kernel::unix_millis(),
+                    "kind": "llm_call",
+                    "actor": "system1",
+                    "actor_id": "system1-1",
+                    "phase": if is_high_stakes { "high_stakes" } else { "general" },
+                    "model": model,
+                    "turn": 1,
+                    "latency_ms": latency_ms,
+                    "prompt_chars": prompt_chars,
+                    "compacted": false,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "cached_input_tokens": 0,
+                    "cache_write_input_tokens": 0,
+                    "tool_calls": 0,
+                    "error": preview,
+                }),
+            );
+        }
+    }
+
     async fn dispatch_raw_call(
         &self,
         request: System1RawRequest,
         is_high_stakes: bool,
     ) -> crate::Result<System1RawResponse> {
+        let started = Instant::now();
+        let model_label = request.model.clone();
+        let prompt_chars = request.system.len().saturating_add(request.prompt.len());
         let provider = Arc::clone(&self.provider);
         let session_id = format!("{}:system1", self.case_id);
         let wall_cap = Duration::from_millis(request.timeout_ms.max(50));
-        let res = without_vip_llm_priority(with_llm_session_id(session_id, async move {
+        let res = match without_vip_llm_priority(with_llm_session_id(session_id, async move {
             tokio::time::timeout(wall_cap, provider.complete_system1(request))
                 .await
                 .map_err(|_| {
@@ -409,10 +453,49 @@ impl HolmesSystem1Engine {
                     ))
                 })?
         }))
-        .await?;
+        .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                self.emit_system1_error_trace(
+                    is_high_stakes,
+                    &model_label,
+                    started.elapsed().as_millis() as u64,
+                    prompt_chars,
+                    &err.to_string(),
+                );
+                return Err(err);
+            }
+        };
 
         self.usage.record_system1(&res.usage, is_high_stakes);
         self.health.record_sample(&self.provider_id, false);
+        if let Some(ref broker) = self.trace_broker {
+            let text_preview: String = res.text.chars().take(16).collect();
+            crate::trace::append_case_trace(
+                broker,
+                &serde_json::json!({
+                    "ts_ms": holmes_kernel::unix_millis(),
+                    "kind": "llm_call",
+                    "actor": "system1",
+                    "actor_id": "system1-1",
+                    "phase": if is_high_stakes { "high_stakes" } else { "general" },
+                    "model": model_label,
+                    "turn": 1,
+                    "latency_ms": started.elapsed().as_millis() as u64,
+                    "prompt_chars": prompt_chars,
+                    "compacted": false,
+                    "input_tokens": res.usage.input_tokens,
+                    "output_tokens": res.usage.output_tokens,
+                    "cached_input_tokens": res.usage.cached_input_tokens,
+                    "cache_write_input_tokens": res.usage.cache_write_input_tokens,
+                    "tool_calls": 0,
+                    "has_logprobs": res.token_logprobs.is_some(),
+                    "text_preview": text_preview,
+                    "error": serde_json::Value::Null,
+                }),
+            );
+        }
         Ok(res)
     }
 
@@ -446,6 +529,13 @@ impl HolmesSystem1Engine {
         // Hold 1 regular semaphore permit (`150ms` bounded wait) across Probe 1 (+ Probe 2).
         let Ok(_permit) = self.acquire_regular_permit().await else {
             self.record_timeout_or_fallback();
+            self.emit_system1_error_trace(
+                true,
+                &self.model_version,
+                SEMAPHORE_ACQUIRE_TIMEOUT_MS,
+                0,
+                "system1 semaphore busy (150ms acquire timeout)",
+            );
             return HighStakesBinaryOutcome::TransientFailure;
         };
         if !self.budget.try_reserve_calls(true, 1) {
@@ -789,6 +879,13 @@ impl HolmesSystem1Engine {
 
         let Ok(_permit) = self.acquire_regular_permit().await else {
             self.record_timeout_or_fallback();
+            self.emit_system1_error_trace(
+                false,
+                &self.model_version,
+                SEMAPHORE_ACQUIRE_TIMEOUT_MS,
+                0,
+                "system1 semaphore busy (150ms acquire timeout)",
+            );
             return None;
         };
         if !self.budget.try_reserve_calls(false, 1) {

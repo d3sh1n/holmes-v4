@@ -868,22 +868,39 @@ fn ensure_epoch_surface_recon_intents_inner(
                     matching_roles.push(role_name.trim().to_string());
                 }
             }
-            let preferred_role = matching_roles
-                .last()
-                .cloned()
-                .unwrap_or_else(|| "default".to_string());
-            let roles_display = if matching_roles.is_empty() {
-                "active vault / session primitive".to_string()
-            } else {
-                matching_roles.join(", ")
-            };
+            let has_origin_auth_primitive = state.primitives.values().any(|p| {
+                !p.invalidated
+                    && holmes_kernel::capability_matches(&p.kind, "auth_session")
+                    && (p.target.trim() == "*"
+                        || holmes_kernel::extract_target_web_origins(&p.target)
+                            .iter()
+                            .any(|po| po.eq_ignore_ascii_case(&norm_orig)))
+            });
+            if matching_roles.is_empty() && !has_origin_auth_primitive {
+                // Skip origins that received zero applicable Vault roles or auth_session primitives in this epoch.
+                continue;
+            }
+            let (roles_display, auth_arg_snippet, primary_role_note) =
+                if let Some(pref) = matching_roles.last().cloned() {
+                    (
+                        matching_roles.join(", "),
+                        format!(", auth_profile=\"{pref}\""),
+                        format!("; primary role: `{pref}`"),
+                    )
+                } else {
+                    (
+                        "active session primitive".to_string(),
+                        String::new(),
+                        String::new(),
+                    )
+                };
 
             let title = format!(
                 "Epoch-{epoch} authenticated surface & JS architecture modeling for {norm_orig}"
             );
             let desc = format!(
-                "[Known Facts] Credential epoch advanced to `{epoch}` on `{norm_orig}` (available vault roles: `{roles_display}`; primary role: `{preferred_role}`). Prior epochs had `< 3` substantive business handlers reached. | \
-                 [Single Mandate] Map the authenticated application architecture BEFORE speculative exploitation: (1) run `web_surface_probe(origin=\"{norm_orig}\", auth_profile=\"{preferred_role}\", max_scripts=8, max_dynamic_chunks=14, check_cors=true)`; (2) if the page uses lazy/dynamic DOM components or static extraction yields `< 5` concrete business routes, open the authenticated landing page via `browser_launch(start_url=\"{norm_orig}/\", auth_profile=\"{preferred_role}\", wait_ms=5000)` -> `browser_sitemap` -> `browser_close` so live XHRs and loaded component JS automatically ingest into the endpoint ledger; (3) read the core DataLayer/API-wrapper & top business JS modules to model real URL assembly, CSRF/signing headers, and domain entities via `upsert_product_model` (citing non-AuthWall 2xx/JS/DOM `artifact_hashes`). | \
+                "[Known Facts] Credential epoch advanced to `{epoch}` on `{norm_orig}` (available vault roles: `{roles_display}`{primary_role_note}). Prior epochs had `< 3` substantive business handlers reached. | \
+                 [Single Mandate] Map the authenticated application architecture BEFORE speculative exploitation: (1) run `web_surface_probe(origin=\"{norm_orig}\"{auth_arg_snippet}, max_scripts=8, max_dynamic_chunks=14, check_cors=true)`; (2) if the page uses lazy/dynamic DOM components or static extraction yields `< 5` concrete business routes, open the authenticated landing page via `browser_launch(start_url=\"{norm_orig}/\"{auth_arg_snippet}, wait_ms=5000)` -> `browser_sitemap` -> `browser_close` so live XHRs and loaded component JS automatically ingest into the endpoint ledger; (3) read the core DataLayer/API-wrapper & top business JS modules to model real URL assembly, CSRF/signing headers, and domain entities via `upsert_product_model` (citing non-AuthWall 2xx/JS/DOM `artifact_hashes`). | \
                  [Scope] Authenticated surface & frontend JS contract modeling on `{norm_orig}`. | \
                  [Deliverable] Grounded `upsert_product_model` and `complete_intent(disposition=\"recon_mapped\", summary=\"...\", recon_contracts=[...], takeaways=[...])`."
             );

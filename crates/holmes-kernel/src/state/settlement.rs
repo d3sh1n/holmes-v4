@@ -292,6 +292,13 @@ impl CaseState {
         if let Some(obs) = self.obs_by_artifact.get(trimmed) {
             return Some(obs.clone());
         }
+        // `apply.rs` indexes every `ExecutionRecorded` observation (and all its `artifact_hashes`)
+        // plus every `EndpointsObserved` entry into `obs_by_artifact`. Skipping the O(E) fallback
+        // scan on initialized ledgers prevents O(surfaces * intents * hashes * executions) stalls
+        // inside `completion_audit()` / `evaluate_surface_coverage_level()` on large cases.
+        if self.initialized {
+            return None;
+        }
         for rec in self.executions.values().rev() {
             if let Some(ref obs) = rec.endpoint
                 && (obs.artifact_hash.as_deref() == Some(trimmed)
@@ -467,23 +474,26 @@ impl CaseState {
                 .iter()
                 .any(|obs| self.is_obs_strict_physical_business_success(obs));
         }
-        // Snapshot fallback when transient `method_wire_index` was not populated:
-        for rec in self.executions.values() {
-            if let Some(ref obs) = rec.endpoint {
-                let rec_orig = normalize_web_origin_url(&obs.origin)
-                    .unwrap_or_else(|| obs.origin.trim().to_string());
-                if rec_orig == norm_origin
-                    && obs.path_template == path_template
-                    && obs.method.eq_ignore_ascii_case(&m_up)
-                {
-                    if self.is_obs_strict_physical_business_success(obs) {
-                        return true;
-                    }
-                    if obs.on_wire
-                        && self.effective_obs_envelope_verdict_strict_physical(obs)
-                            == EnvelopeVerdict::BusinessDenied
+        // Snapshot fallback when transient `method_wire_index` was not populated on hand-built
+        // uninitialized structs; initialized ledgers always index every `on_wire` observation.
+        if !self.initialized {
+            for rec in self.executions.values() {
+                if let Some(ref obs) = rec.endpoint {
+                    let rec_orig = normalize_web_origin_url(&obs.origin)
+                        .unwrap_or_else(|| obs.origin.trim().to_string());
+                    if rec_orig == norm_origin
+                        && obs.path_template == path_template
+                        && obs.method.eq_ignore_ascii_case(&m_up)
                     {
-                        return false;
+                        if self.is_obs_strict_physical_business_success(obs) {
+                            return true;
+                        }
+                        if obs.on_wire
+                            && self.effective_obs_envelope_verdict_strict_physical(obs)
+                                == EnvelopeVerdict::BusinessDenied
+                        {
+                            return false;
+                        }
                     }
                 }
             }
@@ -1318,14 +1328,18 @@ impl CaseState {
                             && !p.invalidated
                             && normalize_web_origin_url(&p.target).as_deref()
                                 == Some(orig.as_str())
-                            && self.capability_contracts.get(&p.id).is_some_and(|cc| {
-                                cc.verified
-                                    && matches!(
-                                        cc.family,
-                                        crate::capability::CapabilityFamily::ClientIdentityOrFilterBypass
-                                            | crate::capability::CapabilityFamily::PathNormalizationBypass
-                                    )
-                            })
+                            && (p.kind.eq_ignore_ascii_case("auth_session")
+                                || p.kind.eq_ignore_ascii_case("admin_privilege")
+                                || self.capability_contracts.get(&p.id).is_some_and(|cc| {
+                                    cc.verified
+                                        && matches!(
+                                            cc.family,
+                                            crate::capability::CapabilityFamily::ClientIdentityOrFilterBypass
+                                                | crate::capability::CapabilityFamily::PathNormalizationBypass
+                                                | crate::capability::CapabilityFamily::AuthSession
+                                                | crate::capability::CapabilityFamily::AdminPrivilege
+                                        )
+                                }))
                     })
                     .map(|p| p.recorded_at_revision)
                     .max()

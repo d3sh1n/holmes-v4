@@ -183,11 +183,11 @@ impl TokenEscalationPolicy {
 
     pub const fn spec_repair() -> Self {
         Self {
-            initial_max_tokens: 2_500,
-            escalated_max_tokens: 4_096,
+            initial_max_tokens: 8_192,
+            escalated_max_tokens: 16_384,
             max_empty_retries: 1,
             retry_prompt: EmptyRetryPrompt::Static(
-                "[SPEC-REPAIR RETRY] Keep internal reasoning under 120 words and immediately call `curate_findings` patching ONLY `finding_id` and `verification`.",
+                "[SPEC-REPAIR RETRY] Keep internal reasoning under 120 words and immediately call `curate_findings` patching `finding_id` plus `verification`, downward `severity_candidate`, narrowed `claim`, or `archive_reason`.",
             ),
         }
     }

@@ -80,6 +80,69 @@ fn extract_concrete_target_from_surface_key(
         .or_else(|| state.targets.keys().next().cloned())
 }
 
+pub(crate) fn sanitize_intent_risk_area(raw: Option<&str>, fallback: &str) -> String {
+    let valid_slug = |s: &str| -> bool {
+        !s.is_empty()
+            && s.len() <= 96
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.'))
+    };
+    if let Some(r) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(norm) = holmes_kernel::normalize_risk_area(r) {
+            return norm.to_string();
+        }
+        if valid_slug(r) {
+            return r.to_string();
+        }
+        let lc = r.to_ascii_lowercase();
+        for (needles, canonical) in [
+            (&["idor", "bola", "bac", "access_control"][..], "idor_bac"),
+            (&["authn", "auth", "session", "login", "jwt", "token"][..], "authn_session"),
+            (&["sqli", "sql"][..], "sqli"),
+            (&["xss"][..], "xss"),
+            (&["ssrf"][..], "ssrf"),
+            (&["cmdi", "rce", "command"][..], "cmdi"),
+            (&["traversal", "lfi", "path"][..], "path_traversal"),
+            (&["mass_assign", "privilege"][..], "mass_assignment"),
+            (&["upload"][..], "file_upload"),
+            (&["cors"][..], "cors_misconfig"),
+            (&["oracle", "leak", "stack", "disclosure", "expose"][..], "info_leak"),
+            (&["crypto", "cipher", "signature"][..], "crypto_protocol"),
+            (&["logic", "race", "workflow"][..], "business_logic"),
+        ] {
+            if needles.iter().any(|n| lc.contains(n)) {
+                return canonical.to_string();
+            }
+        }
+        let mut slug = String::with_capacity(r.len().min(64));
+        let mut prev_sep = true;
+        for ch in r.chars() {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | ':' | '.') {
+                slug.push(ch.to_ascii_lowercase());
+                prev_sep = false;
+            } else if !prev_sep {
+                slug.push('_');
+                prev_sep = true;
+            }
+            if slug.len() >= 64 {
+                break;
+            }
+        }
+        let trimmed = slug.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        if valid_slug(trimmed) {
+            return trimmed.to_string();
+        }
+    }
+    if let Some(norm_fb) = holmes_kernel::normalize_risk_area(fallback) {
+        return norm_fb.to_string();
+    }
+    let fb_trim = fallback.trim();
+    if valid_slug(fb_trim) {
+        return fb_trim.to_string();
+    }
+    "business_logic".to_string()
+}
+
 pub(crate) fn infer_lead_risk_area(lead: &holmes_kernel::AnomalyLead) -> &'static str {
     use holmes_kernel::AnomalyLeadKind;
     if let Some(ra) = lead
@@ -269,7 +332,7 @@ pub fn plan_post_worker_anomaly_triage(
                 priority: prio,
                 status: IntentStatus::Open,
                 escalation_tier: esc_tier,
-                risk_area: Some(oracle_cls.risk_area.into()),
+                risk_area: Some(sanitize_intent_risk_area(None, oracle_cls.risk_area)),
                 tactical_phase: tac_phase,
                 surface_profile: holmes_kernel::SurfaceProfile::HttpCore,
                 evidence_artifact_hashes: ev_hashes,
@@ -527,11 +590,8 @@ pub fn plan_post_worker_anomaly_triage(
                 } else {
                     (152, 2, holmes_kernel::TacticalPhase::Phase2CoreImpact)
                 };
-                let risk_area = lead
-                    .risk_area
-                    .clone()
-                    .filter(|r| !r.trim().is_empty())
-                    .unwrap_or_else(|| oracle_cls.risk_area.to_string());
+                let risk_area =
+                    sanitize_intent_risk_area(lead.risk_area.as_deref(), oracle_cls.risk_area);
                 plan.intents_to_upsert.push(Intent {
                     id: verify_id.clone(),
                     title: clip_utf8_bytes(
@@ -778,7 +838,10 @@ pub fn plan_post_worker_anomaly_triage(
             priority: if is_cap_unlock { 215 } else { 155 },
             status: IntentStatus::Open,
             escalation_tier: 2,
-            risk_area: Some(infer_lead_risk_area(primary).into()),
+            risk_area: Some(sanitize_intent_risk_area(
+                primary.risk_area.as_deref(),
+                infer_lead_risk_area(primary),
+            )),
             tactical_phase: if is_cap_unlock {
                 holmes_kernel::TacticalPhase::Phase1ReconAndKeyUnlock
             } else {
@@ -800,6 +863,51 @@ pub fn plan_post_worker_anomaly_triage(
             plan.resolved_leads.push(l);
         }
     }
+
+    // Final invariant pass:
+    // 1. Validate all synthesized intents (and skip out-of-focus auto-intents so they don't strand
+    //    unclaimable items or fail `Intent::validate()` in `apply_triage_plan`).
+    // 2. Collapse multiple mutations of the same `lead.id` in `plan.resolved_leads` down to the
+    //    single final state, and drop no-op lead writes that match `state.anomaly_leads`.
+    let mut dropped_intent_ids: BTreeSet<String> = BTreeSet::new();
+    plan.intents_to_upsert.retain(|intent| {
+        let out_of_focus = state.is_intent_out_of_focus(intent);
+        let valid = intent.validate().is_ok();
+        if out_of_focus || !valid {
+            dropped_intent_ids.insert(intent.id.clone());
+            false
+        } else {
+            true
+        }
+    });
+
+    let mut deduped_leads: Vec<holmes_kernel::AnomalyLead> =
+        Vec::with_capacity(plan.resolved_leads.len());
+    let mut lead_pos: BTreeMap<String, usize> = BTreeMap::new();
+    for mut lead in plan.resolved_leads {
+        if lead
+            .spawned_intent_id
+            .as_ref()
+            .is_some_and(|sid| dropped_intent_ids.contains(sid))
+        {
+            lead.spawned_intent_id = None;
+            lead.resolved = true;
+        }
+        if let Some(&idx) = lead_pos.get(&lead.id) {
+            deduped_leads[idx] = lead;
+        } else {
+            lead_pos.insert(lead.id.clone(), deduped_leads.len());
+            deduped_leads.push(lead);
+        }
+    }
+    plan.resolved_leads = deduped_leads
+        .into_iter()
+        .filter(|lead| {
+            state.anomaly_leads.get(&lead.id).is_none_or(|cur| {
+                cur.resolved != lead.resolved || cur.spawned_intent_id != lead.spawned_intent_id
+            })
+        })
+        .collect();
 
     plan
 }

@@ -182,11 +182,14 @@ impl GuardBuilder {
         let mut owned: Vec<String> = Vec::new();
         if trimmed.contains(';') {
             // Cookie / Set-Cookie header carrying several `name=value` attributes.
+            // Never register cookie names (public identifiers) or non-secret preference/region/
+            // telemetry cookie values as secret literals — only genuine credential values.
             for part in trimmed.split(';') {
                 let part = part.trim();
                 if let Some((k, v)) = part.split_once('=') {
-                    add_tok(&mut owned, k);
-                    add_tok(&mut owned, v);
+                    if !holmes_kernel::is_non_secret_cookie_pair(k, v) {
+                        add_tok(&mut owned, v);
+                    }
                 } else {
                     add_tok(&mut owned, part);
                 }
@@ -204,10 +207,12 @@ impl GuardBuilder {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
         {
-            // Single `name=value` pair (e.g. `sessionid=dXNlcjpzZWNyZXQ=`) as well as raw token.
-            add_tok(&mut owned, k);
-            add_tok(&mut owned, v);
-            add_tok(&mut owned, trimmed);
+            // Single `name=value` pair (e.g. `sessionid=dXNlcjpzZWNyZXQ=`): protect the secret
+            // value and full pair, never the bare cookie/parameter name `k`.
+            if !holmes_kernel::is_non_secret_cookie_pair(k, v) {
+                add_tok(&mut owned, v);
+                add_tok(&mut owned, trimmed);
+            }
         } else {
             add_tok(&mut owned, trimmed);
         }

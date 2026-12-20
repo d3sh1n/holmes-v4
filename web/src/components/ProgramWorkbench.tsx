@@ -33,6 +33,7 @@ import {
   Switch,
 } from "./Icons";
 import { WebIntelPolicyEditor } from "./WebIntelPolicyEditor";
+import { ProgramDiscoveryPanel } from "./ProgramDiscoveryPanel";
 
 function severityDotClass(sev?: string): string {
   const s = (sev || "").toLowerCase();
@@ -110,12 +111,14 @@ function parseAuthProfilesSafe(raw?: string | null): AuthProfileEntry[] {
   return [];
 }
 
-export type ProgramTab = "cases" | "scope" | "cognition" | "vault";
+export type ProgramTab = "cases" | "scope" | "cognition" | "vault" | "discovery";
 
 export function ProgramWorkbench({
   programId,
   lang,
   initialTab,
+  initialDiscoveryHint,
+  onClearDiscoveryHint,
   activeMissions,
   onTabChange,
   onOpenCase,
@@ -126,6 +129,8 @@ export function ProgramWorkbench({
   programId: string;
   lang: Lang;
   initialTab?: ProgramTab;
+  initialDiscoveryHint?: string | null;
+  onClearDiscoveryHint?: () => void;
   activeMissions: Set<string>;
   onTabChange?: (tab: ProgramTab) => void;
   onOpenCase: (caseId: string, tab?: "exec" | "findings", findingId?: string) => void;
@@ -764,6 +769,7 @@ export function ProgramWorkbench({
               String(overview.product_models_count + overview.primitives_count + findings.length),
             ],
             ["vault", t(lang, "progTabVault"), String(authProfiles.length)],
+            ["discovery", lang === "zh" ? "资产发现" : "Discovery", "OSINT"],
           ] as Array<[ProgramTab, string, string]>
         ).map(([id, label, count]) => (
           <button
@@ -848,7 +854,18 @@ export function ProgramWorkbench({
                   <IconPlus size={14} />
                   <span>{t(lang, "spawnCaseUnderProgram")}</span>
                 </span>
-                <span className="badge">{t(lang, "sharedCognitionTitle").split("（")[0]}</span>
+                <span className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn-ghost-xs"
+                    onClick={() => selectTab("discovery")}
+                  >
+                    {lang === "zh"
+                      ? "从资产发现台账挑选目标并移交 API 端点 →"
+                      : "Pick targets & hand off APIs from Discovery →"}
+                  </button>
+                  <span className="badge">{t(lang, "sharedCognitionTitle").split("（")[0]}</span>
+                </span>
               </h3>
               <form onSubmit={handleSpawnCase}>
                 <div className="form-field">
@@ -1246,7 +1263,22 @@ export function ProgramWorkbench({
           </>
         )}
 
-        {/* TAB 2: UNIFIED ASSET SCOPE & OSINT DISCOVERED ASSETS */}
+        {/* TAB 2: ASSET DISCOVERY INVENTORY & OSINT AGENT */}
+        {tab === "discovery" && (
+          <ProgramDiscoveryPanel
+            programId={programId}
+            lang={lang}
+            programTargets={snap.program.targets}
+            initialNotice={initialDiscoveryHint}
+            onClearInitialNotice={onClearDiscoveryHint}
+            onOpenCase={onOpenCase}
+            onProgramMutated={async () => {
+              await refresh();
+              await onProgramMutated();
+            }}
+          />
+        )}
+
         {tab === "scope" && (
           <>
             <div className="panel">

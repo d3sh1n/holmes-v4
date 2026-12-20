@@ -1185,3 +1185,598 @@ export interface BrowserInteractResponse {
   result?: Record<string, unknown>;
   screenshot?: BrowserScreenshotPayload | null;
 }
+
+// ---------------------------------------------------------------------------
+// Asset Discovery subsystem (Program-level inventory + Discovery Agent runs)
+// ---------------------------------------------------------------------------
+
+export interface DiscoverySource {
+  source: string;
+  detail?: string;
+  url?: string | null;
+}
+
+export interface DiscoveryAttributionEvidence {
+  kind: string;
+  summary: string;
+  source_url?: string | null;
+  artifact_hashes?: string[];
+}
+
+export interface DiscoveryDnsFacts {
+  ips?: string[];
+  cname?: string | null;
+  txt?: string[];
+  ns?: string[];
+  mx?: string[];
+}
+
+export interface DiscoveryLivenessFacts {
+  probed?: boolean;
+  alive?: boolean;
+  status?: number | null;
+  title?: string | null;
+  url?: string | null;
+  server?: string | null;
+  redirect_location?: string | null;
+  checked_at_ms?: number;
+}
+
+export type AssetLifecycleState =
+  | "discovered"
+  | "verifying"
+  | "verified"
+  | "approved"
+  | "rejected"
+  | "archived";
+
+export type WordlistTier = "off" | "quick" | "standard" | "deep";
+export type DiscoveryRunProfile = "full" | "incremental" | "reprobe_existing";
+export type DiscoveryAiMode = "ai_on_delta" | "always_ai" | "pipeline_only";
+export type OverlapPolicy = "skip_if_running" | "queue_next" | "cancel_previous";
+export type ReviewFlag =
+  | "new_in_latest_run"
+  | "changed_since_review"
+  | "stale_offline"
+  | "reviewed";
+
+export interface AssetReviewEvent {
+  timestamp_ms: number;
+  actor: string;
+  action: string;
+  from_lifecycle: AssetLifecycleState;
+  to_lifecycle: AssetLifecycleState;
+  run_id?: string | null;
+  reason?: string | null;
+  evidence_count: number;
+}
+
+export interface PipelineStageStatus {
+  stage: string;
+  tool: string;
+  status: string;
+  count: number;
+  detail?: string;
+  updated_at_ms: number;
+}
+
+export interface DiscoveryRunDiff {
+  run_id: string;
+  baseline_run_id?: string | null;
+  computed_at_ms: number;
+  new_asset_ids?: string[];
+  newly_alive_ids?: string[];
+  changed_asset_ids?: string[];
+  went_offline_ids?: string[];
+  promoted_verified_ids?: string[];
+  new_count?: number;
+  newly_alive_count?: number;
+  changed_count?: number;
+  went_offline_count?: number;
+  promoted_verified_count?: number;
+  total_after: number;
+  high_signal_changes: number;
+}
+
+export interface DiscoverySchedule {
+  id: string;
+  program_id: string;
+  name: string;
+  enabled: boolean;
+  cron_expr: string;
+  run_profile: DiscoveryRunProfile;
+  wordlist_tier: WordlistTier;
+  ai_mode: DiscoveryAiMode;
+  enable_alterx: boolean;
+  enable_tlsx: boolean;
+  enable_port_scan: boolean;
+  enable_katana: boolean;
+  enable_gau: boolean;
+  enable_spa_js_harvest: boolean;
+  enable_external_intel: boolean;
+  seed_target_keys?: string[];
+  overlap_policy: OverlapPolicy;
+  max_consecutive_failures: number;
+  last_run_id?: string | null;
+  last_triggered_ms?: number | null;
+  next_run_ms?: number | null;
+  consecutive_failures: number;
+  last_error?: string | null;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface InventoryPage {
+  total_filtered: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+  items: AssetRecord[];
+}
+
+export interface AssetRecord {
+  id: string;
+  program_id: string;
+  kind: "domain" | "subdomain" | "ip" | "url";
+  value: string;
+  root_domain?: string | null;
+  parent_asset_id?: string | null;
+  lifecycle: AssetLifecycleState;
+  confidence: "low" | "medium" | "high";
+  sources: DiscoverySource[];
+  attribution: DiscoveryAttributionEvidence[];
+  dns?: DiscoveryDnsFacts;
+  liveness?: DiscoveryLivenessFacts;
+  tech?: string[];
+  waf_or_cdn?: string | null;
+  tls_org?: string | null;
+  tls_sans?: string[];
+  open_ports?: number[];
+  favicon_mmh3?: string | null;
+  discovered_endpoints?: string[];
+  consecutive_offline_runs?: number;
+  review_flag?: ReviewFlag | null;
+  review_history?: AssetReviewEvent[];
+  last_changed_run_id?: string | null;
+  tags?: string[];
+  notes?: string | null;
+  first_seen_ms: number;
+  last_seen_ms: number;
+  discovered_by_run_id?: string | null;
+  linked_case_ids?: string[];
+  promoted_to_scope?: boolean;
+  decision_reason?: string | null;
+}
+
+export interface AssetInventory {
+  program_id: string;
+  updated_at_ms: number;
+  assets: Record<string, AssetRecord>;
+}
+
+export interface DiscoveryPolicy {
+  allow_dns_enum: boolean;
+  allow_ct_search: boolean;
+  allow_alt_sources?: boolean;
+  allow_rdap_lookup: boolean;
+  allow_http_probe: boolean;
+  allow_mcp_tools?: boolean;
+  run_profile?: DiscoveryRunProfile;
+  wordlist_tier?: WordlistTier;
+  ai_mode?: DiscoveryAiMode;
+  enable_alterx?: boolean;
+  enable_tlsx?: boolean;
+  enable_port_scan?: boolean;
+  enable_katana?: boolean;
+  enable_gau?: boolean;
+  enable_spa_js_harvest?: boolean;
+  enable_external_intel?: boolean;
+  max_review_passes?: number;
+  max_pipeline_jobs?: number;
+  local_rate_limit_qps?: number;
+  auto_scan_verified_live?: boolean;
+  auto_scan_max_assets?: number;
+  max_tool_calls: number;
+  max_agent_steps: number;
+  max_subdomains_per_run: number;
+  max_assets_per_run: number;
+  http_probe_timeout_ms: number;
+  source_timeout_ms: number;
+}
+
+export interface DiscoveryToolLogEntry {
+  step: number;
+  tool: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface DiscoveryCrossDomainLead {
+  root_domain: string;
+  evidence_kind: string;
+  detail: string;
+  corroborated_by_seed: boolean;
+}
+
+export interface DiscoveryRun {
+  id: string;
+  program_id: string;
+  status: "queued" | "running" | "completed" | "failed" | "cancelled";
+  seeds: TargetSpec[];
+  policy: DiscoveryPolicy;
+  provider_id?: string | null;
+  provider_name?: string | null;
+  model?: string | null;
+  spawned_case_id?: string | null;
+  schedule_id?: string | null;
+  diff_summary?: DiscoveryRunDiff | null;
+  pipeline_stages?: PipelineStageStatus[];
+  candidate_cross_domain_roots?: DiscoveryCrossDomainLead[];
+  used_tool_calls: number;
+  input_tokens: number;
+  output_tokens: number;
+  summary?: string;
+  error?: string | null;
+  created_at_ms: number;
+  started_at_ms?: number | null;
+  finished_at_ms?: number | null;
+  tool_log?: DiscoveryToolLogEntry[];
+}
+
+export interface DiscoveryCaseSummary {
+  case_id: string;
+  operational_state: string;
+  execution_phase?: string;
+  findings_total: number;
+  findings_verified: number;
+  findings_signed?: number;
+  endpoints_tracked?: number;
+  endpoints_unprobed?: number;
+  goals_count?: number;
+  objective?: string;
+}
+
+export interface TriageSurfaceCluster {
+  id: string;
+  name: string;
+  role: string;
+  risk_tier: "critical" | "high" | "medium" | "low" | "info" | string;
+  summary: string;
+  asset_ids?: string[];
+  sample_hosts?: string[];
+}
+
+export interface TriageCampaignRecommendation {
+  id: string;
+  priority: "P0" | "P1" | "P2" | string;
+  title: string;
+  rationale: string;
+  attack_vectors?: string[];
+  asset_ids?: string[];
+  asset_values?: string[];
+  suggested_objective: string;
+  preconditions?: string[];
+}
+
+export interface TriageShadowEnvPair {
+  non_prod_asset_id: string;
+  non_prod_host: string;
+  prod_asset_id?: string | null;
+  prod_host?: string | null;
+  rationale: string;
+}
+
+export interface TriageNoiseExclusion {
+  category:
+    | "third_party_tenant"
+    | "internal_vpc_ssrf_wordlist"
+    | "wildcard_or_private_bucket"
+    | "dead_infra"
+    | string;
+  label: string;
+  reason: string;
+  recommended_action: "reject" | "mark_reviewed" | "keep_as_ssrf_intel" | string;
+  root_domain?: string | null;
+  asset_ids?: string[];
+  sample_hosts?: string[];
+}
+
+export interface TriageExpansionLead {
+  root_domain: string;
+  reason: string;
+  evidence: string;
+  confidence: "high" | "medium" | "low" | string;
+}
+
+export interface DiscoveryTriageReport {
+  id: string;
+  program_id: string;
+  generated_at_ms: number;
+  source_run_id?: string | null;
+  model?: string | null;
+  input_tokens: number;
+  output_tokens: number;
+  total_assets_analyzed: number;
+  alive_assets_analyzed: number;
+  executive_brief: string;
+  surface_clusters?: TriageSurfaceCluster[];
+  recommended_campaigns?: TriageCampaignRecommendation[];
+  shadow_env_pairs?: TriageShadowEnvPair[];
+  noise_exclusions?: TriageNoiseExclusion[];
+  expansion_leads?: TriageExpansionLead[];
+  auto_annotated_count?: number;
+}
+
+export interface DiscoveryTriageJobStatus {
+  running: boolean;
+  started_at_ms: number;
+  finished_at_ms?: number | null;
+  model?: string | null;
+  last_report_id?: string | null;
+  last_error?: string | null;
+}
+
+export interface ProgramDiscoverySnapshot {
+  program_id: string;
+  inventory: AssetInventory;
+  page?: InventoryPage;
+  stats: {
+    total: number;
+    alive_count?: number;
+    resolved_count?: number;
+    with_endpoints_count?: number;
+    total_endpoints_count?: number;
+    with_tech_count?: number;
+    with_tls_count?: number;
+    with_ports_count?: number;
+    cloud_bucket_count?: number;
+    public_bucket_count?: number;
+    public_listable_bucket_count?: number;
+    takeover_lead_count?: number;
+    sourcemap_or_spec_count?: number;
+    non_prod_count?: number;
+    by_lifecycle: Record<string, number>;
+    by_kind: Record<string, number>;
+    by_review_flag?: Record<string, number>;
+    by_root_domain?: Record<string, number>;
+  };
+  runs: DiscoveryRun[];
+  schedules?: DiscoverySchedule[];
+  running_run_id?: string | null;
+  case_summaries?: Record<string, DiscoveryCaseSummary>;
+  asset_case_links?: Record<string, string[]>;
+  triage_report?: DiscoveryTriageReport | null;
+  triage_status?: DiscoveryTriageJobStatus | null;
+}
+
+export interface DiscoveryDiffPreviewAsset {
+  id: string;
+  kind: string;
+  value: string;
+  lifecycle: AssetLifecycleState;
+  review_flag?: ReviewFlag | null;
+  alive: boolean;
+  status?: number | null;
+  title?: string | null;
+  open_ports?: number[];
+  discovered_endpoints_count?: number;
+}
+
+export interface DiscoveryDiffResponse {
+  program_id: string;
+  run_id?: string | null;
+  diff: DiscoveryRunDiff | null;
+  previews?: {
+    new_assets: DiscoveryDiffPreviewAsset[];
+    newly_alive: DiscoveryDiffPreviewAsset[];
+    changed_assets: DiscoveryDiffPreviewAsset[];
+    went_offline: DiscoveryDiffPreviewAsset[];
+    promoted_verified: DiscoveryDiffPreviewAsset[];
+  };
+}
+
+export interface StartDiscoveryResponse {
+  started: boolean;
+  reason?: string | null;
+  detail?: string | null;
+  run?: DiscoveryRun;
+}
+
+export type CreateProgramResponse = AssetProgram & {
+  discovery_launch?: StartDiscoveryResponse;
+};
+
+export interface BatchInventoryDecisionResponse {
+  decision: string;
+  approved_ids?: string[];
+  rejected_ids?: string[];
+  restored_ids?: string[];
+  revoked_ids?: string[];
+  skipped: Array<{ asset_id: string; reason: string }>;
+  program?: AssetProgram | null;
+}
+
+export interface LaunchDiscoveryScanResponse {
+  case_id: string;
+  program_id: string;
+  approved_asset_ids: string[];
+  focus_target_keys: string[];
+  mission_started: boolean;
+  mission_error?: string | null;
+  handoff_summary?: {
+    seeded: boolean;
+    assets_count: number;
+    endpoints_seeded: number;
+    notes_seeded: number;
+    goals_seeded: number;
+    handoff_file?: string | null;
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Local Managed Toolchain, Asset Intercept Gate & External Discovery Sources
+// ---------------------------------------------------------------------------
+
+export interface ManagedToolStatus {
+  name: string;
+  tier: "core" | "extended" | string;
+  description?: string;
+  pinned_version: string;
+  state: "managed" | "system_path" | "path_conflict" | "binary_crashed" | "not_installed";
+  ready: boolean;
+  binary_path?: string | null;
+  detected_version?: string | null;
+  sha256_verified: boolean;
+  archive_sha256?: string | null;
+  conflict_detail?: string | null;
+}
+
+export interface ManagedWordlistStatus {
+  tier: WordlistTier;
+  filename: string;
+  ready: boolean;
+  line_count: number;
+  path?: string | null;
+  source_url?: string | null;
+  sha256?: string | null;
+  updated_at_ms?: number | null;
+}
+
+export interface DeclaredShellTool {
+  key: string;
+  binary: string;
+  description: string;
+  enabled: boolean;
+}
+
+export interface DeclaredShellToolStatus {
+  tool: DeclaredShellTool;
+  ready: boolean;
+  resolved_path?: string | null;
+}
+
+export interface LocalToolchainStatus {
+  platform: string;
+  tools_dir: string;
+  wordlists_dir: string;
+  tools: ManagedToolStatus[];
+  wordlists: ManagedWordlistStatus[];
+  declared_shell_tools: DeclaredShellToolStatus[];
+  resolvers_ready: boolean;
+  resolvers_count: number;
+  subfinder_config_present: boolean;
+}
+
+export interface ToolchainDoctorCheck {
+  name: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface ToolchainDoctorReport {
+  ok: boolean;
+  checks: ToolchainDoctorCheck[];
+  status: LocalToolchainStatus;
+}
+
+export interface ToolInstallTaskItem {
+  name: string;
+  status: "pending" | "running" | "completed" | "failed" | string;
+  detail?: string;
+}
+
+export interface ToolInstallTask {
+  task_id: string;
+  kind: "tools_install" | "wordlists_sync" | string;
+  status: "running" | "completed" | "failed" | string;
+  items: ToolInstallTaskItem[];
+  created_at_ms: number;
+  updated_at_ms: number;
+  error?: string | null;
+}
+
+export type AssetGateRuleKind =
+  | "exact_domain"
+  | "fuzzy_domain"
+  | "exact_ip"
+  | "fuzzy_ip"
+  | "exact_url"
+  | "fuzzy_url"
+  | "cidr";
+
+export type AssetGateAction = "block" | "allow";
+
+export interface AssetGateRule {
+  id: string;
+  enabled: boolean;
+  action: AssetGateAction;
+  kind: AssetGateRuleKind;
+  pattern: string;
+  note?: string;
+  builtin?: boolean;
+}
+
+export interface AssetGateConfig {
+  builtin_seeded: boolean;
+  rules: AssetGateRule[];
+  updated_at_ms: number;
+}
+
+export interface ExternalDiscoverySourcesView {
+  scopesentry_enabled: boolean;
+  scopesentry_url: string;
+  scopesentry_has_api_key: boolean;
+  scopesentry_insecure_tls: boolean;
+  fofa_enabled: boolean;
+  fofa_email: string;
+  fofa_base_url: string;
+  fofa_has_api_key: boolean;
+  fofa_max_results: number;
+  hunter_enabled: boolean;
+  hunter_base_url: string;
+  hunter_has_api_key: boolean;
+  hunter_max_results: number;
+  updated_at_ms: number;
+}
+
+export interface ScopeSentryStatusView {
+  configured: boolean;
+  enabled: boolean;
+  reachable: boolean;
+  url: string;
+  tools: string[];
+  error?: string | null;
+}
+
+export interface ScopeSentrySyncReport {
+  fetched: number;
+  blocked_by_gate: number;
+  batch_outcome: {
+    created_ids?: string[];
+    updated_ids?: string[];
+    newly_alive_ids?: string[];
+    changed_ids?: string[];
+    went_offline_ids?: string[];
+    promoted_verified_ids?: string[];
+    skipped_cap?: number;
+    errors?: string[];
+  };
+  warnings?: string[];
+  errors?: string[];
+}
+
+export interface ExternalIntelImportReport {
+  source: string;
+  query: string;
+  fetched: number;
+  blocked_by_gate: number;
+  batch_outcome: {
+    created_ids?: string[];
+    updated_ids?: string[];
+    newly_alive_ids?: string[];
+    changed_ids?: string[];
+    skipped_cap?: number;
+    errors?: string[];
+  };
+}
+

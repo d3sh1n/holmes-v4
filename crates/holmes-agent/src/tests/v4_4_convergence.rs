@@ -1207,13 +1207,12 @@ async fn a2_strategist_zero_slot_mounts_govern_existing_intent_with_merged_into_
 }
 
 // ---------------------------------------------------------------------------
-// 7. A3: Swarm Lead strips propose_finding, guards Active curate_findings
-//    while preserving Paused curate_findings & schema invariance, short-circuits
-//    covered HTTP probes, and preserves full Solo Lead execution
+// 7. A3: Swarm Lead mounts evidence-backed propose_finding, guards Active
+//    curate_findings while preserving Paused curate_findings & schema invariance,
+//    short-circuits covered HTTP probes, and preserves full Solo Lead execution
 // ---------------------------------------------------------------------------
 #[tokio::test]
-async fn a3_swarm_lead_blocks_propose_and_active_curate_while_preserving_paused_curate_and_solo_exec()
- {
+async fn a3_swarm_lead_allows_evidence_backed_propose_and_guards_active_curate() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let origin = format!("http://{addr}");
@@ -1245,7 +1244,7 @@ async fn a3_swarm_lead_blocks_propose_and_active_curate_while_preserving_paused_
     store
         .open_case(
             "a3-swarm-lead-isolation",
-            "Verify Swarm Lead role isolation vs Paused curate and Solo Lead",
+            "Verify Swarm Lead role isolation, evidence-backed propose_finding, Paused curate, and Solo Lead",
             vec![TargetSpec::WebOrigin {
                 origin: origin.clone(),
                 notes: None,
@@ -1257,10 +1256,10 @@ async fn a3_swarm_lead_blocks_propose_and_active_curate_while_preserving_paused_
 
     let swarm_defs_active = exec.definitions_for_swarm_supervisor().await;
     assert!(
-        !swarm_defs_active
+        swarm_defs_active
             .iter()
             .any(|d| d.name == "propose_finding"),
-        "Swarm Lead must NOT mount propose_finding"
+        "Swarm Lead must mount propose_finding so Operator-directed or Lead-verified findings can be registered"
     );
     assert!(
         swarm_defs_active
@@ -1275,11 +1274,16 @@ async fn a3_swarm_lead_blocks_propose_and_active_curate_while_preserving_paused_
         ..Default::default()
     };
 
-    // Swarm Lead calling `propose_finding` is blocked.
-    let prop_blocked = exec
+    // Swarm Lead calling `propose_finding` with missing required truth-gate fields still fails validation.
+    let prop_invalid = exec
         .execute_swarm_supervisor_only(&lead_ctx, "propose_finding", json!({ "title": "x" }))
         .await;
-    assert!(prop_blocked.is_error);
+    assert!(prop_invalid.is_error);
+    assert!(
+        prop_invalid.content.contains("claim_kind"),
+        "Expected propose_finding truth-gate validation, got: {}",
+        prop_invalid.content
+    );
 
     // Swarm Lead calling `curate_findings` while Case is Active is blocked.
     let curate_active = exec
@@ -1300,6 +1304,12 @@ async fn a3_swarm_lead_blocks_propose_and_active_curate_while_preserving_paused_
         .await;
     assert!(!solo_http.is_error, "{}", solo_http.content);
     assert_eq!(hit_counter.load(Ordering::SeqCst), 1);
+    let status_hash = serde_json::from_str::<Value>(&solo_http.content)
+        .unwrap()
+        .get("artifact_hash")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
 
     // Swarm Lead probing the ALREADY-covered `/api/status` short-circuits from the ledger with 0 new packets!
     let swarm_http = exec
@@ -1319,6 +1329,45 @@ async fn a3_swarm_lead_blocks_propose_and_active_curate_while_preserving_paused_
         hit_counter.load(Ordering::SeqCst),
         1,
         "Swarm Lead covered probe must send 0 extra wire packets"
+    );
+
+    // Swarm Lead CAN submit an evidence-backed finding directly via `propose_finding`!
+    let prop_ok = exec
+        .execute_swarm_supervisor_only(
+            &lead_ctx,
+            "propose_finding",
+            json!({
+                "id": "find-lead-direct-1",
+                "title": "Unauthenticated status endpoint disclosure",
+                "class": "sensitive_data_exposure",
+                "severity_candidate": "low",
+                "claim_kind": "read",
+                "target": format!("{origin}/api/status"),
+                "summary": "Direct Lead probe confirmed unauthenticated JSON status disclosure.",
+                "impact": "Exposes internal service status without authentication.",
+                "artifact_hashes": [status_hash],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "GET",
+                    "url": format!("{origin}/api/status"),
+                    "expect_status": 200,
+                    "expect_body_contains": ["\"ok\":true"]
+                }
+            }),
+        )
+        .await;
+    assert!(
+        !prop_ok.is_error,
+        "Swarm Lead must be allowed to submit evidence-backed findings: {}",
+        prop_ok.content
+    );
+    assert!(
+        store
+            .read_arc()
+            .unwrap()
+            .findings
+            .contains_key("find-lead-direct-1"),
+        "Lead-submitted finding must be persisted in CaseState"
     );
 
     // Pausing the Case preserves byte-identical `definitions_for_swarm_supervisor` AND unlocks `curate_findings`!
@@ -2589,4 +2638,256 @@ async fn a7_single_truth_batch_notes_dual_ring_bidirectional_wire_expiry_taint_a
         cold_elapsed < Duration::from_millis(250),
         "500-intent cold ledger replay must complete in < 250 ms, took {cold_elapsed:?}"
     );
+}
+
+#[tokio::test]
+async fn e8_triage_risk_area_sanitization_curator_pingpong_cap_and_tool_coercions() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, broker) = make_broker(dir.path());
+    store
+        .open_case(
+            "e8-and-curate-guards",
+            "Verify E8 risk_area sanitization, SSO focus exemption, and Curator ping-pong cap",
+            vec![
+                TargetSpec::WebOrigin {
+                    origin: "https://data.portal.test".into(),
+                    notes: None,
+                },
+                TargetSpec::WebOrigin {
+                    origin: "https://sso.portal.test".into(),
+                    notes: None,
+                },
+            ],
+            BoundaryPolicy::default(),
+        )
+        .unwrap();
+    let exec = ToolExecutor::new(broker.clone(), McpRegistry::default());
+
+    // 1. E8 anomaly lead with prose `risk_area` + missing `spawned_intent_id` must sanitize
+    //    `risk_area` cleanly (`Intent::validate().is_ok()`), emit at most 1 deduped lead update,
+    //    and converge to 0 no-op updates once upserted!
+    store
+        .record_anomaly_lead(
+            ActorRole::Worker,
+            "worker-1",
+            holmes_kernel::AnomalyLead {
+                id: "lead-prose-risk-1".into(),
+                kind: holmes_kernel::AnomalyLeadKind::ErrorOracleFastVerify,
+                surface_key: "GET https://data.portal.test/v1/statement/{qid}[/token] [*]".into(),
+                summary: "java.lang.ArrayIndexOutOfBoundsException in subpath splitter".into(),
+                risk_area: Some(
+                    "qid-BOLA read/cancel surface (GET/DELETE /v1/statement/{qid}[...".into(),
+                ),
+                spawned_intent_id: Some("int-missing-phantom-1".into()),
+                resolved: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let st1 = store.read_arc().unwrap();
+    let plan1 = crate::graph::triggers::plan_post_worker_anomaly_triage(&st1, None);
+    assert_eq!(plan1.intents_to_upsert.len(), 1);
+    assert!(
+        plan1.intents_to_upsert[0].validate().is_ok(),
+        "synthesized intent must pass Intent::validate(): {:?}",
+        plan1.intents_to_upsert[0].risk_area
+    );
+    assert_eq!(
+        plan1.resolved_leads.len(),
+        1,
+        "resolved_leads must be collapsed to 1 entry per lead.id"
+    );
+    store
+        .upsert_intent(
+            ActorRole::Runtime,
+            "anomaly-triage",
+            plan1.intents_to_upsert[0].clone(),
+        )
+        .unwrap();
+    store
+        .record_anomaly_lead(
+            ActorRole::Runtime,
+            "anomaly-triage",
+            plan1.resolved_leads[0].clone(),
+        )
+        .unwrap();
+
+    let st2 = store.read_arc().unwrap();
+    let plan2 = crate::graph::triggers::plan_post_worker_anomaly_triage(&st2, None);
+    assert!(
+        plan2.intents_to_upsert.is_empty() && plan2.resolved_leads.is_empty(),
+        "second triage pass must be a strict 0-event no-op!"
+    );
+
+    // 2. SSO / `auth_session` unblocker on in-scope parent target (`sso.portal.test`) remains
+    //    claimable even when `focus_targets` narrows primary focus to `data.portal.test`.
+    store
+        .update_focus_targets(
+            ActorRole::Operator,
+            "operator",
+            vec!["https://data.portal.test".into()],
+            "Focus on data plane",
+        )
+        .unwrap();
+    store
+        .upsert_intent(
+            ActorRole::Strategist,
+            "strategist-1",
+            Intent {
+                id: "int-data-parked".into(),
+                title: "Authenticated query probe".into(),
+                description: "Needs auth_session".into(),
+                kind: IntentKind::Verify,
+                target: Some("https://data.portal.test/v1/query".into()),
+                status: IntentStatus::Parked,
+                required_capabilities: ["auth_session".to_string()].into_iter().collect(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store
+        .upsert_intent(
+            ActorRole::Lead,
+            "lead-1",
+            Intent {
+                id: "int-sso-unblocker".into(),
+                title: "Verify SSO session on sso.portal.test".into(),
+                description: "Mint auth_session primitive".into(),
+                kind: IntentKind::Verify,
+                target: Some("https://sso.portal.test".into()),
+                status: IntentStatus::Open,
+                expected_yields: vec![holmes_kernel::CapabilityYieldSpec {
+                    family: holmes_kernel::CapabilityFamily::AuthSession,
+                    target_scope: None,
+                    attributes: Default::default(),
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let st_focus = store.read_arc().unwrap();
+    assert!(
+        !st_focus.is_intent_out_of_focus(&st_focus.intents["int-sso-unblocker"]),
+        "in-scope SSO auth_session unblocker must remain claimable when focus_targets is set"
+    );
+
+    // Strategist can prune an unattempted `Parked` intent cleanly.
+    let strat_ctx = ToolContext::new(ActorRole::Strategist, "strategist-1", None);
+    let prune_res = exec
+        .execute(
+            &strat_ctx,
+            "govern_existing_intent",
+            json!({
+                "id": "int-data-parked",
+                "status": "pruned",
+                "prune_reason": "Superseded by consolidated query test"
+            }),
+        )
+        .await;
+    assert!(
+        !prune_res.is_error,
+        "Strategist must be allowed to prune unattempted Parked intents: {}",
+        prune_res.content
+    );
+
+    // 3. `propose_finding` tolerates `{forged JWT}` space in placeholder + array `expect_body_contains`,
+    //    Curator preserves `Verified` status against accidental `verification` overwrite, and
+    //    3-times-failed `Candidate` stops endless `verification` rewrites without new evidence.
+    let art = store
+        .store_artifact(
+            ActorRole::Worker,
+            "worker-1",
+            "application/http+json",
+            "wire-capture",
+            br#"{"request":{"method":"GET","url":"https://data.portal.test/v1/info"},"response":{"status":200,"body":"cluster_version_leak_99"}}"#,
+        )
+        .unwrap();
+    let worker_ctx = ToolContext::new(ActorRole::Worker, "worker-1", None);
+    let prop_res = exec
+        .execute(
+            &worker_ctx,
+            "propose_finding",
+            json!({
+                "id": "find-coercion-1",
+                "title": "Unauth cluster info exposure",
+                "class": "sensitive_data_exposure",
+                "claim_kind": "read",
+                "severity_candidate": "low",
+                "target": "https://data.portal.test/v1/info?token={forged JWT},https://sso.portal.test",
+                "summary": "Cluster info exposed",
+                "impact": "Metadata disclosure",
+                "artifact_hashes": [art.hash],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "GET",
+                    "url": "https://data.portal.test/v1/info",
+                    "expect_status": 200,
+                    "expect_body_contains": ["cluster_version_leak_99", "extra"]
+                }
+            }),
+        )
+        .await;
+    assert!(
+        !prop_res.is_error,
+        "propose_finding should coerce array expect_body_contains and target placeholder spaces: {}",
+        prop_res.content
+    );
+
+    // Record 3 failed verification receipts -> 4th Curator `verification` rewrite without new evidence is blocked!
+    for i in 0..3 {
+        let cur_hash = store.read_arc().unwrap().findings["find-coercion-1"]
+            .verification
+            .canonical_hash();
+        store
+            .verify_finding(
+                ActorRole::Verifier,
+                format!("verifier-{i}"),
+                VerificationReceipt {
+                    id: format!("vr-cap-{i}"),
+                    finding_id: "find-coercion-1".into(),
+                    verifier_id: format!("verifier-{i}"),
+                    verifier_model: Some("deterministic".into()),
+                    verification_hash: Some(cur_hash),
+                    outcome: VerificationOutcome::Falsified,
+                    summary: format!("Falsified pass #{i}"),
+                    repair_hint: None,
+                    max_severity: None,
+                    assurance_level: None,
+                    artifact_hashes: [art.hash.clone()].into(),
+                    verified_at_ms: 1_700_000_000_000 + i as u64,
+                    claim_hash: None,
+                    expired: false,
+                },
+            )
+            .unwrap();
+    }
+    let cur_ctx = ToolContext::new(ActorRole::Curator, "curator-1", None);
+    let capped_curate = exec
+        .execute(
+            &cur_ctx,
+            "curate_findings",
+            json!({
+                "patches": [{
+                    "finding_id": "find-coercion-1",
+                    "verification": {
+                        "kind": "http_replay",
+                        "method": "GET",
+                        "url": "https://data.portal.test/v1/info?attempt=4",
+                        "expect_status": 200,
+                        "expect_body_contains": "different_needle_444"
+                    }
+                }]
+            }),
+        )
+        .await;
+    assert!(
+        capped_curate.is_error
+            && capped_curate
+                .content
+                .contains("failed independent verification 3 times"),
+        "4th speculative verification rewrite without new wire evidence must be capped: {}",
+        capped_curate.content
+    );
+    let _ = broker;
 }

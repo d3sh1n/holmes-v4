@@ -5,6 +5,7 @@
 pub mod auth;
 pub mod report;
 pub mod routes;
+pub mod scheduler;
 
 #[cfg(test)]
 mod tests;
@@ -33,7 +34,7 @@ use holmes_runtime::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tokio::sync::{Mutex, OnceCell, broadcast};
+use tokio::sync::{Mutex, OnceCell, Semaphore, broadcast, watch};
 
 pub const VERSION: &str = "4.0.0";
 
@@ -138,6 +139,51 @@ pub struct LiveCase {
     pub active_profile: Option<ActiveMissionProfile>,
 }
 
+/// Live handle for one running Discovery Agent task (tracked per-run and per-program).
+#[derive(Clone)]
+pub struct DiscoveryTaskHandle {
+    pub program_id: String,
+    pub cancel_tx: watch::Sender<bool>,
+}
+
+/// Per-program status and concurrency guard for standalone Red-Team AI Discovery Triage jobs.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiscoveryTriageJobStatus {
+    pub running: bool,
+    pub started_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_report_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// Progress item inside an asynchronous managed tool install or wordlist sync task.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolInstallTaskItem {
+    pub name: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+}
+
+/// Asynchronous status record for local managed tool installs / DNS wordlist syncs.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolInstallTask {
+    pub task_id: String,
+    pub kind: String,
+    pub status: String,
+    #[serde(default)]
+    pub items: Vec<ToolInstallTaskItem>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub root_dir: PathBuf,
@@ -153,6 +199,16 @@ pub struct AppState {
     pub global_proxy: SharedGlobalProxy,
     pub oob_daemon: Arc<OnceCell<Arc<PersistentOobDaemon>>>,
     pub upload_config: UploadConfig,
+    /// Live Discovery Agent tasks keyed by discovery run id.
+    pub discovery_tasks: Arc<Mutex<HashMap<String, DiscoveryTaskHandle>>>,
+    /// Per-program Red-Team AI Discovery Triage concurrency & status tracker.
+    pub discovery_triage_jobs: Arc<Mutex<HashMap<String, DiscoveryTriageJobStatus>>>,
+    /// Async local toolchain install / wordlist sync tasks keyed by task id.
+    pub tool_tasks: Arc<Mutex<HashMap<String, ToolInstallTask>>>,
+    /// Local scheduled discovery concurrency guard (1 active scheduled pipeline at a time).
+    pub discovery_scheduler_semaphore: Arc<Semaphore>,
+    /// Queued `OverlapPolicy::QueueNext` schedules keyed by `program_id -> schedule_id`.
+    pub queued_discovery_schedules: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl AppState {
@@ -196,9 +252,25 @@ impl AppState {
             global_proxy: Arc::new(std::sync::RwLock::new(global_proxy_cfg)),
             oob_daemon: Arc::new(OnceCell::new()),
             upload_config: UploadConfig::from_env(),
+            discovery_tasks: Arc::new(Mutex::new(HashMap::new())),
+            discovery_triage_jobs: Arc::new(Mutex::new(HashMap::new())),
+            tool_tasks: Arc::new(Mutex::new(HashMap::new())),
+            discovery_scheduler_semaphore: Arc::new(Semaphore::new(1)),
+            queued_discovery_schedules: Arc::new(Mutex::new(HashMap::new())),
         };
         let _ = state.evolution_store().ensure_seeded();
         state.sync_programs_and_migrate_orphans();
+        if let Ok(programs) = state.program_store().list() {
+            let dstore = state.discovery_store();
+            let empty_live = std::collections::BTreeSet::new();
+            for p in programs {
+                let _ = dstore.reconcile_stale_runs(
+                    &p.id,
+                    &empty_live,
+                    "Discovery run interrupted by server restart",
+                );
+            }
+        }
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let st_bg = state.clone();
             handle.spawn(async move {
@@ -234,6 +306,11 @@ impl AppState {
 
     pub fn program_store(&self) -> AssetProgramStore {
         AssetProgramStore::new(self.programs_dir())
+    }
+
+    /// Program-level authoritative Discovery store (inventory + discovery runs).
+    pub fn discovery_store(&self) -> holmes_kernel::DiscoveryStore {
+        holmes_kernel::DiscoveryStore::new(self.programs_dir())
     }
 
     pub fn evolution_dir(&self) -> PathBuf {

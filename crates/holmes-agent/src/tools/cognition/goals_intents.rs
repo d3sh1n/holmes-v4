@@ -317,9 +317,14 @@ impl ToolExecutor {
                                             .into(),
                                     );
                                 };
-                                if ex.status != IntentStatus::Open {
+                                if !matches!(
+                                    ex.status,
+                                    IntentStatus::Open
+                                        | IntentStatus::Parked
+                                        | IntentStatus::HoldDeferred
+                                ) {
                                     return Err(format!(
-                                        "Strategist may only prune `Open` intents (intent '{}' has status {:?})",
+                                        "Strategist may only prune `Open`, `Parked`, or `HoldDeferred` intents (intent '{}' has status {:?})",
                                         ex.id, ex.status
                                     ));
                                 }
@@ -1090,11 +1095,17 @@ impl ToolExecutor {
                     // `v4.2.3` `P1.5` (`ZCode` Round-3 Item #1): ALL tool-driven intent creations
                     // force `system1_origin = None` regardless of `ctx.actor`.
                     system1_origin: existing.as_ref().and_then(|e| e.system1_origin),
-                    prerequisite_plan_id: opt_str(&args, "prerequisite_plan_id").or_else(|| {
-                        existing
-                            .as_ref()
-                            .and_then(|e| e.prerequisite_plan_id.clone())
-                    }),
+                    prerequisite_plan_id: opt_str(&args, "prerequisite_plan_id")
+                        .or_else(|| {
+                            existing
+                                .as_ref()
+                                .and_then(|e| e.prerequisite_plan_id.clone())
+                        })
+                        .filter(|pid| {
+                            cur_state_opt
+                                .as_ref()
+                                .is_none_or(|st| st.crystallized_wire_plans.contains_key(pid))
+                        }),
                     prerequisites: args
                         .get("prerequisites")
                         .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -1285,9 +1296,14 @@ impl ToolExecutor {
                         );
                     }
                     if ctx.actor == ActorRole::Strategist {
-                        if ex.status != IntentStatus::Open {
+                        if !matches!(
+                            ex.status,
+                            IntentStatus::Open
+                                | IntentStatus::Parked
+                                | IntentStatus::HoldDeferred
+                        ) {
                             return Err(format!(
-                                "Strategist may only prune `Open` intents (intent '{}' has status {:?})",
+                                "Strategist may only prune `Open`, `Parked`, or `HoldDeferred` intents (intent '{}' has status {:?})",
                                 ex.id, ex.status
                             ));
                         }
@@ -1357,6 +1373,9 @@ impl ToolExecutor {
                 updated.lease_expires_at_ms = lease_expires_at_ms;
                 updated.merged_into = merged_into;
                 updated.prune_reason = prune_reason;
+                if status == IntentStatus::Open {
+                    updated.settlement_verdict = None;
+                }
                 if status == IntentStatus::HoldDeferred {
                     updated.hold_reason = opt_str(&args, "hold_reason")
                         .map(|s| clip_utf8_bytes(s.trim(), 480))

@@ -380,9 +380,45 @@ impl ToolExecutor {
                 };
                 let parsed_bypass_proof =
                     if let Some(raw_bp) = args.get("bypass_proof").filter(|v| !v.is_null()) {
+                        let mut normalized_bp = raw_bp.clone();
+                        if raw_bp.is_string() {
+                            return Err(
+                                "invalid `bypass_proof`: expected a JSON object `{\"blocked_artifact_hash\":\"<hash>\",\"bypassed_artifact_hash\":\"<hash>\",\"bypass_layer\":\"ambient_perimeter|privileged_tactical\",\"wire_ops\":[{\"op\":\"set_header\",\"name\":\"...\",\"value\":\"...\"}],\"tactical_recipe\":\"...\"}` (omit `bypass_proof` when recording a standard non-bypass primitive)"
+                                    .into(),
+                            );
+                        }
+                        if let Some(bp_obj) = normalized_bp.as_object_mut()
+                            && let Some(Value::Array(ops_arr)) = bp_obj.get_mut("wire_ops")
+                        {
+                            let mut prose_notes = Vec::new();
+                            ops_arr.retain(|entry| {
+                                if let Some(s) = entry.as_str() {
+                                    if !s.trim().is_empty() {
+                                        prose_notes.push(s.trim().to_string());
+                                    }
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                            if !prose_notes.is_empty()
+                                && bp_obj
+                                    .get("tactical_recipe")
+                                    .and_then(Value::as_str)
+                                    .is_none_or(|s| s.trim().is_empty())
+                            {
+                                bp_obj.insert(
+                                    "tactical_recipe".into(),
+                                    Value::String(clip_utf8_bytes(&prose_notes.join("; "), 1000)),
+                                );
+                            }
+                        }
                         let mut bp: holmes_kernel::BypassProofSpec =
-                            serde_json::from_value(raw_bp.clone())
-                                .map_err(|e| format!("invalid `bypass_proof`: {e}"))?;
+                            serde_json::from_value(normalized_bp).map_err(|e| {
+                                format!(
+                                    "invalid `bypass_proof`: {e} (note: `wire_ops` entries must be tagged objects like `{{\"op\":\"set_header\",\"name\":\"...\",\"value\":\"...\"}}` or `{{\"op\":\"rewrite_path\",\"mode\":...}}`; put free-text notes in `tactical_recipe`)"
+                                )
+                            })?;
                         bp.blocked_artifact_hash = resolve_artifact_hashes(
                             &cur_state,
                             std::collections::BTreeSet::from([bp.blocked_artifact_hash.clone()]),
@@ -980,6 +1016,41 @@ fn normalize_five_dim_op_key_json(v: &mut Value, default_epoch: u64) {
     }
 }
 
+fn normalize_string_map_json(v: &mut Value) {
+    let Some(map) = v.as_object_mut() else {
+        return;
+    };
+    let keys: Vec<String> = map.keys().cloned().collect();
+    for k in keys {
+        let Some(val) = map.get(&k) else {
+            continue;
+        };
+        let coerced = match val {
+            Value::String(_) => continue,
+            Value::Null => {
+                map.remove(&k);
+                continue;
+            }
+            Value::Bool(b) => b.to_string(),
+            Value::Number(n) => n.to_string(),
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(|item| match item {
+                    Value::String(s) => Some(s.trim().to_string()),
+                    Value::Number(n) => Some(n.to_string()),
+                    Value::Bool(b) => Some(b.to_string()),
+                    Value::Null => None,
+                    other => Some(other.to_string()),
+                })
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(", "),
+            Value::Object(_) => val.to_string(),
+        };
+        map.insert(k, Value::String(coerced));
+    }
+}
+
 fn parse_capability_contract_value(
     raw: &Value,
     default_epoch: u64,
@@ -991,6 +1062,9 @@ fn parse_capability_contract_value(
         obj.remove("id");
         if let Some(fam) = obj.get_mut("family") {
             normalize_capability_family_json(fam);
+        }
+        if let Some(attrs) = obj.get_mut("attributes") {
+            normalize_string_map_json(attrs);
         }
         if !obj.contains_key("credential_epoch") {
             obj.insert("credential_epoch".into(), json!(default_epoch));
@@ -1015,10 +1089,13 @@ fn parse_prerequisite_set_value(
         obj.remove("subject_id");
         if let Some(arr) = obj.get_mut("all_of").and_then(Value::as_array_mut) {
             for item in arr {
-                if let Some(pobj) = item.as_object_mut()
-                    && let Some(fam) = pobj.get_mut("family")
-                {
-                    normalize_capability_family_json(fam);
+                if let Some(pobj) = item.as_object_mut() {
+                    if let Some(fam) = pobj.get_mut("family") {
+                        normalize_capability_family_json(fam);
+                    }
+                    if let Some(attrs) = pobj.get_mut("required_attributes") {
+                        normalize_string_map_json(attrs);
+                    }
                 }
             }
         }

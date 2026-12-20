@@ -110,6 +110,18 @@ pub(super) struct CreateOrPatchProgramReq {
     /// Default risk-approval bypass inherited by new Cases under this program.
     #[serde(default)]
     ignore_risk_approvals: Option<bool>,
+    /// When true on program creation and targets contain Organization/DomainWildcard seeds,
+    /// immediately launch an asynchronous OSINT Discovery Agent run (partial-success safe).
+    #[serde(default)]
+    auto_start_discovery: bool,
+    #[serde(default)]
+    discovery_provider_id: Option<String>,
+    #[serde(default)]
+    discovery_model: Option<String>,
+    #[serde(default)]
+    discovery_max_tool_calls: Option<u32>,
+    #[serde(default)]
+    discovery_auto_scan_verified_live: Option<bool>,
 }
 
 pub(super) async fn list_programs(State(state): State<AppState>) -> impl IntoResponse {
@@ -201,10 +213,43 @@ pub(super) async fn create_program(
             ),
             other => api_err(StatusCode::BAD_REQUEST, other.to_string()),
         })?;
-    Ok((
-        StatusCode::CREATED,
-        Json(serde_json::to_value(prog).unwrap_or(Value::Null)),
-    ))
+    let mut body = serde_json::to_value(&prog).unwrap_or(Value::Null);
+    if req.auto_start_discovery
+        && prog
+            .targets
+            .values()
+            .any(holmes_kernel::is_discovery_seed_target)
+    {
+        let launch_req = super::discovery::StartDiscoveryReq {
+            provider_id: req.discovery_provider_id,
+            model: req.discovery_model,
+            max_tool_calls: req.discovery_max_tool_calls,
+            auto_scan_verified_live: req.discovery_auto_scan_verified_live,
+            ..Default::default()
+        };
+        let launch_val = match super::discovery::start_program_discovery_inner(
+            state,
+            prog.id.clone(),
+            launch_req,
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err((_, err_json)) => json!({
+                "started": false,
+                "reason": "launch_error",
+                "detail": err_json
+                    .0
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("failed to auto-start discovery"),
+            }),
+        };
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("discovery_launch".into(), launch_val);
+        }
+    }
+    Ok((StatusCode::CREATED, Json(body)))
 }
 
 pub(super) async fn get_program(
@@ -345,6 +390,9 @@ pub(super) async fn delete_program(
             let _ = std::fs::remove_dir_all(dir);
         }
     }
+    // Cancel any live Discovery Agent runs before removing the program directory so background
+    // tasks cannot write state back after deletion.
+    super::discovery::cancel_program_discovery_tasks(&state, &program_id).await;
     let deleted = state
         .program_store()
         .delete(&program_id)

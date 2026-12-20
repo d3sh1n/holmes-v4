@@ -1029,9 +1029,17 @@ impl CaseState {
             .filter(|l| !l.resolved && self.is_risk_surface_eligible(&l.surface_key))
             .count();
 
+        let coverage_preindex = self.build_surface_coverage_preindex();
         let mut coverage_level_counts: BTreeMap<String, usize> = BTreeMap::new();
         for (orig, pt, meth, op) in audited_surfaces {
-            let level = self.evaluate_surface_coverage_level(&orig, &pt, &meth, &op, None);
+            let level = self.evaluate_surface_coverage_level_with_preindex(
+                &orig,
+                &pt,
+                &meth,
+                &op,
+                None,
+                Some(&coverage_preindex),
+            );
             *coverage_level_counts
                 .entry(level.as_str().to_string())
                 .or_insert(0) += 1;

@@ -35,8 +35,10 @@ use crate::trace::{TraceRecorder, UsageTracker};
 pub const SPEC_REPAIR_SYSTEM_PROMPT: &str = "\
 You are Holmes Spec-Repair (`ActorRole::Curator`), a focused runtime verification-spec repair specialist.\n\
 Keep internal reasoning concise (<= 120 words).\n\
-Your sole responsibility during runtime `E4` is repairing the `verification` replay specification for the `1..=2` target finding(s) using their `last_verification_repair_hint`, verification summary, and cited HTTP artifacts (`fs_read` on `artifacts/<hash>` only when needed).\n\
-Call `curate_findings` with `patches: [{\"finding_id\": \"...\", \"verification\": { ... }}]` patching ONLY `finding_id` and `verification` (omit `title`, `summary`, `impact`, `remediation`, `merged_into`, and `granularity`; full deduplication and report polishing run later during quiescent `E6`).";
+Your responsibility during runtime `E4` is resolving the `1..=2` target `NeedsRepair` finding(s) using their `last_verification_repair_hint`, verification summary, and cited HTTP artifacts (`fs_read` on `artifacts/<hash>` only when needed):\n\
+- If the replay spec or assertion needs fixing, call `curate_findings` with `patches: [{\"finding_id\": \"...\", \"verification\": { ... }}]`.\n\
+- If `last_verification_repair_hint` explicitly says the wire evidence proves only a lower-severity/hygiene anomaly (e.g. downgrade to `low`/`info` unless unavailable authenticated state-change is proven), downgrade `severity_candidate` and narrow `claim` to match the proven wire evidence (optionally alongside `verification`) instead of fabricating unauthenticated assertions that will fail 401; or supply `archive_reason` if the claim is fundamentally unprovable.\n\
+- Omit `title`, `summary`, `impact`, `remediation`, `merged_into`, and `granularity` (full deduplication and report polishing run later during quiescent `E6`).";
 
 struct SpecRepairHooks<'a> {
     broker: &'a RuntimeBroker,
@@ -111,6 +113,19 @@ impl TurnHooks for SpecRepairHooks<'_> {
 
     async fn execute_tool(&mut self, _phase: LoopPhase, tc: &ToolCall) -> ToolExecutionOutput {
         if tc.name == "curate_findings" {
+            // Preserve provider-flagged malformed/truncated JSON calls so `ToolExecutor` reports
+            // `__truncated_by_max_tokens` and `TurnRunner` escalates `max_tokens` on the next turn.
+            if tc.arguments.get("__malformed_json_args").is_some() {
+                return self
+                    .executor
+                    .execute(self.ctx, "curate_findings", tc.arguments.clone())
+                    .await;
+            }
+            let cur_state = self
+                .broker
+                .store()
+                .read_arc()
+                .unwrap_or_else(|_| Arc::clone(&self.fallback_state));
             let mut filtered_patches = Vec::new();
             if let Some(arr) = tc.arguments.get("patches").and_then(Value::as_array) {
                 for item in arr {
@@ -122,18 +137,53 @@ impl TurnHooks for SpecRepairHooks<'_> {
                     else {
                         continue;
                     };
-                    let Some(ver) = item.get("verification").filter(|v| !v.is_null()) else {
-                        continue;
-                    };
-                    filtered_patches.push(json!({
-                        "finding_id": fid,
-                        "verification": ver,
-                    }));
+                    let mut patch_obj = serde_json::Map::new();
+                    patch_obj.insert("finding_id".into(), Value::String(fid.to_string()));
+                    let mut has_action = false;
+                    if let Some(ver) = item.get("verification").filter(|v| !v.is_null()) {
+                        patch_obj.insert("verification".into(), ver.clone());
+                        has_action = true;
+                    }
+                    // Allow strictly downward `severity_candidate` recalibration when Blind Judge's
+                    // `repair_hint` asks to downgrade an over-claimed Candidate (never upward).
+                    if let Some(sev_val) = item.get("severity_candidate").filter(|v| !v.is_null())
+                        && let Ok(next_sev) = serde_json::from_value::<
+                            holmes_kernel::SeverityCandidate,
+                        >(sev_val.clone())
+                        && cur_state
+                            .findings
+                            .get(fid)
+                            .is_some_and(|f| next_sev.severity_rank() < f.severity_candidate.severity_rank())
+                    {
+                        patch_obj.insert("severity_candidate".into(), sev_val.clone());
+                        has_action = true;
+                    }
+                    if let Some(cl) = item
+                        .get("claim")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        patch_obj.insert("claim".into(), Value::String(cl.to_string()));
+                        has_action = true;
+                    }
+                    if let Some(ar) = item
+                        .get("archive_reason")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        patch_obj.insert("archive_reason".into(), Value::String(ar.to_string()));
+                        has_action = true;
+                    }
+                    if has_action {
+                        filtered_patches.push(Value::Object(patch_obj));
+                    }
                 }
             }
             if filtered_patches.is_empty() {
                 return ToolExecutionOutput {
-                    content: "{\"error\":\"Spec-Repair accepts only `patches` containing `{ \\\"finding_id\\\", \\\"verification\\\" }` for the targeted NeedsRepair finding(s).\"}".into(),
+                    content: "{\"error\":\"Spec-Repair accepts only `patches` containing `finding_id` plus `verification`, downward `severity_candidate`, narrowed `claim`, or `archive_reason` for the targeted NeedsRepair finding(s).\"}".into(),
                     is_error: true,
                     proposed_finding_id: None,
                 };
@@ -176,6 +226,11 @@ impl TurnHooks for SpecRepairHooks<'_> {
             } else if let Ok(val) = serde_json::from_str::<Value>(&out.content) {
                 self.summary.updated_count += val
                     .get("updated")
+                    .and_then(Value::as_array)
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                self.summary.archived_count += val
+                    .get("archived")
                     .and_then(Value::as_array)
                     .map(|a| a.len())
                     .unwrap_or(0);
@@ -395,7 +450,7 @@ pub(crate) async fn run_spec_repair_pass(
 
     let mut messages = vec![LlmMessage::User {
         content: format!(
-            "Target NeedsRepair finding(s) ({}):\n{payload_json}\n\nInspect `last_verification_repair_hint` and `last_verification_summary` (plus `fs_read` on `artifacts/<hash>` only if exact wire bytes are needed), then call `curate_findings` patching ONLY `finding_id` and `verification`.",
+            "Target NeedsRepair finding(s) ({}):\n{payload_json}\n\nInspect `last_verification_repair_hint` and `last_verification_summary` (plus `fs_read` on `artifacts/<hash>` only if exact wire bytes are needed), then call `curate_findings` patching `finding_id` plus `verification`, downward `severity_candidate` + narrowed `claim`, or `archive_reason`.",
             llm_needed_ids.join(", ")
         ),
     }];

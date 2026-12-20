@@ -270,6 +270,56 @@ pub(super) fn proxy_observation(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Extract the lowercased hostname from a proxy target (`host:port`, `http(s)://host/path`, or bare host).
+fn extract_proxy_target_host(target: &str) -> Option<String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(parsed) = url::Url::parse(trimmed)
+        && let Some(h) = parsed.host_str()
+    {
+        return Some(h.trim_end_matches('.').to_ascii_lowercase());
+    }
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let lc = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    (!lc.is_empty()).then_some(lc)
+}
+
+/// Well-known browser-internal background telemetry/sync/updater hosts that Chromium may probe
+/// even under `--disable-background-networking`. These are STILL strictly 403-blocked on
+/// `DenialKind::OutOfScope`, while deduplicated in `events.jsonl` to one audited record per
+/// host per proxy session so repeated background retries never flood the Case ledger.
+pub(crate) fn is_browser_telemetry_host(target: &str) -> bool {
+    let Some(host) = extract_proxy_target_host(target) else {
+        return false;
+    };
+    matches!(
+        host.as_str(),
+        "android.clients.google.com"
+            | "accounts.google.com"
+            | "content-autofill.googleapis.com"
+            | "update.googleapis.com"
+            | "clients2.google.com"
+            | "clientservices.googleapis.com"
+            | "optimizationguide-pa.googleapis.com"
+            | "safebrowsing.googleapis.com"
+            | "safebrowsingohttpgateway.googleapis.com"
+            | "mtalk.google.com"
+            | "chrome-variations.googleapis.com"
+            | "edgedl.me.gvt1.com"
+    )
+}
+
 pub(super) async fn refuse_proxy_request(
     state: &ProxyState,
     client_stream: &mut TcpStream,
@@ -282,30 +332,41 @@ pub(super) async fn refuse_proxy_request(
     endpoint: Option<EndpointObservation>,
     denial_kind: DenialKind,
 ) {
-    record_proxy_execution_async(
-        &state.store,
-        ExecutionRecord {
-            id: exec_id.to_string(),
-            actor: ActorRole::Runtime,
-            actor_id: "egress-proxy".into(),
-            tool: tool.into(),
-            target: Some(target),
-            args_preview: pattern_key,
-            status: ExecutionStatus::Denied,
-            exit_code: None,
-            artifact_hashes: BTreeSet::new(),
-            started_at_ms,
-            finished_at_ms: Some(now_ms()),
-            intent_id: None,
-            error: Some(error.to_string()),
-            endpoint,
-            intel_usage: None,
-            denial_kind: Some(denial_kind),
-            attempt_id: None,
-            capability_receipts: Vec::new(),
-        },
-    )
-    .await;
+    let suppress_duplicate_telemetry_ledger = denial_kind == DenialKind::OutOfScope
+        && is_browser_telemetry_host(&target)
+        && extract_proxy_target_host(&target).is_some_and(|host| {
+            state
+                .telemetry_denial_logged
+                .lock()
+                .map(|mut seen| !seen.insert(host))
+                .unwrap_or(false)
+        });
+    if !suppress_duplicate_telemetry_ledger {
+        record_proxy_execution_async(
+            &state.store,
+            ExecutionRecord {
+                id: exec_id.to_string(),
+                actor: ActorRole::Runtime,
+                actor_id: "egress-proxy".into(),
+                tool: tool.into(),
+                target: Some(target),
+                args_preview: pattern_key,
+                status: ExecutionStatus::Denied,
+                exit_code: None,
+                artifact_hashes: BTreeSet::new(),
+                started_at_ms,
+                finished_at_ms: Some(now_ms()),
+                intent_id: None,
+                error: Some(error.to_string()),
+                endpoint,
+                intel_usage: None,
+                denial_kind: Some(denial_kind),
+                attempt_id: None,
+                capability_receipts: Vec::new(),
+            },
+        )
+        .await;
+    }
     write_proxy_blocked_response(client_stream).await;
 }
 

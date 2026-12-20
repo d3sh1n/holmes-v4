@@ -21,6 +21,7 @@ fn print_cli_help() {
         "Holmes v{VERSION} CLI\n\
          Usage:\n  \
            holmes serve [--root DIR] [--host IP] [--port PORT] [--token TOKEN]   # Or positional: holmes serve [DIR] [PORT]\n  \
+           holmes tools <status|install|wordlists|doctor> [--root DIR] [--all] [--tool NAME] [--tier TIER] [--mirror URL]\n  \
            holmes browser <install|status|doctor> [--root DIR] [--mirror URL]     # Manage isolated standalone Chrome for Testing runtime\n  \
            holmes browser-pack [--root DIR]                          # Alias: package/download isolated browser runtime\n  \
            holmes bench tsec [OPTIONS]                               # Target-range testing adapter for TSecBench\n  \
@@ -153,6 +154,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tokio::spawn(async {
                 holmes_runtime::DockerSandbox::cleanup_all_orphan_containers().await;
             });
+            let _scheduler_handle =
+                holmes_server::scheduler::spawn_discovery_scheduler(state.clone());
             state.reconnect_saved_mcp_servers().await;
             let app = build_router(state);
 
@@ -178,6 +181,189 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             axum::serve(listener, app).await?;
+        }
+        "tools" => {
+            let sub = args.next().unwrap_or_else(|| "status".into());
+            let rest: Vec<String> = args.collect();
+            let mut root: Option<PathBuf> = None;
+            let mut mirror: Option<String> = None;
+            let mut selected_tools: Vec<String> = Vec::new();
+            let mut install_all = false;
+            let mut selected_tiers: Vec<holmes_kernel::WordlistTier> = Vec::new();
+            let mut i = 0usize;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--root" | "--data-dir" => {
+                        i += 1;
+                        let val = rest.get(i).ok_or("--root requires a directory path")?;
+                        root = Some(PathBuf::from(val));
+                    }
+                    "--mirror" => {
+                        i += 1;
+                        let val = rest.get(i).ok_or("--mirror requires a base URL")?;
+                        mirror = Some(val.clone());
+                    }
+                    "--all" => {
+                        install_all = true;
+                    }
+                    "--tool" => {
+                        i += 1;
+                        let val = rest.get(i).ok_or("--tool requires a tool name")?;
+                        for t in val.split(',') {
+                            let clean = t.trim().to_ascii_lowercase();
+                            if !clean.is_empty() {
+                                selected_tools.push(clean);
+                            }
+                        }
+                    }
+                    "--tier" => {
+                        i += 1;
+                        let val = rest
+                            .get(i)
+                            .ok_or("--tier requires quick | standard | deep | all")?;
+                        for part in val.split(',') {
+                            match part.trim().to_ascii_lowercase().as_str() {
+                                "quick" => selected_tiers.push(holmes_kernel::WordlistTier::Quick),
+                                "standard" => {
+                                    selected_tiers.push(holmes_kernel::WordlistTier::Standard)
+                                }
+                                "deep" => selected_tiers.push(holmes_kernel::WordlistTier::Deep),
+                                "all" => {
+                                    selected_tiers.push(holmes_kernel::WordlistTier::Quick);
+                                    selected_tiers.push(holmes_kernel::WordlistTier::Standard);
+                                    selected_tiers.push(holmes_kernel::WordlistTier::Deep);
+                                }
+                                other => {
+                                    return Err(format!(
+                                        "unknown wordlist tier '{other}' (expected quick|standard|deep|all)"
+                                    )
+                                    .into());
+                                }
+                            }
+                        }
+                    }
+                    "-h" | "--help" => {
+                        println!(
+                            "Usage: holmes tools <status|install|wordlists|doctor> [--root DIR] [--all] [--tool NAME] [--tier quick|standard|deep|all] [--mirror URL]"
+                        );
+                        return Ok(());
+                    }
+                    pos if !pos.starts_with('-') && root.is_none() => {
+                        root = Some(PathBuf::from(pos));
+                    }
+                    other => {
+                        return Err(
+                            format!("unknown argument '{other}' for `holmes tools {sub}`").into(),
+                        );
+                    }
+                }
+                i += 1;
+            }
+            let root = root.unwrap_or_else(default_platform_root);
+            match sub.as_str() {
+                "status" => {
+                    let st = holmes_runtime::local_toolchain_status(&root);
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                }
+                "doctor" => {
+                    let rep = holmes_runtime::local_toolchain_doctor(&root).await;
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                    if !rep.ok {
+                        std::process::exit(1);
+                    }
+                }
+                "install" => {
+                    let tools_to_install: Vec<String> = if install_all {
+                        holmes_runtime::ALL_MANAGED_DISCOVERY_TOOLS
+                            .iter()
+                            .map(|s| (*s).to_string())
+                            .collect()
+                    } else if selected_tools.is_empty() {
+                        holmes_runtime::CORE_DISCOVERY_TOOLS
+                            .iter()
+                            .map(|s| (*s).to_string())
+                            .collect()
+                    } else {
+                        selected_tools
+                    };
+                    let mut results = Vec::new();
+                    let mut any_failed = false;
+                    for t in tools_to_install {
+                        match holmes_runtime::install_managed_tool(
+                            &root,
+                            &t,
+                            mirror.as_deref(),
+                            None,
+                        )
+                        .await
+                        {
+                            Ok(st) => results.push(serde_json::json!({
+                                "tool": t,
+                                "ok": true,
+                                "status": st,
+                            })),
+                            Err(err) => {
+                                any_failed = true;
+                                results.push(serde_json::json!({
+                                    "tool": t,
+                                    "ok": false,
+                                    "error": err.to_string(),
+                                }));
+                            }
+                        }
+                    }
+                    println!("{}", serde_json::to_string_pretty(&results)?);
+                    if any_failed {
+                        std::process::exit(1);
+                    }
+                }
+                "wordlists" => {
+                    let tiers = if selected_tiers.is_empty() {
+                        vec![
+                            holmes_kernel::WordlistTier::Quick,
+                            holmes_kernel::WordlistTier::Standard,
+                        ]
+                    } else {
+                        selected_tiers
+                    };
+                    let mut results = Vec::new();
+                    let mut any_failed = false;
+                    for tier in tiers {
+                        match holmes_runtime::sync_managed_wordlist(
+                            &root,
+                            tier,
+                            mirror.as_deref(),
+                            None,
+                        )
+                        .await
+                        {
+                            Ok(st) => results.push(serde_json::json!({
+                                "tier": tier.as_str(),
+                                "ok": true,
+                                "status": st,
+                            })),
+                            Err(err) => {
+                                any_failed = true;
+                                results.push(serde_json::json!({
+                                    "tier": tier.as_str(),
+                                    "ok": false,
+                                    "error": err.to_string(),
+                                }));
+                            }
+                        }
+                    }
+                    println!("{}", serde_json::to_string_pretty(&results)?);
+                    if any_failed {
+                        std::process::exit(1);
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "unknown subcommand '{other}' for `holmes tools` (expected: status | install | wordlists | doctor)"
+                    )
+                    .into());
+                }
+            }
         }
         "browser" => {
             let sub = args.next().unwrap_or_else(|| "status".into());

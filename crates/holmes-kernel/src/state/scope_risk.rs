@@ -315,11 +315,119 @@ impl CaseState {
 
     /// True when `self.focus_targets` is non-empty AND `intent` carries a concrete target
     /// (`host` / `origin` / specific asset) that falls outside `self.focus_targets` (`#100` Item 5).
+    ///
+    /// Exemption: parent-Program SSO / `auth_session` unblocker intents whose target is in
+    /// authorized Case Scope AND either (a) yields a capability currently blocking a `Parked`
+    /// in-focus intent or open `Gap`, or (b) verifies/mints an unverified `auth_session` primitive
+    /// registered on that exact in-scope origin, remain claimable so cross-origin SSO/token
+    /// issuance can unblock focused targets.
     pub fn is_intent_out_of_focus(&self, intent: &Intent) -> bool {
-        intent
-            .target
-            .as_deref()
-            .is_some_and(|raw_t| self.is_target_str_out_of_focus(raw_t))
+        let Some(raw_t) = intent.target.as_deref() else {
+            return false;
+        };
+        if !self.is_target_str_out_of_focus(raw_t) {
+            return false;
+        }
+        if self.is_in_scope_prerequisite_unblocker(intent, raw_t) {
+            return false;
+        }
+        true
+    }
+
+    fn is_in_scope_prerequisite_unblocker(&self, intent: &Intent, raw_target: &str) -> bool {
+        let target_origins = crate::extract_target_web_origins(raw_target);
+        if target_origins.is_empty() {
+            return false;
+        }
+        let all_in_scope = target_origins.iter().all(|orig| {
+            url::Url::parse(orig).ok().is_some_and(|u| {
+                u.host_str()
+                    .is_some_and(|h| self.is_network_in_scope(h, u.port_or_known_default()))
+            })
+        });
+        if !all_in_scope {
+            return false;
+        }
+
+        fn yield_family_token(fam: &crate::CapabilityFamily) -> &str {
+            match fam {
+                crate::CapabilityFamily::AuthSession => "auth_session",
+                crate::CapabilityFamily::AdminPrivilege => "admin_privilege",
+                crate::CapabilityFamily::RequestSigner => "request_signer",
+                crate::CapabilityFamily::CipherInfoLeak => "cipher_info_leak",
+                crate::CapabilityFamily::SsrfPivot => "ssrf_pivot",
+                crate::CapabilityFamily::ArbitraryFileRead => "arbitrary_file_read",
+                crate::CapabilityFamily::SqlInjection => "sql_injection",
+                crate::CapabilityFamily::CodeExecution => "code_execution",
+                crate::CapabilityFamily::WorkflowHandle => "workflow_handle",
+                crate::CapabilityFamily::ClientIdentityOrFilterBypass => "filter_bypass",
+                crate::CapabilityFamily::CrossTenantStateWrite => "cross_tenant_state_write",
+                crate::CapabilityFamily::PathNormalizationBypass => "path_normalization_bypass",
+                crate::CapabilityFamily::Custom(s) => s.as_str(),
+            }
+        }
+
+        // (a) `expected_yields` produces a capability needed by an in-focus `Parked` intent or open `Gap`.
+        if !intent.expected_yields.is_empty() {
+            let unblocks_parked_focus = self.intents.values().any(|other| {
+                other.id != intent.id
+                    && other.status == crate::IntentStatus::Parked
+                    && other
+                        .target
+                        .as_deref()
+                        .is_none_or(|ot| !self.is_target_str_out_of_focus(ot))
+                    && other.required_capabilities.iter().any(|req_cap| {
+                        intent.expected_yields.iter().any(|y| {
+                            crate::cognition::capability_matches(
+                                yield_family_token(&y.family),
+                                req_cap,
+                            )
+                        })
+                    })
+            });
+            let unblocks_open_gap = self.gaps.values().any(|g| {
+                g.status == crate::GapStatus::Open
+                    && intent.expected_yields.iter().any(|y| {
+                        crate::cognition::capability_matches(
+                            yield_family_token(&y.family),
+                            &g.required_capability,
+                        )
+                    })
+            });
+            if unblocks_parked_focus || unblocks_open_gap {
+                return true;
+            }
+        }
+
+        // (b) Verifying or activating an unverified `auth_session` primitive pinned to this SSO/console origin.
+        let targets_unverified_auth_origin = self.primitives.values().any(|p| {
+            !p.verified
+                && !p.invalidated
+                && crate::cognition::capability_matches(&p.kind, "auth_session")
+                && crate::extract_target_web_origins(&p.target)
+                    .iter()
+                    .any(|po| target_origins.contains(po))
+        });
+        if targets_unverified_auth_origin
+            && (intent.risk_area.as_deref() == Some("authn_session")
+                || intent.expected_yields.iter().any(|y| {
+                    crate::cognition::capability_matches(
+                        yield_family_token(&y.family),
+                        "auth_session",
+                    )
+                })
+                || (matches!(
+                    intent.created_by_role,
+                    Some(ActorRole::Lead | ActorRole::Operator)
+                ) && matches!(
+                    intent.kind,
+                    crate::IntentKind::Verify | crate::IntentKind::Explore
+                )))
+        {
+            return true;
+        }
+
+        false
     }
 
     /// True when `intent` explicitly targets one of `self.focus_targets`.

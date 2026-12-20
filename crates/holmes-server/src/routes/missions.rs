@@ -26,7 +26,7 @@ use crate::{ActiveMissionProfile, AppState};
 
 #[derive(Deserialize, Default)]
 pub(super) struct StartMissionReq {
-    provider_id: Option<String>,
+    pub(super) provider_id: Option<String>,
     mission_mode: Option<holmes_kernel::MissionMode>,
     max_concurrent_workers: Option<u32>,
     enable_sandbox_proxy: Option<bool>,
@@ -95,6 +95,14 @@ pub(super) async fn start_mission(
     Path(id): Path<String>,
     Json(req): Json<StartMissionReq>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    start_mission_inner(state, id, req).await.map(Json)
+}
+
+pub(super) async fn start_mission_inner(
+    state: AppState,
+    id: String,
+    req: StartMissionReq,
+) -> std::result::Result<Value, (StatusCode, Json<Value>)> {
     let Some(broker) = state.ensure_live_broker(&id).await else {
         return Err(api_err(StatusCode::NOT_FOUND, "case not found"));
     };
@@ -222,11 +230,11 @@ pub(super) async fn start_mission(
                 });
             }
             let _ = live_handle.resize_worker_pool(req_effective_workers as usize);
-            return Ok(Json(json!({
+            return Ok(json!({
                 "started": true,
                 "hot_scaled": true,
                 "worker_count": req_effective_workers
-            })));
+            }));
         }
     }
 
@@ -511,7 +519,7 @@ pub(super) async fn start_mission(
         live.mission = Some(handle);
         live.active_profile = Some(active_profile);
     }
-    Ok(Json(json!({ "started": true })))
+    Ok(json!({ "started": true }))
 }
 
 pub(super) async fn stop_mission(

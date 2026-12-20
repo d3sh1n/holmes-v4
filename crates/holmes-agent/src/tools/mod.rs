@@ -438,7 +438,7 @@ impl ToolExecutor {
                 == Some(true);
             let err_msg = if hit_max_tokens {
                 format!(
-                    "Malformed or truncated JSON arguments for tool '{tool_name}' because generation hit the `max_tokens` output limit (`finish_reason=\"length\"`: {parse_err}). 因输出超限被截断，请勿原样重发超大参数：请拆小 `http_batch`，或先用 `fs_write` 将脚本落盘（一次性运行直接传 `fs_write(..., run_now_args=[...])`，通用工具再用 `crystallize_tool(source_path=...)` 注册）。"
+                    "Malformed or truncated JSON arguments for tool '{tool_name}' because generation hit the `max_tokens` output limit (`finish_reason=\"length\"`: {parse_err}). 因输出超限被截断，请勿原样重发超大参数：请将 `http_batch` 拆分为 `<= 6` 条且使用 `auth_profile` 引用凭证（勿在多条请求中重复内联数 KB 原始 Cookie/JWT），或先用 `fs_write` 将脚本落盘（一次性运行直接传 `fs_write(..., run_now_args=[...])`，通用工具再用 `crystallize_tool(source_path=...)` 注册）。"
                 )
             } else {
                 format!(

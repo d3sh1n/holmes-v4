@@ -18,7 +18,7 @@ mod scheduler;
 mod scope_risk;
 mod settlement;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -578,6 +578,80 @@ impl CaseState {
         out
     }
 
+    /// Pre-indexed view of `findings`, `risk_coverage`, settled `intents`, and `CoverageCell`
+    /// `evidence_links` keyed by `(normalized_origin_lc, path)` so batch `completion_audit()`
+    /// evaluates all audited surfaces in `O(S + F + R + I + L)` instead of `O(S * (F + R + I + L))`.
+    pub(crate) fn build_surface_coverage_preindex(&self) -> SurfaceCoveragePreindex<'_> {
+        let mut idx = SurfaceCoveragePreindex::default();
+        for f in self.findings.values() {
+            if f.status == FindingStatus::Rejected {
+                continue;
+            }
+            let pos = idx.findings.len();
+            idx.findings.push(f);
+            for s in f.covered_concrete_operation_surfaces() {
+                idx.insert_finding(&s, pos);
+            }
+            idx.insert_finding(&f.target, pos);
+        }
+        for entry in self.risk_coverage.values() {
+            let pos = idx.risk_coverage.len();
+            idx.risk_coverage.push(entry);
+            idx.insert_risk_coverage(&entry.surface_key, pos);
+        }
+        for intent in self.intents.values() {
+            if !matches!(
+                intent.status,
+                IntentStatus::Completed | IntentStatus::Exhausted | IntentStatus::Merged
+            ) {
+                continue;
+            }
+            let pos = idx.settled_intents.len();
+            idx.settled_intents.push(intent);
+            if let Some(ref t) = intent.target {
+                idx.insert_intent_surface(t, pos);
+            }
+            if let Some(ref dc) = intent.domain_cell {
+                idx.insert_intent_surface(dc, pos);
+            }
+            match &intent.settlement_verdict {
+                Some(SettlementVerdict::Narrowed {
+                    guard_evidence_hashes,
+                    ..
+                }) => {
+                    for h in guard_evidence_hashes {
+                        if let Some(obs) = self.resolve_observation_by_artifact(h) {
+                            let oo = normalize_web_origin_url(&obs.origin)
+                                .unwrap_or_else(|| obs.origin.trim().to_string())
+                                .to_ascii_lowercase();
+                            idx.insert_intent_origin_path(oo, obs.path_template, pos);
+                        }
+                    }
+                }
+                Some(SettlementVerdict::Opaque { raw_hashes, .. }) => {
+                    for h in raw_hashes {
+                        if let Some(obs) = self.resolve_observation_by_artifact(h) {
+                            let oo = normalize_web_origin_url(&obs.origin)
+                                .unwrap_or_else(|| obs.origin.trim().to_string())
+                                .to_ascii_lowercase();
+                            idx.insert_intent_origin_path(oo, obs.path_template, pos);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for link in &self.evidence_links {
+            if let EvidenceSubject::CoverageCell { key } = &link.subject {
+                let cell_surface = key.split('#').next().unwrap_or(key);
+                let pos = idx.evidence_links.len();
+                idx.evidence_links.push(link);
+                idx.insert_link(cell_surface, pos);
+            }
+        }
+        idx
+    }
+
     /// Unified deterministic query over `endpoints`, `penetration_ledger`, `risk_coverage`,
     /// `findings`, `intents`, and `evidence_links` (`8.3`, `13.2 #3`).
     pub fn evaluate_surface_coverage_level(
@@ -588,8 +662,28 @@ impl CaseState {
         operation: &str,
         risk_area: Option<&str>,
     ) -> CoverageEvidenceLevel {
+        self.evaluate_surface_coverage_level_with_preindex(
+            origin,
+            path_template,
+            method,
+            operation,
+            risk_area,
+            None,
+        )
+    }
+
+    pub(crate) fn evaluate_surface_coverage_level_with_preindex(
+        &self,
+        origin: &str,
+        path_template: &str,
+        method: &str,
+        operation: &str,
+        risk_area: Option<&str>,
+        preindex: Option<&SurfaceCoveragePreindex<'_>>,
+    ) -> CoverageEvidenceLevel {
         let norm_origin =
             normalize_web_origin_url(origin).unwrap_or_else(|| origin.trim().to_string());
+        let norm_origin_lc = norm_origin.to_ascii_lowercase();
         let pt_trimmed = path_template.trim();
         let pt_owned = if pt_trimmed.is_empty() {
             "/".to_string()
@@ -662,15 +756,12 @@ impl CaseState {
                 return false;
             }
             if url_or_path.starts_with("http://") || url_or_path.starts_with("https://") {
-                let Some(sk_orig) = normalize_web_origin_url(url_or_path) else {
+                let Some((sk_orig, parsed)) = parse_normalized_origin_and_url(url_or_path) else {
                     return false;
                 };
                 if !sk_orig.eq_ignore_ascii_case(&norm_origin) {
                     return false;
                 }
-                let Ok(parsed) = url::Url::parse(url_or_path) else {
-                    return false;
-                };
                 let sk_pt = endpoint_path_template(parsed.path());
                 let sk_pt = if sk_pt.is_empty() {
                     "/"
@@ -703,14 +794,14 @@ impl CaseState {
         let mut baseline_withdrawn = false;
 
         // 1. Inspect active Findings covering this surface.
-        for f in self.findings.values() {
+        let mut check_finding = |f: &Finding| -> Option<CoverageEvidenceLevel> {
             if f.status == FindingStatus::Rejected {
-                continue;
+                return None;
             }
             if let Some(ref want) = norm_area
                 && !f.class.matches_risk_area(want)
             {
-                continue;
+                return None;
             }
             let covers_surface = f
                 .covered_concrete_operation_surfaces()
@@ -718,22 +809,36 @@ impl CaseState {
                 .any(|s| surface_matches(s))
                 || surface_matches(&f.target);
             if !covers_surface {
-                continue;
+                return None;
             }
             if f.status == FindingStatus::Candidate
                 && let Some(last) = f.verifications.last()
                 && f.receipt_matches_current_contract(last)
                 && last.outcome == VerificationOutcome::PendingAsyncOob
             {
-                return CoverageEvidenceLevel::Inconclusive;
+                return Some(CoverageEvidenceLevel::Inconclusive);
             }
             has_differentiated = true;
+            None
+        };
+        if let Some(idx) = preindex {
+            for f in idx.candidate_findings(&norm_origin_lc, pt) {
+                if let Some(lvl) = check_finding(f) {
+                    return lvl;
+                }
+            }
+        } else {
+            for f in self.findings.values() {
+                if let Some(lvl) = check_finding(f) {
+                    return lvl;
+                }
+            }
         }
 
         // 2. Inspect `risk_coverage` entries for `(surface, risk_area)`.
-        for entry in self.risk_coverage.values() {
+        let mut check_risk_cov = |entry: &RiskCoverageEntry| -> Option<CoverageEvidenceLevel> {
             if !surface_matches(&entry.surface_key) || !area_matches(&entry.risk_area) {
-                continue;
+                return None;
             }
             match entry.outcome {
                 RiskCoverageOutcome::NotApplicable => {
@@ -753,7 +858,7 @@ impl CaseState {
                                     && last.outcome == VerificationOutcome::PendingAsyncOob
                             })
                         {
-                            return CoverageEvidenceLevel::Inconclusive;
+                            return Some(CoverageEvidenceLevel::Inconclusive);
                         }
                         has_differentiated = true;
                     }
@@ -801,6 +906,20 @@ impl CaseState {
                     }
                 }
             }
+            None
+        };
+        if let Some(idx) = preindex {
+            for entry in idx.candidate_risk_coverage(&norm_origin_lc, pt) {
+                if let Some(lvl) = check_risk_cov(entry) {
+                    return lvl;
+                }
+            }
+        } else {
+            for entry in self.risk_coverage.values() {
+                if let Some(lvl) = check_risk_cov(entry) {
+                    return lvl;
+                }
+            }
         }
 
         if saw_needs_follow_up {
@@ -813,18 +932,18 @@ impl CaseState {
         // 3. Inspect `SettlementVerdict` on settled intents targeting this surface.
         let mut latest_opaque_rev: Option<u64> = None;
         let mut latest_settled_rev: Option<u64> = None;
-        for intent in self.intents.values() {
+        let mut check_intent = |intent: &Intent| {
             if !matches!(
                 intent.status,
                 IntentStatus::Completed | IntentStatus::Exhausted | IntentStatus::Merged
             ) {
-                continue;
+                return;
             }
             if norm_area.is_some()
                 && let Some(ref ira) = intent.risk_area
                 && !area_matches(ira)
             {
-                continue;
+                return;
             }
             let target_matches = intent.target.as_deref().is_some_and(&surface_matches)
                 || intent.domain_cell.as_deref().is_some_and(&surface_matches);
@@ -896,11 +1015,20 @@ impl CaseState {
                 }
                 _ => {}
             }
+        };
+        if let Some(idx) = preindex {
+            for intent in idx.candidate_intents(&norm_origin_lc, pt) {
+                check_intent(intent);
+            }
+        } else {
+            for intent in self.intents.values() {
+                check_intent(intent);
+            }
         }
 
         // 4. Inspect `EvidenceLink`s referencing `CoverageCell` on this surface.
         let mut cell_relations: BTreeSet<EvidenceRelation> = BTreeSet::new();
-        for link in &self.evidence_links {
+        let mut check_link = |link: &EvidenceLink| {
             if let EvidenceSubject::CoverageCell { key } = &link.subject {
                 let cell_surface = key.split('#').next().unwrap_or(key);
                 let cell_area = key.split_once('#').map(|(_, a)| a);
@@ -910,10 +1038,19 @@ impl CaseState {
                         && !self.is_obs_default_business_success(&obs)
                     {
                         baseline_withdrawn = true;
-                        continue;
+                        return;
                     }
                     cell_relations.insert(link.relation);
                 }
+            }
+        };
+        if let Some(idx) = preindex {
+            for link in idx.candidate_links(&norm_origin_lc, pt) {
+                check_link(link);
+            }
+        } else {
+            for link in &self.evidence_links {
+                check_link(link);
             }
         }
         if cell_relations.contains(&EvidenceRelation::OwnerBaseline)
@@ -1023,14 +1160,9 @@ impl CaseState {
             }
         }
 
-        // Also scan `method_wire_index` in case specific operations were observed on wire.
-        for ((orig, idx_pt, idx_m), bucket) in &self.method_wire_index {
-            if !orig.eq_ignore_ascii_case(&norm_origin) || idx_pt != pt {
-                continue;
-            }
-            if !m_up.is_empty() && m_up != "*" && !idx_m.eq_ignore_ascii_case(&m_up) {
-                continue;
-            }
+        // Also inspect `method_wire_index` in O(log N) via exact `get` (concrete method) or
+        // `BTreeMap::range` (wildcard method) instead of scanning the entire map per surface.
+        let mut inspect_wire_bucket = |bucket: &[EndpointObservation]| {
             for obs in bucket {
                 if norm_op != EndpointObservation::DEFAULT_OPERATION
                     && !obs.effective_operation().eq_ignore_ascii_case(&norm_op)
@@ -1054,6 +1186,20 @@ impl CaseState {
                         saw_handler_status_on_wire = true;
                     }
                 }
+            }
+        };
+        if !m_up.is_empty() && m_up != "*" {
+            let key = (norm_origin.clone(), pt.to_string(), m_up.clone());
+            if let Some(bucket) = self.method_wire_index.get(&key) {
+                inspect_wire_bucket(bucket);
+            }
+        } else {
+            let start = (norm_origin.clone(), pt.to_string(), String::new());
+            for ((orig, idx_pt, _), bucket) in self.method_wire_index.range(start..) {
+                if orig != &norm_origin || idx_pt != pt {
+                    break;
+                }
+                inspect_wire_bucket(bucket);
             }
         }
 
@@ -1213,5 +1359,264 @@ impl CaseState {
         self.policy
             .origin_session_peers
             .retain(|_, peers| !peers.is_empty());
+    }
+}
+
+fn parse_normalized_origin_and_url(raw: &str) -> Option<(String, url::Url)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('*')
+        || trimmed.contains(',')
+        || trimmed.contains(';')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if host.is_empty() || host.contains('*') {
+        return None;
+    }
+    let origin = match parsed.port() {
+        Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+        None => format!("{}://{host}", parsed.scheme()),
+    };
+    Some((origin, parsed))
+}
+
+enum ParsedSurfaceIndexKey {
+    OriginPath {
+        origin_lc: String,
+        pt: String,
+        raw_path: Option<String>,
+    },
+    PathOnly {
+        pt: String,
+        raw_path: Option<String>,
+    },
+}
+
+fn parse_surface_index_key(raw_sk: &str) -> Option<ParsedSurfaceIndexKey> {
+    let trimmed = raw_sk.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_op = if let Some(rest) = trimmed.strip_suffix(']')
+        && let Some((head, _)) = rest.rsplit_once(" [")
+    {
+        head.trim()
+    } else {
+        trimmed
+    };
+    let url_or_path = match without_op.split_once(' ') {
+        Some((m_tok, rest))
+            if matches!(
+                m_tok.trim().to_ascii_uppercase().as_str(),
+                "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "*"
+            ) =>
+        {
+            rest.trim()
+        }
+        _ => without_op,
+    };
+    if url_or_path.starts_with("http://") || url_or_path.starts_with("https://") {
+        let (sk_orig, parsed) = parse_normalized_origin_and_url(url_or_path)?;
+        let raw_p = parsed.path();
+        let sk_pt_raw = endpoint_path_template(raw_p);
+        let pt = if sk_pt_raw.is_empty() {
+            "/".to_string()
+        } else {
+            sk_pt_raw
+        };
+        let raw_path = (raw_p != pt).then(|| raw_p.to_string());
+        Some(ParsedSurfaceIndexKey::OriginPath {
+            origin_lc: sk_orig.to_ascii_lowercase(),
+            pt,
+            raw_path,
+        })
+    } else if url_or_path.starts_with('/') {
+        let before_q = url_or_path.split('?').next().unwrap_or(url_or_path);
+        let pt = endpoint_path_template(before_q);
+        let raw_path = (before_q != pt).then(|| before_q.to_string());
+        Some(ParsedSurfaceIndexKey::PathOnly { pt, raw_path })
+    } else {
+        None
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SurfaceCoveragePreindex<'a> {
+    findings: Vec<&'a Finding>,
+    findings_by_origin: HashMap<String, HashMap<String, Vec<usize>>>,
+    findings_path_only: HashMap<String, Vec<usize>>,
+
+    risk_coverage: Vec<&'a RiskCoverageEntry>,
+    risk_by_origin: HashMap<String, HashMap<String, Vec<usize>>>,
+    risk_path_only: HashMap<String, Vec<usize>>,
+
+    settled_intents: Vec<&'a Intent>,
+    intents_by_origin: HashMap<String, HashMap<String, Vec<usize>>>,
+    intents_path_only: HashMap<String, Vec<usize>>,
+
+    evidence_links: Vec<&'a EvidenceLink>,
+    links_by_origin: HashMap<String, HashMap<String, Vec<usize>>>,
+    links_path_only: HashMap<String, Vec<usize>>,
+}
+
+impl<'a> SurfaceCoveragePreindex<'a> {
+    fn push_dedup(vec: &mut Vec<usize>, pos: usize) {
+        if vec.last() != Some(&pos) && !vec.contains(&pos) {
+            vec.push(pos);
+        }
+    }
+
+    fn insert_into(
+        by_origin: &mut HashMap<String, HashMap<String, Vec<usize>>>,
+        path_only: &mut HashMap<String, Vec<usize>>,
+        raw_sk: &str,
+        pos: usize,
+    ) {
+        match parse_surface_index_key(raw_sk) {
+            Some(ParsedSurfaceIndexKey::OriginPath {
+                origin_lc,
+                pt,
+                raw_path,
+            }) => {
+                let inner = by_origin.entry(origin_lc).or_default();
+                Self::push_dedup(inner.entry(pt).or_default(), pos);
+                if let Some(rp) = raw_path {
+                    Self::push_dedup(inner.entry(rp).or_default(), pos);
+                }
+            }
+            Some(ParsedSurfaceIndexKey::PathOnly { pt, raw_path }) => {
+                Self::push_dedup(path_only.entry(pt).or_default(), pos);
+                if let Some(rp) = raw_path {
+                    Self::push_dedup(path_only.entry(rp).or_default(), pos);
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn insert_finding(&mut self, raw_sk: &str, pos: usize) {
+        Self::insert_into(
+            &mut self.findings_by_origin,
+            &mut self.findings_path_only,
+            raw_sk,
+            pos,
+        );
+    }
+
+    fn insert_risk_coverage(&mut self, raw_sk: &str, pos: usize) {
+        Self::insert_into(
+            &mut self.risk_by_origin,
+            &mut self.risk_path_only,
+            raw_sk,
+            pos,
+        );
+    }
+
+    fn insert_intent_surface(&mut self, raw_sk: &str, pos: usize) {
+        Self::insert_into(
+            &mut self.intents_by_origin,
+            &mut self.intents_path_only,
+            raw_sk,
+            pos,
+        );
+    }
+
+    fn insert_intent_origin_path(&mut self, origin_lc: String, pt: String, pos: usize) {
+        let inner = self.intents_by_origin.entry(origin_lc).or_default();
+        Self::push_dedup(inner.entry(pt).or_default(), pos);
+    }
+
+    fn insert_link(&mut self, raw_sk: &str, pos: usize) {
+        Self::insert_into(
+            &mut self.links_by_origin,
+            &mut self.links_path_only,
+            raw_sk,
+            pos,
+        );
+    }
+
+    fn candidates<'b, T>(
+        items: &'b [&'a T],
+        by_origin: &'b HashMap<String, HashMap<String, Vec<usize>>>,
+        path_only: &'b HashMap<String, Vec<usize>>,
+        origin_lc: &str,
+        pt: &str,
+    ) -> impl Iterator<Item = &'a T> + 'b {
+        let orig_slice = by_origin
+            .get(origin_lc)
+            .and_then(|m| m.get(pt))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let path_slice = path_only.get(pt).map(Vec::as_slice).unwrap_or(&[]);
+        orig_slice
+            .iter()
+            .chain(path_slice.iter())
+            .map(move |&idx| items[idx])
+    }
+
+    fn candidate_findings<'b>(
+        &'b self,
+        origin_lc: &str,
+        pt: &str,
+    ) -> impl Iterator<Item = &'a Finding> + 'b {
+        Self::candidates(
+            &self.findings,
+            &self.findings_by_origin,
+            &self.findings_path_only,
+            origin_lc,
+            pt,
+        )
+    }
+
+    fn candidate_risk_coverage<'b>(
+        &'b self,
+        origin_lc: &str,
+        pt: &str,
+    ) -> impl Iterator<Item = &'a RiskCoverageEntry> + 'b {
+        Self::candidates(
+            &self.risk_coverage,
+            &self.risk_by_origin,
+            &self.risk_path_only,
+            origin_lc,
+            pt,
+        )
+    }
+
+    fn candidate_intents<'b>(
+        &'b self,
+        origin_lc: &str,
+        pt: &str,
+    ) -> impl Iterator<Item = &'a Intent> + 'b {
+        Self::candidates(
+            &self.settled_intents,
+            &self.intents_by_origin,
+            &self.intents_path_only,
+            origin_lc,
+            pt,
+        )
+    }
+
+    fn candidate_links<'b>(
+        &'b self,
+        origin_lc: &str,
+        pt: &str,
+    ) -> impl Iterator<Item = &'a EvidenceLink> + 'b {
+        Self::candidates(
+            &self.evidence_links,
+            &self.links_by_origin,
+            &self.links_path_only,
+            origin_lc,
+            pt,
+        )
     }
 }

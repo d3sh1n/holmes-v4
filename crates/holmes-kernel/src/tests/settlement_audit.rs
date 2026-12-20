@@ -2161,3 +2161,591 @@ fn wave1_module_map_recon_mapped_and_narrowed_csrf_strictness() {
         "Expected missing x-csrf-token rejection, got: {err_msg}"
     );
 }
+
+#[test]
+fn non_secret_cookie_pair_and_opaque_pivot_auth_breakthrough_reset() {
+    use crate::{
+        OpaqueBlockerKind, Primitive, SettlementVerdict, extract_auth_profiles_secret_literals,
+        is_non_secret_cookie_pair,
+    };
+
+    // 1. Multi-cookie secret extraction skips preference/region/locale/telemetry pairs
+    //    while preserving real session/CSRF/JWT tokens.
+    assert!(is_non_secret_cookie_pair("iaas_global_region", "eu-west"));
+    assert!(is_non_secret_cookie_pair("user_locale", "en-US"));
+    assert!(is_non_secret_cookie_pair("utm_campaign", "spring-launch"));
+    assert!(is_non_secret_cookie_pair("Path", "/admin"));
+    assert!(!is_non_secret_cookie_pair(
+        "session_id",
+        "tok_live_9f8a7b6c5d4e"
+    ));
+    assert!(!is_non_secret_cookie_pair(
+        "region_note",
+        "eyJhbGciOiJSUzI1NiJ9.cGF5bG9hZDEyMzQ1Njc4.signature999"
+    ));
+
+    let vault_json = serde_json::json!([{
+        "id": "root_a",
+        "header_name": "Cookie",
+        "header_value": "iaas_global_region=eu-central; user_locale=en-US; csrfToken=csrf_val_99887766; userInfo=eyJhbGciOiJSUzI1NiJ9.cGF5bG9hZDEyMzQ1Njc4.signature999"
+    }]);
+    let lits = extract_auth_profiles_secret_literals(&vault_json, 6);
+    assert!(
+        !lits.iter().any(|s| s == "eu-central" || s == "en-US"),
+        "Non-secret region/locale cookie values must not be extracted as secrets: {lits:?}"
+    );
+    assert!(
+        !lits.iter().any(|s| s == "csrfToken" || s == "userInfo"),
+        "Cookie names must not be extracted as secrets: {lits:?}"
+    );
+    assert!(
+        lits.iter().any(|s| s == "csrf_val_99887766"),
+        "Real CSRF secret must remain protected: {lits:?}"
+    );
+    assert!(
+        lits.iter()
+            .any(|s| s == "eyJhbGciOiJSUzI1NiJ9.cGF5bG9hZDEyMzQ1Njc4.signature999"),
+        "Real JWT secret must remain protected: {lits:?}"
+    );
+
+    // 2. Pre-auth Opaque settlements do NOT burn surface retry quota after a verified AuthSession
+    //    primitive lands on the same origin.
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path().join("case-opaque-auth-reset"));
+    let origin = "https://console.example.test";
+    store
+        .open_case(
+            "case-opaque-auth-reset",
+            "Verify opaque_pivot_count_for_surface resets after verified AuthSession breakthrough",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.into(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+
+    for idx in 1..=2 {
+        store
+            .upsert_intent(
+                ActorRole::Worker,
+                "w1",
+                Intent {
+                    id: format!("int-preauth-opaque-{idx}"),
+                    title: format!("Pre-auth probe {idx}"),
+                    description: "Hit pre-auth wall".into(),
+                    kind: IntentKind::DeepDive,
+                    target: Some(origin.into()),
+                    status: IntentStatus::Completed,
+                    settlement_verdict: Some(SettlementVerdict::Opaque {
+                        blocker: OpaqueBlockerKind::Auth401Expired,
+                        pivot_plan: "Need valid console session".into(),
+                        raw_hashes: BTreeSet::new(),
+                    }),
+                    ..Intent::default()
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        store
+            .read_arc()
+            .unwrap()
+            .opaque_pivot_count_for_surface(origin),
+        2
+    );
+
+    let auth_art = store
+        .store_artifact(
+            ActorRole::Worker,
+            "w1",
+            "application/json",
+            "identity-200",
+            br#"{"ok":true,"role":"admin"}"#,
+        )
+        .unwrap();
+    store
+        .record_primitive(
+            ActorRole::Worker,
+            "w1",
+            Primitive {
+                id: "prim-auth-console-live".into(),
+                kind: "auth_session".into(),
+                target: origin.into(),
+                summary: "Verified live console session".into(),
+                conditions: Vec::new(),
+                artifact_hashes: [auth_art.hash].into(),
+                reusable_tool_id: None,
+                verified: true,
+                invalidated: false,
+                invalidated_reason: None,
+                recorded_at_revision: 0,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .read_arc()
+            .unwrap()
+            .opaque_pivot_count_for_surface(origin),
+        0,
+        "Verified AuthSession primitive must reset pre-auth Opaque pivot count on the origin"
+    );
+}
+
+#[test]
+fn rsi_cycle5_overview_memoization_and_o1_artifact_observation_lookup() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path().join("case-overview-memo"));
+    let origin = "https://perf.example.test";
+    store
+        .open_case(
+            "case-overview-memo",
+            "Verify overview OnceLock memoization and O(1) resolve_observation_by_artifact",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.into(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+
+    // 1. Store one HTTP observation artifact + one auxiliary execution artifact + one non-HTTP artifact.
+    let http_art = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "runtime",
+            "application/json",
+            "http-resp.json",
+            br#"{"status":"ok"}"#,
+        )
+        .unwrap();
+    let aux_art = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "runtime",
+            "text/plain",
+            "http-trace.txt",
+            b"trace line",
+        )
+        .unwrap();
+    let non_http_art = store
+        .store_artifact(
+            ActorRole::Worker,
+            "worker-1",
+            "text/plain",
+            "local-note.txt",
+            b"non-http artifact",
+        )
+        .unwrap();
+
+    let mut obs = super::common::ledger_obs(
+        "GET",
+        "/api/ping",
+        "anon",
+        Some(200),
+        EndpointSignal::Allowed,
+        true,
+    );
+    obs.origin = origin.into();
+    obs.artifact_hash = Some(http_art.hash.clone());
+    obs.execution_id = Some("exec-http-1".into());
+
+    store
+        .record_execution(ExecutionRecord {
+            id: "exec-http-1".into(),
+            actor: ActorRole::Worker,
+            actor_id: "worker-1".into(),
+            tool: "http_request".into(),
+            target: Some(format!("{origin}/api/ping")),
+            args_preview: "GET /api/ping".into(),
+            status: ExecutionStatus::Succeeded,
+            exit_code: Some(200),
+            artifact_hashes: [http_art.hash.clone(), aux_art.hash.clone()].into(),
+            started_at_ms: 0,
+            finished_at_ms: Some(1),
+            intent_id: None,
+            error: None,
+            endpoint: Some(obs),
+            intel_usage: None,
+            denial_kind: None,
+            attempt_id: None,
+            capability_receipts: Vec::new(),
+        })
+        .unwrap();
+
+    let st = store.read_arc().unwrap();
+    assert!(st.initialized);
+    assert_eq!(
+        st.resolve_observation_by_artifact(&http_art.hash)
+            .map(|o| o.path_template),
+        Some("/api/ping".to_string()),
+        "primary observation artifact hash must resolve in O(1)"
+    );
+    assert_eq!(
+        st.resolve_observation_by_artifact(&aux_art.hash)
+            .map(|o| o.path_template),
+        Some("/api/ping".to_string()),
+        "secondary execution artifact hash must resolve in O(1)"
+    );
+    assert!(
+        st.resolve_observation_by_artifact(&non_http_art.hash)
+            .is_none(),
+        "non-HTTP artifact hash must return None immediately on initialized state"
+    );
+
+    // 2. `CaseStore::overview()` memoizes per ledger stamp and invalidates immediately on append.
+    let ov1 = store.overview().unwrap();
+    let ov2 = store.overview().unwrap();
+    assert_eq!(ov1.revision, ov2.revision);
+    assert_eq!(ov1.open_intents_count, ov2.open_intents_count);
+    assert_eq!(ov1.open_intents_count, 0);
+
+    store
+        .upsert_intent(
+            ActorRole::Strategist,
+            "strategist-1",
+            Intent {
+                id: "int-memo-check".into(),
+                title: "Audit /api/ping".into(),
+                description: "Verify cache invalidates when ledger grows".into(),
+                kind: IntentKind::DeepDive,
+                target: Some(origin.into()),
+                status: IntentStatus::Open,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    let ov3 = store.overview().unwrap();
+    assert!(
+        ov3.revision > ov1.revision,
+        "overview revision must advance after ledger append"
+    );
+    assert_eq!(
+        ov3.open_intents_count, 1,
+        "overview cache must invalidate immediately on ledger append"
+    );
+}
+
+#[test]
+fn rsi_cycle6_surface_coverage_preindex_matches_direct_evaluation_across_all_levels() {
+    use crate::attempt::{
+        CoverageEvidenceLevel, EvidenceLink, EvidenceRelation, EvidenceSubject,
+    };
+    use crate::cognition::{OpaqueBlockerKind, SettlementVerdict};
+    use crate::model::{RiskCoverageEntry, RiskCoverageOutcome};
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path().join("case-preindex-parity"));
+    let origin = "https://parity.example.test";
+    store
+        .open_case(
+            "case-preindex-parity",
+            "Verify SurfaceCoveragePreindex matches direct evaluate_surface_coverage_level",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.into(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+
+    let ok_art = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "runtime",
+            "application/json",
+            "ok-200.json",
+            br#"{"ok":true}"#,
+        )
+        .unwrap();
+    let ok_post_art = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "runtime",
+            "application/json",
+            "ok-post-200.json",
+            br#"{"updated":true}"#,
+        )
+        .unwrap();
+    let deny_art = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "runtime",
+            "application/json",
+            "deny-403.json",
+            br#"{"error":"forbidden"}"#,
+        )
+        .unwrap();
+
+    // 1. Wire observation on GET /api/orders/{id} (200), POST /api/orders/{id} (owner 200 + cross-user 403)
+    let mut obs_ok = super::common::ledger_obs(
+        "GET",
+        "/api/orders/123",
+        "user_a",
+        Some(200),
+        EndpointSignal::Allowed,
+        true,
+    );
+    obs_ok.origin = origin.into();
+    obs_ok.artifact_hash = Some(ok_art.hash.clone());
+    store
+        .record_execution(ExecutionRecord {
+            id: "exec-ok".into(),
+            actor: ActorRole::Worker,
+            actor_id: "w1".into(),
+            tool: "http_request".into(),
+            target: Some(format!("{origin}/api/orders/123")),
+            args_preview: "GET /api/orders/123".into(),
+            status: ExecutionStatus::Succeeded,
+            exit_code: Some(200),
+            artifact_hashes: [ok_art.hash.clone()].into(),
+            started_at_ms: 1,
+            finished_at_ms: Some(2),
+            intent_id: None,
+            error: None,
+            endpoint: Some(obs_ok),
+            intel_usage: None,
+            denial_kind: None,
+            attempt_id: None,
+            capability_receipts: Vec::new(),
+        })
+        .unwrap();
+
+    let mut obs_post_ok = super::common::ledger_obs(
+        "POST",
+        "/api/orders/123",
+        "user_a",
+        Some(200),
+        EndpointSignal::Allowed,
+        true,
+    );
+    obs_post_ok.origin = origin.into();
+    obs_post_ok.artifact_hash = Some(ok_post_art.hash.clone());
+    store
+        .record_execution(ExecutionRecord {
+            id: "exec-post-ok".into(),
+            actor: ActorRole::Worker,
+            actor_id: "w1".into(),
+            tool: "http_request".into(),
+            target: Some(format!("{origin}/api/orders/123")),
+            args_preview: "POST /api/orders/123".into(),
+            status: ExecutionStatus::Succeeded,
+            exit_code: Some(200),
+            artifact_hashes: [ok_post_art.hash.clone()].into(),
+            started_at_ms: 2,
+            finished_at_ms: Some(3),
+            intent_id: None,
+            error: None,
+            endpoint: Some(obs_post_ok),
+            intel_usage: None,
+            denial_kind: None,
+            attempt_id: None,
+            capability_receipts: Vec::new(),
+        })
+        .unwrap();
+
+    let mut obs_deny = super::common::ledger_obs(
+        "POST",
+        "/api/orders/123",
+        "user_b",
+        Some(403),
+        EndpointSignal::AuthWall,
+        true,
+    );
+    obs_deny.origin = origin.into();
+    obs_deny.artifact_hash = Some(deny_art.hash.clone());
+    store
+        .record_execution(ExecutionRecord {
+            id: "exec-deny".into(),
+            actor: ActorRole::Worker,
+            actor_id: "w1".into(),
+            tool: "http_request".into(),
+            target: Some(format!("{origin}/api/orders/123")),
+            args_preview: "POST /api/orders/123".into(),
+            status: ExecutionStatus::Succeeded,
+            exit_code: Some(403),
+            artifact_hashes: [deny_art.hash.clone()].into(),
+            started_at_ms: 3,
+            finished_at_ms: Some(4),
+            intent_id: None,
+            error: None,
+            endpoint: Some(obs_deny),
+            intel_usage: None,
+            denial_kind: None,
+            attempt_id: None,
+            capability_receipts: Vec::new(),
+        })
+        .unwrap();
+
+    // 2. RiskCoverage entries: RuledOut (absolute URL), NotApplicable (path-only), NeedsFollowUp
+    store
+        .record_risk_coverage(
+            ActorRole::Worker,
+            "w1",
+            RiskCoverageEntry {
+                surface_key: format!("POST {origin}/api/orders/{{id}}"),
+                risk_area: "idor_bac".into(),
+                outcome: RiskCoverageOutcome::RuledOut,
+                reason: "Owner control 200 vs cross-user 403".into(),
+                artifact_hashes: [deny_art.hash.clone()].into(),
+                finding_id: None,
+                owner_control_artifact_hash: Some(ok_post_art.hash.clone()),
+                readback_artifact_hash: None,
+                inferred_guard_mechanism: Some("owner_check".into()),
+                recorded_by: "w1".into(),
+                updated_at_revision: 0,
+            },
+        )
+        .unwrap();
+    store
+        .record_risk_coverage(
+            ActorRole::Worker,
+            "w1",
+            RiskCoverageEntry {
+                surface_key: "GET /api/health".into(),
+                risk_area: "idor_bac".into(),
+                outcome: RiskCoverageOutcome::NotApplicable,
+                reason: "Public health endpoint".into(),
+                artifact_hashes: BTreeSet::new(),
+                finding_id: None,
+                owner_control_artifact_hash: None,
+                readback_artifact_hash: None,
+                inferred_guard_mechanism: None,
+                recorded_by: "w1".into(),
+                updated_at_revision: 0,
+            },
+        )
+        .unwrap();
+    store
+        .record_risk_coverage(
+            ActorRole::Worker,
+            "w1",
+            RiskCoverageEntry {
+                surface_key: format!("PUT {origin}/api/settings"),
+                risk_area: "idor_bac".into(),
+                outcome: RiskCoverageOutcome::NeedsFollowUp,
+                reason: "Needs second principal".into(),
+                artifact_hashes: BTreeSet::new(),
+                finding_id: None,
+                owner_control_artifact_hash: None,
+                readback_artifact_hash: None,
+                inferred_guard_mechanism: None,
+                recorded_by: "w1".into(),
+                updated_at_revision: 0,
+            },
+        )
+        .unwrap();
+
+    // 3. Settled Narrowed intent via guard_evidence_hashes + Opaque intent via target
+    store
+        .upsert_intent(
+            ActorRole::Strategist,
+            "s1",
+            Intent {
+                id: "int-narrowed-hash".into(),
+                title: "Narrowed by artifact hash".into(),
+                description: "Settled".into(),
+                kind: IntentKind::DeepDive,
+                target: Some(origin.into()),
+                status: IntentStatus::Completed,
+                settlement_verdict: Some(SettlementVerdict::Narrowed {
+                    guard_evidence_hashes: [deny_art.hash.clone()].into(),
+                    owner_control_artifact_hash: Some(ok_post_art.hash.clone()),
+                    canary_artifact_hash: None,
+                    readback_artifact_hash: None,
+                    charter_ref: None,
+                    inferred_guard_mechanism: "Owner check enforced".into(),
+                    open_seams: Vec::new(),
+                }),
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    store
+        .upsert_intent(
+            ActorRole::Strategist,
+            "s1",
+            Intent {
+                id: "int-opaque-surface".into(),
+                title: "Opaque surface".into(),
+                description: "Blocked".into(),
+                kind: IntentKind::DeepDive,
+                target: Some(format!("DELETE {origin}/api/secret")),
+                status: IntentStatus::Completed,
+                settlement_verdict: Some(SettlementVerdict::Opaque {
+                    blocker: OpaqueBlockerKind::Auth401Expired,
+                    pivot_plan: "Refresh".into(),
+                    raw_hashes: BTreeSet::new(),
+                }),
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+
+    // 4. CoverageCell EvidenceLinks (OwnerBaseline + Attacker -> Differentiated)
+    store
+        .link_evidence(
+            ActorRole::Worker,
+            "w1",
+            vec![
+                EvidenceLink {
+                    attempt_id: "att-parity-1".into(),
+                    execution_id: "exec-ok".into(),
+                    subject: EvidenceSubject::CoverageCell {
+                        key: format!("GET {origin}/api/invoices/42#idor_bac"),
+                    },
+                    artifact_hash: ok_art.hash.clone(),
+                    relation: EvidenceRelation::OwnerBaseline,
+                    note: None,
+                },
+                EvidenceLink {
+                    attempt_id: "att-parity-1".into(),
+                    execution_id: "exec-deny".into(),
+                    subject: EvidenceSubject::CoverageCell {
+                        key: format!("GET {origin}/api/invoices/42#idor_bac"),
+                    },
+                    artifact_hash: deny_art.hash.clone(),
+                    relation: EvidenceRelation::Attacker,
+                    note: None,
+                },
+            ],
+        )
+        .unwrap();
+
+    let st = store.read_arc().unwrap();
+    let preindex = st.build_surface_coverage_preindex();
+    assert!(st.has_positive_baseline_for_method(origin, "/api/orders/{id}", "GET"));
+    assert!(!st.has_positive_baseline_for_method(origin, "/api/orders/{id}", "DELETE"));
+
+    let cases = [
+        (origin, "/api/orders/{id}", "POST", "*", None, CoverageEvidenceLevel::RuledOut),
+        (origin, "/api/orders/{id}", "GET", "*", None, CoverageEvidenceLevel::Reached),
+        (origin, "/api/orders/{id}", "*", "*", None, CoverageEvidenceLevel::RuledOut),
+        (origin, "/api/health", "GET", "*", None, CoverageEvidenceLevel::NotApplicable),
+        (origin, "/api/settings", "PUT", "*", None, CoverageEvidenceLevel::Inconclusive),
+        (origin, "/api/secret", "DELETE", "*", None, CoverageEvidenceLevel::Inconclusive),
+        (origin, "/api/invoices/{id}", "GET", "*", None, CoverageEvidenceLevel::Differentiated),
+        (origin, "/static/app.js", "GET", "*", None, CoverageEvidenceLevel::NotApplicable),
+        (origin, "/api/unseen", "GET", "*", None, CoverageEvidenceLevel::Discovered),
+    ];
+    for (orig, pt, meth, op, area, expected) in cases {
+        let direct = st.evaluate_surface_coverage_level(orig, pt, meth, op, area);
+        let indexed = st.evaluate_surface_coverage_level_with_preindex(
+            orig,
+            pt,
+            meth,
+            op,
+            area,
+            Some(&preindex),
+        );
+        assert_eq!(
+            direct, indexed,
+            "Preindex diverged from direct evaluation for ({orig}, {pt}, {meth}, {op})"
+        );
+        assert_eq!(
+            indexed, expected,
+            "Unexpected coverage level for ({orig}, {pt}, {meth}, {op})"
+        );
+    }
+}

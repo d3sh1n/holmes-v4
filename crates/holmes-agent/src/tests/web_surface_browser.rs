@@ -3065,6 +3065,63 @@ async fn issue_93_intel_guard_synergy_and_native_browser_tools() {
         "expected IntelGuard block on browser_eval, got: {}",
         leaked_eval.content
     );
+    assert!(
+        leaked_eval.content.contains("auth_profile"),
+        "browser IntelGuard error must include actionable auth_profile hint: {}",
+        leaked_eval.content
+    );
+
+    // Untainted in-scope `browser_replay`: `find` (local match-and-remove pattern) matching a
+    // Vault secret MUST NOT trigger IntelGuard (so CSRF token-mutation negative tests work),
+    // while putting a Vault secret in `replace_with` MUST remain strictly blocked!
+    let untainted_ctx = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-csrf-replay".into(),
+        active_intent_id: Some("int-untainted-csrf".into()),
+        ..Default::default()
+    };
+    let nav_csrf = exec
+        .execute(
+            &untainted_ctx,
+            "browser_navigate",
+            json!({ "url": format!("{origin}/dashboard"), "wait_ms": 120 }),
+        )
+        .await;
+    assert!(!nav_csrf.is_error, "{}", nav_csrf.content);
+
+    let replay_find = exec
+        .execute(
+            &untainted_ctx,
+            "browser_replay",
+            json!({
+                "event_id": "ev-nonexistent",
+                "find": "vault_secret_canary_939393",
+                "replace_with": "mutated_invalid_csrf_0000"
+            }),
+        )
+        .await;
+    assert!(
+        !replay_find.content.contains("IntelGuard"),
+        "in-scope untainted browser_replay `find` must not be false-blocked by IntelGuard: {}",
+        replay_find.content
+    );
+
+    let replay_replace_leak = exec
+        .execute(
+            &untainted_ctx,
+            "browser_replay",
+            json!({
+                "event_id": "ev-nonexistent",
+                "find": "old_token",
+                "replace_with": "vault_secret_canary_939393"
+            }),
+        )
+        .await;
+    assert!(
+        replay_replace_leak.is_error && replay_replace_leak.content.contains("IntelGuard"),
+        "browser_replay `replace_with` carrying a Vault secret MUST remain blocked: {}",
+        replay_replace_leak.content
+    );
 
     broker.shutdown_browser().await;
     cdp_srv.abort();

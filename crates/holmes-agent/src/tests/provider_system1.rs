@@ -981,3 +981,223 @@ fn compiler_anti_pollution_rules_calibration_suite_and_wire_payloads() {
     assert_eq!(parsed_gem_lp[0].token, "B");
     assert_eq!(parsed_gem_lp[0].top_logprobs.len(), 2);
 }
+
+#[tokio::test]
+async fn system1_dedicated_semaphore_isolation_and_error_trace_logging() {
+    use holmes_kernel::{BoundaryPolicy, CaseStore, TargetSpec};
+    use holmes_runtime::{ApprovalHub, RuntimeBroker};
+    use tokio::sync::broadcast;
+
+    // 1. Real OpenAiCompatibleProvider exposes a dedicated 1-permit System-1 semaphore
+    //    so Coding Plan 2-permit Worker saturation never starves System-1 micro-calls.
+    let real_oai = OpenAiCompatibleProvider::new(
+        "test-coding".into(),
+        "https://example.test/api/coding/paas/v4".into(),
+        "sk-test-key-sys1".into(),
+    )
+    .expect("provider");
+    let reg_sem = real_oai
+        .provider_regular_semaphore()
+        .expect("regular worker semaphore");
+    let sys1_sem = real_oai
+        .provider_system1_semaphore()
+        .expect("dedicated system1 semaphore");
+    assert!(
+        !Arc::ptr_eq(&reg_sem, &sys1_sem),
+        "System-1 semaphore must be isolated from regular Worker semaphore"
+    );
+    assert_eq!(
+        sys1_sem.available_permits(),
+        1,
+        "dedicated System-1 semaphore must have 1 isolated permit"
+    );
+
+    // 2. When System-1 hits a semaphore-busy timeout, it records an error llm_call entry
+    //    in `logs/trace.jsonl` so failures are observable instead of silent.
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path().join("case-sys1-trace"));
+    store
+        .open_case(
+            "case-sys1-trace",
+            "Verify System-1 failure trace logging",
+            vec![TargetSpec::WebOrigin {
+                origin: "https://api.example.test".into(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let (ev_tx, _) = broadcast::channel(16);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), ev_tx).unwrap();
+
+    let mock = Arc::new(MockSystem1Provider::new("mock-trace", 1, Vec::new()));
+    let _held = mock
+        .provider_regular_semaphore()
+        .unwrap()
+        .acquire_owned()
+        .await
+        .unwrap();
+    let engine = HolmesSystem1Engine::new(
+        "case-sys1-trace",
+        Arc::clone(&mock) as Arc<dyn LlmProvider>,
+        "glm-5.3-flash",
+        Arc::new(UsageTracker::default()),
+    )
+    .with_trace_broker(broker);
+
+    let hold = sample_chat_hold("/api/orders", 1, false);
+    let eval = engine
+        .evaluate_operator_chat_hold(&hold, "check /api/orders", 1)
+        .await;
+    assert!(!eval.should_auto_release);
+
+    let trace_path = store.directory().join("logs/trace.jsonl");
+    let trace_text = std::fs::read_to_string(&trace_path).expect("trace.jsonl must be written");
+    assert!(
+        trace_text.contains("\"actor\":\"system1\"")
+            && trace_text.contains("system1 semaphore busy"),
+        "expected System-1 busy error in trace.jsonl, got: {trace_text}"
+    );
+
+    // 3. Multi-question non-high-stakes batch (K=2) gets whitespace margin (max_tokens=4)
+    //    while high-stakes K=1 stays strictly at max_tokens=1.
+    let q_score = BatchQuestionItem {
+        trust_domain: TrustDomain::UntrustedTargetWire,
+        program: DecisionProgram::score("Rate anomaly"),
+    };
+    let q_choice = BatchQuestionItem {
+        trust_domain: TrustDomain::UntrustedTargetWire,
+        program: DecisionProgram::choice_raw("Area", vec![('A', "idor".into()), ('B', "sqli".into())])
+            .unwrap(),
+    };
+    let compiled_k2 =
+        compile_decision_batch("wire ctx", &[q_score, q_choice], false, Some("nonce-k2")).unwrap();
+    assert_eq!(
+        compiled_k2.max_tokens, 4,
+        "K=2 general batch must allow whitespace margin so newline-separated answers are not truncated"
+    );
+    let q_hs = BatchQuestionItem {
+        trust_domain: TrustDomain::TrustedOperatorChat,
+        program: DecisionProgram::noul("Ban?", "ban", "hint"),
+    };
+    let compiled_hs = compile_decision_batch("chat ctx", &[q_hs], true, None).unwrap();
+    assert_eq!(compiled_hs.max_tokens, 1);
+
+    // 4. Always-thinking OpenAI-compatible models that exhaust `max_tokens <= 16` inside
+    //    `reasoning_content` (`content: ""`, `finish_reason: "length"`) must auto-retry with
+    //    `max_tokens: 256` and latch `(base_url, model)` so the next call succeeds in 1 request!
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let seen_max_tokens: Arc<std::sync::Mutex<Vec<u64>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_srv = Arc::clone(&seen_max_tokens);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let seen = Arc::clone(&seen_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                let req_json: serde_json::Value =
+                    serde_json::from_str(body_str).unwrap_or_else(|_| json!({}));
+                let mt = req_json
+                    .get("max_tokens")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                seen.lock().unwrap().push(mt);
+                let resp_body = if mt < 64 {
+                    json!({
+                        "choices": [{
+                            "finish_reason": "length",
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "reasoning_content": "thinking..."
+                            }
+                        }],
+                        "usage": {
+                            "prompt_tokens": 50,
+                            "completion_tokens": mt,
+                            "completion_tokens_details": { "reasoning_tokens": mt }
+                        }
+                    })
+                    .to_string()
+                } else {
+                    json!({
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": "D\nG",
+                                "reasoning_content": "stack trace leak -> D G"
+                            }
+                        }],
+                        "usage": {
+                            "prompt_tokens": 50,
+                            "completion_tokens": 18,
+                            "completion_tokens_details": { "reasoning_tokens": 14 }
+                        }
+                    })
+                    .to_string()
+                };
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = sock.write_all(http_resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let prov_think = Arc::new(
+        OpenAiCompatibleProvider::new(
+            "always-thinking-mock".into(),
+            format!("http://{addr}/v1"),
+            "sk-test-always-thinking".into(),
+        )
+        .expect("provider"),
+    );
+    let eng_think = HolmesSystem1Engine::new(
+        "case-always-thinking",
+        prov_think as Arc<dyn LlmProvider>,
+        "glm-5.3-flash-mock",
+        Arc::new(UsageTracker::default()),
+    );
+    let wire1 = sample_wire_input(
+        None,
+        "java.lang.NullPointerException at com.example.AuthFilter",
+        1,
+    );
+    let res1 = eng_think
+        .triage_wire_anomaly(&wire1)
+        .await
+        .expect("always-thinking retry must decode D\\nG instead of abstaining");
+    assert_eq!(res1.anomaly_score, 75);
+    assert_eq!(res1.suggested_risk_area.as_deref(), Some("info_leak"));
+
+    let wire2 = sample_wire_input(
+        None,
+        "Traceback (most recent call last): File /app/server.py",
+        1,
+    );
+    let res2 = eng_think
+        .triage_wire_anomaly(&wire2)
+        .await
+        .expect("latched second call must succeed in 1 request");
+    assert_eq!(res2.anomaly_score, 75);
+    let recorded = seen_max_tokens.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec![4, 256, 256],
+        "first call retries 4 -> 256 and latches so second call starts directly at 256: {recorded:?}"
+    );
+    srv.abort();
+}

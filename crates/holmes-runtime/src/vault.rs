@@ -1606,22 +1606,34 @@ pub fn find_vault_profile_by_name<'a>(entries: &'a [Value], name: &str) -> Optio
     if needle.is_empty() {
         return None;
     }
-    entries.iter().find(|entry| {
-        let Some(obj) = entry.as_object() else {
-            return false;
-        };
-        obj.get("role")
-            .and_then(Value::as_str)
-            .is_some_and(|s| s.trim().eq_ignore_ascii_case(needle))
-            || obj
-                .get("id")
+    let match_exact = |cand: &str| -> Option<&'a Value> {
+        entries.iter().find(|entry| {
+            let Some(obj) = entry.as_object() else {
+                return false;
+            };
+            obj.get("role")
                 .and_then(Value::as_str)
-                .is_some_and(|s| s.trim().eq_ignore_ascii_case(needle))
-            || obj
-                .get("name")
-                .and_then(Value::as_str)
-                .is_some_and(|s| s.trim().eq_ignore_ascii_case(needle))
-    })
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case(cand))
+                || obj
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case(cand))
+                || obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case(cand))
+        })
+    };
+    if let Some(found) = match_exact(needle) {
+        return Some(found);
+    }
+    // Tolerate `prim-auth-<role>` when agents accidentally pass the auto-minted primitive ID.
+    if let Some(stripped) = needle.strip_prefix("prim-auth-")
+        && !stripped.is_empty()
+    {
+        return match_exact(stripped);
+    }
+    None
 }
 
 /// Collect all non-synthetic test role identifiers (`role`, `id`, `name`) configured in the Case vault.

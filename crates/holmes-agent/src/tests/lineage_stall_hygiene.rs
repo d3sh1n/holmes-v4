@@ -3009,3 +3009,133 @@ async fn issue_100_program_sync_idempotency_set_focus_targets_atomic_trace_and_t
             .contains("https://prod.example.com/app.php/test/")
     );
 }
+
+#[test]
+fn stalled_workstreams_ignore_active_origins_and_consolidate_multi_bucket_chat_notices() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path().join("case-stall-consolidate"));
+    store
+        .open_case(
+            "case-stall-consolidate",
+            "Verify origin-wide liveness and single consolidated stall chat notice",
+            vec![
+                TargetSpec::WebOrigin {
+                    origin: "https://active.example.test".into(),
+                    notes: None,
+                },
+                TargetSpec::WebOrigin {
+                    origin: "https://idle-a.example.test".into(),
+                    notes: None,
+                },
+                TargetSpec::WebOrigin {
+                    origin: "https://idle-b.example.test".into(),
+                    notes: None,
+                },
+            ],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+
+    // Active origin has an old goal-less Open intent PLUS an actively Claimed intent under a goal.
+    store
+        .upsert_intent(
+            ActorRole::Strategist,
+            "strategist-1",
+            Intent {
+                id: "int-active-old-open".into(),
+                title: "Old open intent on active origin".into(),
+                description: "Leftover open intent".into(),
+                kind: IntentKind::DeepDive,
+                target: Some("https://active.example.test".into()),
+                status: IntentStatus::Open,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    store
+        .upsert_intent(
+            ActorRole::Strategist,
+            "strategist-1",
+            Intent {
+                id: "int-active-claimed".into(),
+                title: "Active claimed intent on active origin".into(),
+                description: "Currently running".into(),
+                kind: IntentKind::DeepDive,
+                target: Some("https://active.example.test/api/v1/items".into()),
+                status: IntentStatus::Open,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    let rev = store.read_arc().unwrap().revision;
+    store
+        .claim_intent(rev, "int-active-claimed", "worker-1", 60_000)
+        .unwrap();
+
+    // Two genuinely idle origins with old Open intents.
+    for (id, orig) in [
+        ("int-idle-a", "https://idle-a.example.test"),
+        ("int-idle-b", "https://idle-b.example.test"),
+    ] {
+        store
+            .upsert_intent(
+                ActorRole::Strategist,
+                "strategist-1",
+                Intent {
+                    id: id.into(),
+                    title: format!("Idle workstream on {orig}"),
+                    description: "Pending audit".into(),
+                    kind: IntentKind::DeepDive,
+                    target: Some(orig.into()),
+                    status: IntentStatus::Open,
+                    ..Intent::default()
+                },
+            )
+            .unwrap();
+    }
+
+    let (ev_tx, _) = broadcast::channel::<RuntimeEvent>(32);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), ev_tx).unwrap();
+    let base_ts = store
+        .read_arc()
+        .unwrap()
+        .intent_activity_ms
+        .get("int-idle-a")
+        .map(|&(_, last)| last)
+        .unwrap();
+    let simulated_now = base_ts + crate::stall_guard::DEFAULT_WORKSTREAM_STALL_NOTIFY_MS + 60_000;
+
+    let emitted = crate::stall_guard::detect_and_notify_stalled_workstreams(
+        &broker,
+        simulated_now,
+        crate::stall_guard::DEFAULT_WORKSTREAM_STALL_NOTIFY_MS,
+    );
+    assert_eq!(
+        emitted.len(),
+        2,
+        "only the 2 genuinely idle origins must be marked stalled; active.example.test must be excluded: {emitted:?}"
+    );
+    assert!(
+        emitted
+            .iter()
+            .all(|d| !d.workstream.contains("active.example.test")),
+        "active origin must never be marked stalled"
+    );
+    let st = store.read_arc().unwrap();
+    let sys_msgs: Vec<_> = st
+        .chat_messages
+        .iter()
+        .filter(|m| m.role == holmes_kernel::ChatRole::System)
+        .collect();
+    assert_eq!(
+        sys_msgs.len(),
+        1,
+        "multiple stalled workstreams in one tick must produce 1 consolidated chat notice instead of N banners: {sys_msgs:?}"
+    );
+    assert!(
+        sys_msgs[0].content.contains("idle-a.example.test")
+            && sys_msgs[0].content.contains("idle-b.example.test"),
+        "consolidated notice must list both idle workstreams: {}",
+        sys_msgs[0].content
+    );
+}

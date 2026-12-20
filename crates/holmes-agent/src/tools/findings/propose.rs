@@ -808,6 +808,19 @@ impl ToolExecutor {
         let explicit_claim = opt_str(&args, "claim")
             .map(|s| clip_utf8_bytes(s.trim(), 512))
             .filter(|s| !s.is_empty());
+        let resolved_impact = match opt_str(&args, "impact")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            Some(imp) => imp,
+            None if explicit_append_to.is_some() => explicit_append_to
+                .as_deref()
+                .and_then(|raw_id| resolve_append_target_primary(&cur_state, raw_id, &finding_id).ok())
+                .map(|p| p.impact.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| raw_summary.clone()),
+            None => return Err("missing string argument 'impact'".into()),
+        };
         let mut finding = Finding {
             id: finding_id.clone(),
             title: finding_title,
@@ -816,7 +829,7 @@ impl ToolExecutor {
             cwe: opt_str(&args, "cwe"),
             target: clip_utf8_bytes(&target_raw, 250),
             summary: clip_utf8_bytes(&raw_summary, 4000),
-            impact: clip_utf8_bytes(&req_str(&args, "impact")?, 4000),
+            impact: clip_utf8_bytes(&resolved_impact, 4000),
             remediation: opt_str(&args, "remediation").map(|r| clip_utf8_bytes(&r, 4000)),
             hypothesis_id: opt_str(&args, "hypothesis_id"),
             primitive_ids: explicit_primitive_ids,

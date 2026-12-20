@@ -55,6 +55,7 @@ struct StrategistTurnHooks {
     emitted_graph_mutation: bool,
     emitted_intent_commit: bool,
     commit_prompt_pushed: bool,
+    backlog_drain_notified: bool,
     call_succeeded: bool,
     last_err: Option<String>,
     control_nonce: String,
@@ -138,6 +139,7 @@ impl TurnHooks for StrategistTurnHooks {
                 && !cur_state.deferred_directions.values().any(|d| !d.resolved);
 
             if cap.remaining_new_intent_slots == 0 {
+                self.backlog_drain_notified = true;
                 let content = format!(
                     "[HOLMES-CTRL:{}] [BACKLOG DRAIN MODE — read tools disabled; 0 new intent slots] Claimable queue is full (`open_ready={}`); ONLY reprioritize/merge/prune existing intents via `govern_existing_intent` or return a 1-sentence status with 0 new intents.",
                     self.control_nonce, cap.open_ready_count
@@ -161,6 +163,22 @@ impl TurnHooks for StrategistTurnHooks {
                     self.control_nonce
                 );
                 messages.push(LlmMessage::User { content });
+            }
+        } else if tctx.turn_index > 0 && !self.backlog_drain_notified {
+            let cur_state = self
+                .broker
+                .store()
+                .read_arc()
+                .unwrap_or_else(|_| Arc::clone(&self.fallback_state));
+            let cap = crate::graph::triggers::compute_planner_capacity_snapshot(&cur_state);
+            if cap.starved_backlog || cap.remaining_new_intent_slots == 0 {
+                self.backlog_drain_notified = true;
+                messages.push(LlmMessage::User {
+                    content: format!(
+                        "[HOLMES-CTRL:{}] [BACKLOG DRAIN GUARD ACTIVE] Claimable queue now has starved/full backlog (`open_ready={}`, `remaining_new_intent_slots=0`). Do NOT call `upsert_intent` for non-primitive work; govern existing intents or conclude in 1 sentence.",
+                        self.control_nonce, cap.open_ready_count
+                    ),
+                });
             }
         }
         ToolChoicePolicy::Auto
@@ -504,6 +522,7 @@ pub async fn execute_strategist_milestone_invocation(
         emitted_graph_mutation: false,
         emitted_intent_commit: false,
         commit_prompt_pushed: false,
+        backlog_drain_notified: false,
         call_succeeded: false,
         last_err: None,
         control_nonce: String::new(),

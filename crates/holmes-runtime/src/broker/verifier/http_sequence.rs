@@ -492,6 +492,11 @@ impl RuntimeBroker {
             if idx + 1 == steps.len()
                 && resp.status >= 500
                 && is_origin_baseline_guarded_class(finding.class)
+                && !is_5xx_verbose_disclosure_exempt(
+                    finding.class,
+                    step.expect_body_contains.as_deref(),
+                    &full_body,
+                )
                 && let Ok(cur_state) = self.store.read_arc()
                 && let Some(sig) = match_origin_fault_baseline(
                     &cur_state,
@@ -776,6 +781,58 @@ pub(crate) fn is_origin_baseline_guarded_class(class: holmes_kernel::FindingClas
             | holmes_kernel::FindingClass::ServerSideRequestForgery
             | holmes_kernel::FindingClass::BusinessLogicFlaw
     )
+}
+
+/// Exempts genuine 5xx stack-trace / framework-debug / driver-exception disclosure findings
+/// (`SensitiveDataExposure`) from `OriginResponseBaseline` false-falsification when the 5xx
+/// response body itself exposes concrete stack frames or internal implementation symbols and
+/// `expect_body_contains` explicitly asserts that disclosure.
+pub(crate) fn is_5xx_verbose_disclosure_exempt(
+    class: holmes_kernel::FindingClass,
+    expect_body_contains: Option<&str>,
+    body_text: &str,
+) -> bool {
+    if class != holmes_kernel::FindingClass::SensitiveDataExposure {
+        return false;
+    }
+    let Some(needle) = expect_body_contains
+        .map(str::trim)
+        .filter(|s| s.len() >= 6)
+    else {
+        return false;
+    };
+    if !body_text.contains(needle) {
+        return false;
+    }
+    const VERBOSE_DISCLOSURE_MARKERS: &[&str] = &[
+        "\tat ",
+        "\n\tat ",
+        "    at ",
+        ".java:",
+        ".kt:",
+        ".scala:",
+        "Exception:",
+        "Exception\n",
+        "Exception\r\n",
+        "java.lang.",
+        "javax.servlet.",
+        "jakarta.servlet.",
+        "org.eclipse.jetty.",
+        "org.springframework.",
+        "Traceback (most recent call last)",
+        "Stack trace:",
+        "goroutine ",
+        ".go:",
+        "at System.",
+        ".cs:line ",
+        "SQLSyntaxError",
+        "PSQLException",
+        "MySQLSyntaxError",
+        "ORA-",
+    ];
+    VERBOSE_DISCLOSURE_MARKERS
+        .iter()
+        .any(|m| body_text.contains(m))
 }
 
 pub(crate) fn match_origin_fault_baseline<'a>(

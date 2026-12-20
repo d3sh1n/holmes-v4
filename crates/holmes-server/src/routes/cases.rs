@@ -167,6 +167,7 @@ pub(super) async fn delete_case(
     std::fs::remove_dir_all(&dir)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     evict_telemetry_sidecar_cache(&dir);
+    let _ = state.discovery_store().unlink_case_everywhere(&id);
     let solo_pid = holmes_kernel::derive_isolated_program_id(&id);
     let pstore = state.program_store();
     if !state.root_dir.join(&id).exists() && pstore.exists(&solo_pid) {
@@ -185,19 +186,19 @@ pub(super) async fn delete_case(
 }
 
 #[derive(Deserialize)]
-struct InitialGoalReq {
+pub(super) struct InitialGoalReq {
     #[serde(default)]
-    id: Option<String>,
+    pub(super) id: Option<String>,
     #[serde(default)]
-    parent_id: Option<String>,
-    title: String,
+    pub(super) parent_id: Option<String>,
+    pub(super) title: String,
     #[serde(default)]
-    target: Option<String>,
+    pub(super) target: Option<String>,
     #[serde(default)]
-    priority: i32,
+    pub(super) priority: i32,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 pub(super) struct CreateCaseReq {
     #[serde(default)]
     pub(super) case_id: Option<String>,
@@ -206,14 +207,15 @@ pub(super) struct CreateCaseReq {
     #[serde(default)]
     pub(super) program_name: Option<String>,
     #[serde(default)]
-    focus_target_keys: Vec<String>,
+    pub(super) focus_target_keys: Vec<String>,
+    #[serde(default)]
     pub(super) objective: String,
     #[serde(default)]
     pub(super) targets: Vec<TargetSpec>,
     #[serde(default)]
-    sandbox: SandboxMode,
+    pub(super) sandbox: SandboxMode,
     #[serde(default)]
-    max_concurrent_workers: Option<u32>,
+    pub(super) max_concurrent_workers: Option<u32>,
     #[serde(default)]
     rate_limit_ms: Option<u64>,
     #[serde(default)]
@@ -222,20 +224,20 @@ pub(super) struct CreateCaseReq {
     osint_allowed_hosts: Option<Vec<String>>,
     /// `#90`: overrides the program's default web-intel policy for this Case.
     #[serde(default)]
-    web_intel: Option<WebIntelPolicy>,
+    pub(super) web_intel: Option<WebIntelPolicy>,
     /// Overrides the program's default `ignore_risk_approvals` setting for this Case.
     #[serde(default)]
-    ignore_risk_approvals: Option<bool>,
+    pub(super) ignore_risk_approvals: Option<bool>,
     #[serde(default)]
-    mission_mode: Option<MissionMode>,
+    pub(super) mission_mode: Option<MissionMode>,
     #[serde(default)]
     enable_sandbox_proxy: Option<bool>,
     #[serde(default)]
-    preferred_provider_id: Option<String>,
+    pub(super) preferred_provider_id: Option<String>,
     #[serde(default)]
-    isolate_case_scope: Option<bool>,
+    pub(super) isolate_case_scope: Option<bool>,
     #[serde(default)]
-    initial_goals: Vec<InitialGoalReq>,
+    pub(super) initial_goals: Vec<InitialGoalReq>,
 }
 
 pub(super) async fn create_case(

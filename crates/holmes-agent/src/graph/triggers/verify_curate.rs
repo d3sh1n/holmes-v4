@@ -9,6 +9,18 @@ use holmes_kernel::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+pub fn failed_verification_receipt_count(f: &Finding) -> usize {
+    f.verifications
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.outcome,
+                VerificationOutcome::Falsified | VerificationOutcome::NeedsRepair
+            )
+        })
+        .count()
+}
+
 pub fn total_finding_verification_receipts(f: &Finding) -> usize {
     f.verifications.len()
         + f.instances
@@ -124,7 +136,9 @@ pub fn collect_urgent_spec_repair_targets(
                 .is_none_or(|&due_ms| now_epoch_ms >= due_ms);
             let cur_ver_cnt = total_finding_verification_receipts(f);
             let prev_ver_cnt = last_repaired_ver_counts.get(&f.id).copied().unwrap_or(0);
+            let max_failed_receipts = usize::from(MAX_AUTO_REPAIRS_PER_FINDING).saturating_add(1);
             if repairs_so_far < MAX_AUTO_REPAIRS_PER_FINDING
+                && failed_verification_receipt_count(f) < max_failed_receipts
                 && errs_so_far < MAX_SPEC_REPAIR_CONSECUTIVE_ERRORS
                 && backoff_ready
                 && cur_ver_cnt > prev_ver_cnt
@@ -194,7 +208,9 @@ pub fn should_trigger_auto_curator(
         if f.has_exhausted_inconclusive_retries() {
             has_falsified_candidate = true;
         }
+        let max_failed_receipts = usize::from(MAX_AUTO_REPAIRS_PER_FINDING).saturating_add(1);
         if f.status == FindingStatus::Candidate
+            && failed_verification_receipt_count(f) < max_failed_receipts
             && f.verifications.last().is_some_and(|r| {
                 matches!(
                     r.outcome,

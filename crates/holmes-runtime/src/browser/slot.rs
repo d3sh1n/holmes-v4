@@ -638,15 +638,44 @@ impl BrowserSlot {
         let state = self.store.read_arc()?;
         let entries = ensure_case_vault_synced(&self.store)?;
         let Some(prof) = find_vault_profile_by_name(&entries, role) else {
+            let available: Vec<String> = entries
+                .iter()
+                .filter_map(|e| {
+                    e.get("role")
+                        .or_else(|| e.get("id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.starts_with('_'))
+                        .map(ToOwned::to_owned)
+                })
+                .collect();
+            let hint = if role.starts_with("prim-") {
+                format!(
+                    " (pass a Vault profile name rather than a primitive ID; available vault roles: [{}])",
+                    available.join(", ")
+                )
+            } else if !available.is_empty() {
+                format!(" (available vault roles: [{}])", available.join(", "))
+            } else {
+                String::new()
+            };
             return Err(RuntimeError::Denied(format!(
-                "auth_profile '{role}' not found in Case vault"
+                "auth_profile '{role}' not found in Case vault{hint}"
             )));
         };
+        let canonical_role = prof
+            .get("role")
+            .or_else(|| prof.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(role)
+            .to_string();
         profile_allows_target_origin(prof, target_url, &state).map_err(RuntimeError::Denied)?;
         let hdrs = extract_profile_headers(prof);
         self.pin_headers_for_origin(target_url, hdrs);
         if let Ok(mut guard) = self.active_auth_profile.write() {
-            *guard = Some(role.to_string());
+            *guard = Some(canonical_role);
         }
         Ok(())
     }
@@ -782,18 +811,98 @@ impl BrowserSlot {
         }
     }
 
+    /// Best-effort pre-seed of any `Cookie` header pinned on `target_url`'s origin into the
+    /// Chromium `BrowserContext` cookie jar (`Network.setCookies`), ensuring both `document.cookie`
+    /// and subsequent `sync_slot_to_vault()` reads see the full pinned session material.
+    async fn seed_pinned_cookies_into_jar(&self, target_url: &str) {
+        let Some(norm_origin) = normalize_origin_entry(target_url) else {
+            return;
+        };
+        let raw_cookie = self.origin_pinned_headers.read().ok().and_then(|g| {
+            g.get(&norm_origin).and_then(|hdrs| {
+                hdrs.iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+                    .map(|(_, v)| v.clone())
+            })
+        });
+        let Some(cookie_hdr) = raw_cookie else {
+            return;
+        };
+        let mut cdp_cookies = Vec::new();
+        for part in cookie_hdr.split(';') {
+            let Some((k, v)) = part.trim().split_once('=') else {
+                continue;
+            };
+            let ck = k.trim();
+            let cv = v.trim();
+            if ck.is_empty() || cv.is_empty() {
+                continue;
+            }
+            cdp_cookies.push(json!({
+                "url": target_url,
+                "name": ck,
+                "value": cv,
+            }));
+        }
+        if cdp_cookies.is_empty() {
+            return;
+        }
+        let _ = self
+            .cdp
+            .call_with_timeout(
+                "Network.setCookies",
+                json!({ "cookies": cdp_cookies }),
+                Some(&self.session_id),
+                Duration::from_millis(800),
+            )
+            .await;
+    }
+
     /// Navigate to `url` and wait up to `wait_ms` for document readiness.
     pub async fn navigate(&self, url: &str, wait_ms: u64) -> Result<Value> {
         self.clear_last_blocked();
         let trimmed = url.trim();
-        let nav_res = self
+        self.seed_pinned_cookies_into_jar(trimmed).await;
+        let mut partial_load_timeout = false;
+        let nav_res = match self
             .cdp
-            .call(
+            .call_with_timeout(
                 "Page.navigate",
                 json!({ "url": trimmed }),
                 Some(&self.session_id),
+                Duration::from_secs(10),
             )
-            .await?;
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                let err_msg = err.to_string();
+                if err_msg.contains("timed out") {
+                    let _ = self
+                        .cdp
+                        .call_with_timeout(
+                            "Page.stopLoading",
+                            json!({}),
+                            Some(&self.session_id),
+                            Duration::from_millis(500),
+                        )
+                        .await;
+                    let (cur_u, _) = self.refresh_url_and_title().await;
+                    let committed = (cur_u.starts_with("http://") || cur_u.starts_with("https://"))
+                        && !cur_u.starts_with("chrome-error://");
+                    if committed {
+                        partial_load_timeout = true;
+                        json!({})
+                    } else {
+                        return Err(RuntimeError::Http(format!(
+                            "browser navigation to '{trimmed}' timed out after 10s (target host unreachable, firewalled, or stalled before document commit)"
+                        )));
+                    }
+                } else {
+                    return Err(err);
+                }
+            }
+        };
 
         if let Some(err_txt) = nav_res
             .get("errorText")
@@ -816,7 +925,9 @@ impl BrowserSlot {
             )));
         }
 
-        self.wait_for_ready(wait_ms.clamp(50, 12_000)).await;
+        if !partial_load_timeout {
+            self.wait_for_ready(wait_ms.clamp(50, 12_000)).await;
+        }
         let (final_url, title) = self.refresh_url_and_title().await;
 
         // Also detect EgressProxy HTML block page if rendered over plain HTTP.
@@ -828,13 +939,17 @@ impl BrowserSlot {
             ));
         }
 
-        Ok(json!({
+        let mut out = json!({
             "ok": true,
             "slot": self.name,
             "url": final_url,
             "title": title,
             "dialogs": self.dialogs(),
-        }))
+        });
+        if partial_load_timeout && let Some(obj) = out.as_object_mut() {
+            obj.insert("partial_load_timeout".into(), json!(true));
+        }
+        Ok(out)
     }
 
     async fn wait_for_ready(&self, wait_ms: u64) {
@@ -1359,7 +1474,24 @@ impl BrowserSlot {
                 ));
             }
         };
-        let val = self.eval_raw(expr, true).await?;
+        let val = match self.eval_raw(expr, true).await {
+            Ok(v) => v,
+            Err(RuntimeError::Sandbox(ref msg)) if needs_async_iife_wrap(msg) => {
+                let wrapped = wrap_js_in_async_iife(expr);
+                match self.eval_raw(&wrapped, true).await {
+                    Ok(v) => v,
+                    Err(RuntimeError::Sandbox(ref msg2))
+                        if !looks_like_statement_block(expr)
+                            && msg2.contains("SyntaxError") =>
+                    {
+                        let stmt_wrapped = format!("(async () => {{\n{expr}\n}})()");
+                        self.eval_raw(&stmt_wrapped, true).await?
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(e) => return Err(e),
+        };
         let hooks = if dump_hooks && expression.is_some() {
             self.eval_raw(
                 "typeof window.__hookDump === 'function' ? window.__hookDump() : '[]'",
@@ -2170,6 +2302,37 @@ fn normalize_auth_material_fingerprint(
     (norm_bearer, chosen_cookies)
 }
 
+fn merge_cookie_header_strings(existing: Option<&str>, incoming: &str) -> String {
+    let mut ordered_names: Vec<String> = Vec::new();
+    let mut values: BTreeMap<String, String> = BTreeMap::new();
+    let mut ingest = |raw: &str| {
+        for part in raw.split(';') {
+            let trimmed = part.trim();
+            let Some((k, v)) = trimmed.split_once('=') else {
+                continue;
+            };
+            let ck = k.trim();
+            let cv = v.trim();
+            if ck.is_empty() || cv.is_empty() {
+                continue;
+            }
+            if !values.contains_key(ck) {
+                ordered_names.push(ck.to_string());
+            }
+            values.insert(ck.to_string(), cv.to_string());
+        }
+    };
+    if let Some(ex) = existing.map(str::trim).filter(|s| !s.is_empty()) {
+        ingest(ex);
+    }
+    ingest(incoming);
+    ordered_names
+        .into_iter()
+        .filter_map(|name| values.remove(&name).map(|val| format!("{name}={val}")))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 fn is_default_worker_browser_slot(clean_slot: &str) -> bool {
     !clean_slot.ends_with("-b")
         && !clean_slot.ends_with("_b")
@@ -2304,14 +2467,45 @@ pub fn sync_browser_captures_to_case_vault(
         if let Some(ref cs) = cookie_str
             && !cs.is_empty()
         {
-            updated_obj.insert("cookies".into(), json!(cs));
-            hdr_map.insert("Cookie".into(), json!(cs));
+            let existing_cookie = hdr_map
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+                .and_then(|(_, v)| v.as_str())
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    updated_obj
+                        .get("cookies")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                })
+                .or_else(|| {
+                    if updated_obj
+                        .get("header_name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|hn| hn.eq_ignore_ascii_case("cookie"))
+                    {
+                        updated_obj
+                            .get("header_value")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned)
+                    } else {
+                        None
+                    }
+                });
+            let merged_cs = merge_cookie_header_strings(existing_cookie.as_deref(), cs);
+            updated_obj.insert("cookies".into(), json!(merged_cs));
+            let cookie_hdr_key = hdr_map
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case("cookie"))
+                .cloned()
+                .unwrap_or_else(|| "Cookie".to_string());
+            hdr_map.insert(cookie_hdr_key, json!(merged_cs));
             if updated_obj
                 .get("header_name")
                 .and_then(Value::as_str)
                 .is_some_and(|hn| hn.eq_ignore_ascii_case("cookie"))
             {
-                updated_obj.insert("header_value".into(), json!(cs));
+                updated_obj.insert("header_value".into(), json!(merged_cs));
             }
         }
         if let Some(ref tok) = bearer_raw {
@@ -2337,6 +2531,8 @@ pub fn sync_browser_captures_to_case_vault(
         if has_auth_signal {
             updated_obj.insert("verified".into(), json!(true));
         }
+        let recomputed_ts = crate::vault_structure::describe_vault_entry_structure(&updated_obj);
+        updated_obj.insert("token_structure".into(), Value::String(recomputed_ts));
 
         let raw_json = serde_json::to_string(&Value::Array(vec![Value::Object(updated_obj)]))?;
         persist_case_vault_and_projection(store, &raw_json, false)?;
@@ -2547,4 +2743,33 @@ pub fn sync_browser_captures_to_case_vault(
     }
 
     Ok(Some(primary_profile_id))
+}
+
+pub(crate) fn needs_async_iife_wrap(err_msg: &str) -> bool {
+    err_msg.contains("await is only valid in async functions")
+        || err_msg.contains("Illegal return statement")
+}
+
+pub(crate) fn looks_like_statement_block(expr: &str) -> bool {
+    let trimmed = expr.trim();
+    trimmed.contains(';')
+        || trimmed.starts_with("return ")
+        || trimmed.starts_with("return\t")
+        || trimmed.starts_with("return\n")
+        || trimmed.starts_with("return;")
+        || trimmed.contains(" return ")
+        || trimmed.contains("\nreturn ")
+        || trimmed.contains("{return ")
+        || trimmed.contains(";return ")
+        || trimmed.starts_with("const ")
+        || trimmed.starts_with("let ")
+        || trimmed.starts_with("var ")
+}
+
+pub(crate) fn wrap_js_in_async_iife(expr: &str) -> String {
+    if looks_like_statement_block(expr) {
+        format!("(async () => {{\n{expr}\n}})()")
+    } else {
+        format!("(async () => (\n{expr}\n))()")
+    }
 }

@@ -20,6 +20,7 @@
 pub mod bench_enterprise;
 pub mod bench_tsec;
 pub mod context;
+pub mod discovery;
 pub mod engine;
 pub mod graph;
 pub mod lineage;
@@ -39,6 +40,10 @@ pub use context::{
     CompiledStrategistContext, CompiledWorkerContext, ContextCompiler, WorkerCompileParams,
     compact_history_sliding, estimate_history_chars, fold_tool_output,
     load_shared_workspace_snapshot,
+};
+pub use discovery::{
+    DiscoveryAgentOptions, DiscoveryTriageOptions, discovery_cancel_channel,
+    discovery_tool_definitions, run_discovery_agent, run_discovery_triage_curator,
 };
 pub use engine::{
     AblationSwitches, CuratorJobStatus, CuratorPassMode, CuratorRunSummary, LlmSemanticTruthJudge,

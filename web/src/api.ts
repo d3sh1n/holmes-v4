@@ -38,6 +38,31 @@ import type {
   BrowserRuntimeStatus,
   BrowserScreenshotPayload,
   BrowserSlotsResponse,
+  AssetRecord,
+  AssetGateConfig,
+  BatchInventoryDecisionResponse,
+  CreateProgramResponse,
+  DeclaredShellTool,
+  DeclaredShellToolStatus,
+  DiscoveryAiMode,
+  DiscoveryDiffResponse,
+  DiscoveryRunProfile,
+  DiscoverySchedule,
+  DiscoveryTriageJobStatus,
+  DiscoveryTriageReport,
+  ExternalDiscoverySourcesView,
+  ExternalIntelImportReport,
+  LaunchDiscoveryScanResponse,
+  LocalToolchainStatus,
+  OverlapPolicy,
+  ProgramDiscoverySnapshot,
+  ReviewFlag,
+  ScopeSentryStatusView,
+  ScopeSentrySyncReport,
+  StartDiscoveryResponse,
+  ToolInstallTask,
+  ToolchainDoctorReport,
+  WordlistTier,
 } from "./types";
 
 const TOKEN_STORAGE_KEY = "holmes_v4_token";
@@ -220,8 +245,13 @@ export const api = {
     osint_allowed_hosts?: string[];
     web_intel?: WebIntelPolicy;
     ignore_risk_approvals?: boolean;
+    auto_start_discovery?: boolean;
+    discovery_provider_id?: string;
+    discovery_model?: string;
+    discovery_max_tool_calls?: number;
+    discovery_auto_scan_verified_live?: boolean;
   }) =>
-    request<AssetProgram>("/api/programs", {
+    request<CreateProgramResponse>("/api/programs", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
@@ -1030,6 +1060,479 @@ export const api = {
         body: JSON.stringify(payload),
       }
     ),
+
+  // --- Program-level Asset Discovery subsystem (independent from Case missions) ---
+  getProgramDiscovery: (
+    programId: string,
+    params?: {
+      q?: string;
+      lifecycle?: string;
+      kind?: string;
+      review_flag?: ReviewFlag | string;
+      alive_only?: boolean;
+      has_endpoints_only?: boolean;
+      resolved_only?: boolean;
+      root_domain?: string;
+      tag?: string;
+      exclude_tag?: string;
+      compact?: boolean;
+      sort_by?: string;
+      page?: number;
+      page_size?: number;
+    }
+  ) => {
+    const qs = new URLSearchParams();
+    if (params) {
+      if (params.q?.trim()) qs.set("q", params.q.trim());
+      if (params.lifecycle && params.lifecycle !== "all") qs.set("lifecycle", params.lifecycle);
+      if (params.kind && params.kind !== "all") qs.set("kind", params.kind);
+      if (params.review_flag && params.review_flag !== "all") {
+        qs.set("review_flag", params.review_flag);
+      }
+      if (params.alive_only) qs.set("alive_only", "true");
+      if (params.has_endpoints_only) qs.set("has_endpoints_only", "true");
+      if (params.resolved_only) qs.set("resolved_only", "true");
+      if (params.root_domain?.trim()) qs.set("root_domain", params.root_domain.trim());
+      if (params.tag?.trim()) qs.set("tag", params.tag.trim());
+      if (params.exclude_tag?.trim()) qs.set("exclude_tag", params.exclude_tag.trim());
+      if (params.compact) qs.set("compact", "true");
+      if (params.sort_by?.trim()) qs.set("sort_by", params.sort_by.trim());
+      if (params.page) qs.set("page", String(params.page));
+      if (params.page_size) qs.set("page_size", String(params.page_size));
+    }
+    const query = qs.toString();
+    return request<ProgramDiscoverySnapshot>(
+      `/api/programs/${encodeURIComponent(programId)}/discovery${query ? `?${query}` : ""}`
+    );
+  },
+
+  exportProgramDiscovery: async (
+    programId: string,
+    format: "csv" | "json" | "urls" | "hosts" | "endpoints",
+    params?: {
+      q?: string;
+      lifecycle?: string;
+      kind?: string;
+      review_flag?: ReviewFlag | string;
+      alive_only?: boolean;
+      has_endpoints_only?: boolean;
+      resolved_only?: boolean;
+      root_domain?: string;
+      tag?: string;
+      exclude_tag?: string;
+      sort_by?: string;
+    }
+  ): Promise<{ filename: string; bytes: number }> => {
+    const qs = new URLSearchParams();
+    qs.set("format", format);
+    if (params) {
+      if (params.q?.trim()) qs.set("q", params.q.trim());
+      if (params.lifecycle && params.lifecycle !== "all") qs.set("lifecycle", params.lifecycle);
+      if (params.kind && params.kind !== "all") qs.set("kind", params.kind);
+      if (params.review_flag && params.review_flag !== "all") {
+        qs.set("review_flag", params.review_flag);
+      }
+      if (params.alive_only) qs.set("alive_only", "true");
+      if (params.has_endpoints_only) qs.set("has_endpoints_only", "true");
+      if (params.resolved_only) qs.set("resolved_only", "true");
+      if (params.root_domain?.trim()) qs.set("root_domain", params.root_domain.trim());
+      if (params.tag?.trim()) qs.set("tag", params.tag.trim());
+      if (params.exclude_tag?.trim()) qs.set("exclude_tag", params.exclude_tag.trim());
+      if (params.sort_by?.trim()) qs.set("sort_by", params.sort_by.trim());
+    }
+    const token = getStoredToken();
+    const headers: Record<string, string> = {};
+    if (token) headers["Authorization"] = `Bearer ${token}`;
+    const resp = await fetch(
+      `/api/programs/${encodeURIComponent(programId)}/discovery/export?${qs.toString()}`,
+      { headers }
+    );
+    if (!resp.ok) {
+      const errText = await resp.text();
+      throw new Error(errText || `HTTP ${resp.status}`);
+    }
+    const text = await resp.text();
+    const extMap: Record<typeof format, { ext: string; mime: string }> = {
+      csv: { ext: "csv", mime: "text/csv;charset=utf-8" },
+      json: { ext: "json", mime: "application/json;charset=utf-8" },
+      urls: { ext: "urls.txt", mime: "text/plain;charset=utf-8" },
+      hosts: { ext: "hosts.txt", mime: "text/plain;charset=utf-8" },
+      endpoints: { ext: "endpoints.txt", mime: "text/plain;charset=utf-8" },
+    };
+    const meta = extMap[format];
+    const filename = `${programId}-assets.${meta.ext}`;
+    downloadTextFile(filename, text, meta.mime);
+    return { filename, bytes: text.length };
+  },
+
+  manualAddInventoryAsset: (
+    programId: string,
+    payload: {
+      kind: "domain" | "subdomain" | "url" | "ip";
+      value: string;
+      root_domain?: string;
+      notes?: string;
+      tags?: string[];
+      auto_approve?: boolean;
+    }
+  ) =>
+    request<{ created: boolean; asset: AssetRecord; program?: AssetProgram | null }>(
+      `/api/programs/${encodeURIComponent(programId)}/inventory/manual`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  manualBatchAddInventoryAssets: (
+    programId: string,
+    payload: {
+      entries: string[];
+      default_kind?: "domain" | "subdomain" | "url" | "ip";
+      notes?: string;
+      tags?: string[];
+      auto_approve?: boolean;
+    }
+  ) =>
+    request<{
+      added_count: number;
+      updated_count: number;
+      blocked_by_gate: Array<{ value: string; reason: string }>;
+      invalid_lines: string[];
+      program?: AssetProgram | null;
+    }>(`/api/programs/${encodeURIComponent(programId)}/inventory/manual-batch`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  importDiscoveryAssetsFromCases: (programId: string) =>
+    request<{
+      cases_scanned: number;
+      imported_new: number;
+      updated: number;
+      blocked_by_gate: number;
+    }>(`/api/programs/${encodeURIComponent(programId)}/discovery/import/from-cases`, {
+      method: "POST",
+      body: "{}",
+    }),
+
+  patchInventoryAssetMetadata: (
+    programId: string,
+    assetId: string,
+    payload: {
+      notes?: string;
+      clear_notes?: boolean;
+      tags?: string[];
+      review_flag?: ReviewFlag;
+    }
+  ) =>
+    request<{ asset: AssetRecord }>(
+      `/api/programs/${encodeURIComponent(programId)}/inventory/${encodeURIComponent(assetId)}`,
+      { method: "PATCH", body: JSON.stringify(payload) }
+    ),
+
+  startProgramDiscovery: (
+    programId: string,
+    payload: {
+      provider_id?: string;
+      model?: string;
+      seed_target_keys?: string[];
+      max_tool_calls?: number;
+      max_agent_steps?: number;
+      max_assets_per_run?: number;
+      max_subdomains_per_run?: number;
+      allow_http_probe?: boolean;
+      allow_dns_enum?: boolean;
+      allow_ct_search?: boolean;
+      allow_alt_sources?: boolean;
+      allow_rdap_lookup?: boolean;
+      allow_mcp_tools?: boolean;
+      run_profile?: DiscoveryRunProfile;
+      wordlist_tier?: WordlistTier;
+      ai_mode?: DiscoveryAiMode;
+      enable_alterx?: boolean;
+      enable_tlsx?: boolean;
+      enable_port_scan?: boolean;
+      enable_katana?: boolean;
+      enable_gau?: boolean;
+      enable_spa_js_harvest?: boolean;
+      enable_external_intel?: boolean;
+      max_review_passes?: number;
+      max_pipeline_jobs?: number;
+      local_rate_limit_qps?: number;
+      auto_scan_verified_live?: boolean;
+      auto_scan_max_assets?: number;
+    } = {}
+  ) =>
+    request<StartDiscoveryResponse>(
+      `/api/programs/${encodeURIComponent(programId)}/discovery/start`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  cancelProgramDiscovery: (programId: string, runId: string) =>
+    request<{ cancel_requested: boolean; already_terminal?: boolean; run?: unknown }>(
+      `/api/programs/${encodeURIComponent(programId)}/discovery/runs/${encodeURIComponent(runId)}/cancel`,
+      { method: "POST", body: "{}" }
+    ),
+
+  getProgramDiscoveryDiff: (programId: string, runId?: string) => {
+    const qs = runId ? `?run_id=${encodeURIComponent(runId)}` : "";
+    return request<DiscoveryDiffResponse>(
+      `/api/programs/${encodeURIComponent(programId)}/discovery/diff${qs}`
+    );
+  },
+
+  listProgramDiscoverySchedules: (programId: string) =>
+    request<{ schedules: DiscoverySchedule[] }>(
+      `/api/programs/${encodeURIComponent(programId)}/discovery/schedules`
+    ),
+
+  upsertProgramDiscoverySchedule: (
+    programId: string,
+    payload: {
+      id?: string;
+      name: string;
+      enabled?: boolean;
+      cron_expr: string;
+      run_profile?: DiscoveryRunProfile;
+      wordlist_tier?: WordlistTier;
+      ai_mode?: DiscoveryAiMode;
+      enable_alterx?: boolean;
+      enable_tlsx?: boolean;
+      enable_port_scan?: boolean;
+      enable_katana?: boolean;
+      enable_gau?: boolean;
+      enable_spa_js_harvest?: boolean;
+      enable_external_intel?: boolean;
+      seed_target_keys?: string[];
+      overlap_policy?: OverlapPolicy;
+      max_consecutive_failures?: number;
+    }
+  ) =>
+    request<{ schedule: DiscoverySchedule }>(
+      `/api/programs/${encodeURIComponent(programId)}/discovery/schedules`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  deleteProgramDiscoverySchedule: (programId: string, scheduleId: string) =>
+    request<{ deleted: boolean; schedule_id: string }>(
+      `/api/programs/${encodeURIComponent(programId)}/discovery/schedules/${encodeURIComponent(scheduleId)}`,
+      { method: "DELETE" }
+    ),
+
+  runProgramDiscoveryScheduleNow: (programId: string, scheduleId: string) =>
+    request<StartDiscoveryResponse>(
+      `/api/programs/${encodeURIComponent(programId)}/discovery/schedules/${encodeURIComponent(scheduleId)}/run-now`,
+      { method: "POST", body: "{}" }
+    ),
+
+  syncProgramScopeSentry: (
+    programId: string,
+    payload: {
+      dimension: "project" | "task";
+      targets: string[];
+      asset_types?: string[];
+      page_size?: number;
+    }
+  ) =>
+    request<{ report: ScopeSentrySyncReport; stats?: ProgramDiscoverySnapshot["stats"] }>(
+      `/api/programs/${encodeURIComponent(programId)}/discovery/sync/scopesentry`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  importProgramExternalIntel: (
+    programId: string,
+    payload: { source: "fofa" | "hunter"; query: string }
+  ) =>
+    request<{ report: ExternalIntelImportReport; stats?: ProgramDiscoverySnapshot["stats"] }>(
+      `/api/programs/${encodeURIComponent(programId)}/discovery/import/intel`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  decideInventoryAsset: (
+    programId: string,
+    assetId: string,
+    decision: "approve" | "reject" | "restore" | "revoke_scope",
+    reason?: string,
+    asWildcard?: boolean
+  ) =>
+    request<{ decision: string; asset: AssetRecord; program?: AssetProgram | null }>(
+      `/api/programs/${encodeURIComponent(programId)}/inventory/${encodeURIComponent(assetId)}/decision`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          decision,
+          reason,
+          ...(asWildcard !== undefined ? { as_wildcard: asWildcard } : {}),
+        }),
+      }
+    ),
+
+  batchDecideInventoryAssets: (
+    programId: string,
+    payload: {
+      asset_ids: string[];
+      decision: "approve" | "reject" | "restore" | "revoke_scope";
+      reason?: string;
+      as_wildcard?: boolean;
+    }
+  ) =>
+    request<BatchInventoryDecisionResponse>(
+      `/api/programs/${encodeURIComponent(programId)}/inventory/batch-decision`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  markInventoryAssetsReviewed: (
+    programId: string,
+    assetIds: string[],
+    runId?: string
+  ) =>
+    request<{ marked_reviewed: number }>(
+      `/api/programs/${encodeURIComponent(programId)}/inventory/mark-reviewed`,
+      {
+        method: "POST",
+        body: JSON.stringify({ asset_ids: assetIds, ...(runId ? { run_id: runId } : {}) }),
+      }
+    ),
+
+  launchDiscoveryScan: (
+    programId: string,
+    payload: {
+      asset_ids?: string[];
+      campaign_id?: string;
+      objective?: string;
+      case_id?: string;
+      provider_id?: string;
+      as_wildcard?: boolean;
+      auto_start?: boolean;
+      mission_mode?: MissionMode;
+      max_concurrent_workers?: number;
+      isolate_case_scope?: boolean;
+      ignore_risk_approvals?: boolean;
+      sandbox?: SandboxMode;
+      seed_handoff_context?: boolean;
+      initial_goals?: Array<{ title: string; target?: string; priority?: number }>;
+      campaign_title?: string;
+      preconditions?: string[];
+      web_intel?: Partial<WebIntelPolicy>;
+    }
+  ) =>
+    request<LaunchDiscoveryScanResponse>(
+      `/api/programs/${encodeURIComponent(programId)}/discovery/launch-scan`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  runProgramDiscoveryTriage: (
+    programId: string,
+    payload: {
+      provider_id?: string;
+      model?: string;
+      focus_note?: string;
+      auto_annotate?: boolean;
+      language?: string;
+      async_mode?: boolean;
+    } = {}
+  ) =>
+    request<{
+      started?: boolean;
+      already_running?: boolean;
+      report?: DiscoveryTriageReport;
+      triage_status?: DiscoveryTriageJobStatus;
+    }>(
+      `/api/programs/${encodeURIComponent(programId)}/discovery/triage`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  // --- Settings: Local Managed Toolchain, Asset Intercept Gate & External Discovery Sources ---
+  getLocalToolsStatus: () => request<LocalToolchainStatus>("/api/settings/tools/local"),
+
+  installLocalTools: (payload: { tools?: string[]; github_mirror?: string } = {}) =>
+    request<{ task_id: string; status: string; task: ToolInstallTask }>(
+      "/api/settings/tools/local/install",
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  syncLocalWordlists: (payload: { tiers?: WordlistTier[]; raw_mirror?: string } = {}) =>
+    request<{ task_id: string; status: string; task: ToolInstallTask }>(
+      "/api/settings/tools/local/wordlists/sync",
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  runLocalToolsDoctor: () =>
+    request<ToolchainDoctorReport>("/api/settings/tools/local/doctor", {
+      method: "POST",
+      body: "{}",
+    }),
+
+  getToolTask: (taskId: string) =>
+    request<ToolInstallTask>(`/api/settings/tools/tasks/${encodeURIComponent(taskId)}`),
+
+  getDeclaredShellTools: () =>
+    request<{ config: { tools: DeclaredShellTool[]; updated_at_ms: number }; statuses: DeclaredShellToolStatus[] }>(
+      "/api/settings/tools/declared"
+    ),
+
+  putDeclaredShellTools: (tools: DeclaredShellTool[]) =>
+    request<{ config: { tools: DeclaredShellTool[]; updated_at_ms: number }; statuses: DeclaredShellToolStatus[] }>(
+      "/api/settings/tools/declared",
+      { method: "PUT", body: JSON.stringify({ tools }) }
+    ),
+
+  getAssetGate: () => request<AssetGateConfig>("/api/settings/asset-gate"),
+
+  putAssetGate: (cfg: AssetGateConfig) =>
+    request<AssetGateConfig>("/api/settings/asset-gate", {
+      method: "PUT",
+      body: JSON.stringify(cfg),
+    }),
+
+  getDiscoverySources: () =>
+    request<ExternalDiscoverySourcesView>("/api/settings/discovery-sources"),
+
+  putDiscoverySources: (payload: {
+    scopesentry_enabled?: boolean;
+    scopesentry_url?: string;
+    scopesentry_api_key?: string;
+    clear_scopesentry_api_key?: boolean;
+    scopesentry_insecure_tls?: boolean;
+    fofa_enabled?: boolean;
+    fofa_email?: string;
+    fofa_api_key?: string;
+    clear_fofa_api_key?: boolean;
+    fofa_base_url?: string;
+    fofa_max_results?: number;
+    hunter_enabled?: boolean;
+    hunter_api_key?: string;
+    clear_hunter_api_key?: boolean;
+    hunter_base_url?: string;
+    hunter_max_results?: number;
+  }) =>
+    request<ExternalDiscoverySourcesView>("/api/settings/discovery-sources", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+
+  getScopeSentryStatus: () =>
+    request<ScopeSentryStatusView>("/api/settings/discovery-sources/scopesentry/status"),
+
+  listScopeSentryProjects: (params?: { page?: number; size?: number; search?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.page) qs.set("page", String(params.page));
+    if (params?.size) qs.set("size", String(params.size));
+    if (params?.search) qs.set("search", params.search);
+    const q = qs.toString();
+    return request<{ projects: Array<Record<string, unknown>>; tag?: Record<string, unknown> }>(
+      `/api/settings/discovery-sources/scopesentry/projects${q ? `?${q}` : ""}`
+    );
+  },
+
+  listScopeSentryTasks: (params?: { page?: number; size?: number; search?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.page) qs.set("page", String(params.page));
+    if (params?.size) qs.set("size", String(params.size));
+    if (params?.search) qs.set("search", params.search);
+    const q = qs.toString();
+    return request<{ tasks: Array<Record<string, unknown>> }>(
+      `/api/settings/discovery-sources/scopesentry/tasks${q ? `?${q}` : ""}`
+    );
+  },
 };
 
 /** Subscribe to a Case's live SSE telemetry stream using fetch (supports Bearer auth header & auto-reconnect). */

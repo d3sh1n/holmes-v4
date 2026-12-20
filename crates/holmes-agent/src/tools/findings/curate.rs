@@ -198,11 +198,19 @@ impl ToolExecutor {
                 };
             let mut effective_ver = parsed_ver;
             let mut effective_rck = parsed_root_cause_key;
+            let cross_mech_jump = parsed_class.is_some_and(|next_cls| {
+                !FindingClass::editorial_relabel_preserves_verification(existing.class, next_cls)
+            });
             if ctx.actor != ActorRole::Operator && existing.status == FindingStatus::Verified {
-                if effective_ver.as_ref().is_some_and(|nv| {
-                    nv == &existing.verification
-                        || nv.canonical_hash() == existing.verification.canonical_hash()
-                }) {
+                // Never allow non-Operator Curator to overwrite an independently `Verified`
+                // finding's working `verification` spec and demote `Verified -> Candidate`
+                // (unless performing an explicit cross-mechanism `FindingClass` jump).
+                if !cross_mech_jump
+                    || effective_ver.as_ref().is_some_and(|nv| {
+                        nv == &existing.verification
+                            || nv.canonical_hash() == existing.verification.canonical_hash()
+                    })
+                {
                     effective_ver = None;
                 }
                 if existing.root_cause_key.is_some() {
@@ -211,6 +219,38 @@ impl ToolExecutor {
                 } else if effective_rck.is_none() {
                     effective_granularity = None;
                 }
+            }
+
+            // Cap Curator / Spec-Repair ↔ Verifier ping-pong on repeatedly failed `Candidate`s:
+            // once a Candidate has accumulated >= 3 `Falsified | NeedsRepair` receipts without new
+            // target-measured evidence (`add_artifact_hashes`), stop mutating `verification` and
+            // require archiving (`archive_reason`), merging (`merged_into`), or new wire evidence.
+            let failed_ver_count = existing
+                .verifications
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r.outcome,
+                        holmes_kernel::VerificationOutcome::Falsified
+                            | holmes_kernel::VerificationOutcome::NeedsRepair
+                    )
+                })
+                .count();
+            if ctx.actor != ActorRole::Operator
+                && existing.status == FindingStatus::Candidate
+                && failed_ver_count >= 3
+                && add_hashes.is_empty()
+                && merged_into.is_none()
+                && archive_reason.is_none()
+                && effective_ver.as_ref().is_some_and(|nv| {
+                    nv != &existing.verification
+                        && nv.canonical_hash() != existing.verification.canonical_hash()
+                })
+            {
+                errors.push(format!(
+                    "{fid}: candidate already failed independent verification {failed_ver_count} times without new wire evidence (`add_artifact_hashes`); archive it with `archive_reason`, merge via `merged_into`, or attach new target-measured evidence instead of endlessly rewriting `verification`"
+                ));
+                continue;
             }
             let effective_target = sanitized_item_target
                 .map(|t| clip_utf8_bytes(&t, 250))
@@ -256,6 +296,15 @@ impl ToolExecutor {
                 }
             }
 
+            let effective_claim = if existing.status == FindingStatus::Candidate {
+                opt_str(&item, "claim")
+                    .map(|c| clip_utf8_bytes(c.trim(), 512))
+                    .filter(|c| !c.is_empty() && existing.claim.as_deref() != Some(c.as_str()))
+            } else {
+                None
+            };
+            let claim_changed = effective_claim.is_some();
+
             let patch = FindingCurationPatch {
                 finding_id: fid.clone(),
                 title: opt_str(&item, "title").map(|t| clip_utf8_bytes(&t, 240)),
@@ -275,7 +324,7 @@ impl ToolExecutor {
                 root_cause_key: effective_rck,
                 appends_to: appends_to.clone(),
                 claim_kind: effective_claim_kind,
-                claim: None,
+                claim: effective_claim,
             };
 
             match store.curate_finding_cas(cur_state.revision, ctx.actor, &ctx.actor_id, patch) {
@@ -301,9 +350,10 @@ impl ToolExecutor {
                     } else if archive_reason.is_some() {
                         archived_ids.push(fid);
                     } else {
-                        let pending_spec_verification = item.get("verification").is_some()
+                        let pending_spec_verification = (item.get("verification").is_some()
+                            || claim_changed)
                             && existing.needs_verification_for_current_spec().is_some();
-                        if (ver_changed || pending_spec_verification)
+                        if (ver_changed || claim_changed || pending_spec_verification)
                             && committed.is_some_and(|cf| cf.status == FindingStatus::Candidate)
                         {
                             reverify_ids.insert(fid.clone());

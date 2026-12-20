@@ -158,6 +158,7 @@ impl EgressProxy {
             sms_dispatches,
             dns_overrides,
             global_proxy,
+            telemetry_denial_logged: Mutex::new(HashSet::new()),
         });
         let shared_for_struct = Arc::clone(&shared);
         let conns_for_loop = Arc::clone(&active_conns);
@@ -291,4 +292,5 @@ pub(super) struct ProxyState {
     pub(super) sms_dispatches: Arc<Mutex<HashSet<String>>>,
     pub(super) dns_overrides: Arc<Mutex<HashMap<String, Vec<IpAddr>>>>,
     pub(super) global_proxy: crate::broker::SharedGlobalProxy,
+    pub(super) telemetry_denial_logged: Mutex<HashSet<String>>,
 }

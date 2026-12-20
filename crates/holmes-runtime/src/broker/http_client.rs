@@ -2412,9 +2412,80 @@ impl RuntimeBroker {
                 "workspace/auth_profiles.json not found while resolving auth_profile '{trimmed}'"
             )));
         }
-        let Some(profile) = crate::vault::find_vault_profile_by_name(&entries, trimmed) else {
+        let resolved_profile = if let Some(exact) =
+            crate::vault::find_vault_profile_by_name(&entries, trimmed)
+        {
+            Some(exact)
+        } else if trimmed.eq_ignore_ascii_case("default") {
+            let matching: Vec<&serde_json::Value> = entries
+                .iter()
+                .filter(|entry| {
+                    entry
+                        .get("status")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("active")
+                        .eq_ignore_ascii_case("active")
+                        && crate::vault::profile_allows_target_origin(entry, target_url, state)
+                            .is_ok()
+                })
+                .collect();
+            if matching.len() == 1 {
+                Some(matching[0])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let Some(profile) = resolved_profile else {
+            let mut matching_roles = Vec::new();
+            let mut all_roles = Vec::new();
+            for entry in &entries {
+                if let Some(rname) = entry
+                    .get("role")
+                    .or_else(|| entry.get("id"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.starts_with('_'))
+                {
+                    if crate::vault::profile_allows_target_origin(entry, target_url, state).is_ok()
+                    {
+                        matching_roles.push(rname.to_string());
+                    }
+                    let origins = entry
+                        .get("allowed_origins")
+                        .and_then(serde_json::Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(serde_json::Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        })
+                        .unwrap_or_default();
+                    if origins.is_empty() {
+                        all_roles.push(rname.to_string());
+                    } else {
+                        all_roles.push(format!("{rname}->{origins}"));
+                    }
+                }
+            }
+            let target_orig = holmes_kernel::normalize_web_origin_url(target_url)
+                .unwrap_or_else(|| target_url.to_string());
+            let hint = if !matching_roles.is_empty() {
+                format!(
+                    " (vault roles matching '{target_orig}': [{}])",
+                    matching_roles.join(", ")
+                )
+            } else if !all_roles.is_empty() {
+                format!(
+                    " (no vault role matches '{target_orig}'; available vault roles: [{}] — pass auth_profile='none' for unauthenticated probing on this origin)",
+                    all_roles.join("; ")
+                )
+            } else {
+                " (Case vault has no configured roles — pass auth_profile='none' for unauthenticated probing)".to_string()
+            };
             return Err(RuntimeError::Denied(format!(
-                "auth_profile '{trimmed}' not found in workspace/auth_profiles.json"
+                "auth_profile '{trimmed}' not found in workspace/auth_profiles.json{hint}"
             )));
         };
         crate::vault::profile_allows_target_origin(profile, target_url, state)

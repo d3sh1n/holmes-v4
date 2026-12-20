@@ -4942,8 +4942,14 @@ impl CaseState {
         {
             stored.tactical_phase = self.derive_tactical_phase(&stored);
         }
+        let verdict_unchanged = self
+            .intents
+            .get(&stored.id)
+            .is_some_and(|p| p.settlement_verdict == intent.settlement_verdict);
         if !is_replay
             && intent.settlement_verdict.is_some()
+            && !verdict_unchanged
+            && !matches!(stored.status, IntentStatus::Merged | IntentStatus::Pruned)
             && let Some(ref verdict) = stored.settlement_verdict
         {
             self.validate_settlement_verdict(entry.actor, &stored, verdict, 8)?;

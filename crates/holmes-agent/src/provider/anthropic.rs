@@ -21,7 +21,8 @@ use super::streaming_retry::{
 use super::{
     ChatRequest, DeltaCallback, LlmMessage, LlmProvider, LlmResponse, System1RawRequest,
     System1RawResponse, TokenUsage, ToolCall, ToolChoicePolicy, select_provider_semaphore,
-    shared_provider_semaphore, shared_provider_semaphore_with_limit, shared_vip_provider_semaphore,
+    shared_provider_semaphore, shared_provider_semaphore_with_limit,
+    shared_system1_provider_semaphore, shared_vip_provider_semaphore,
 };
 use crate::trace::estimate_tokens_conservative;
 use crate::{AgentError, Result};
@@ -50,6 +51,7 @@ pub struct AnthropicProvider {
     client: reqwest::Client,
     semaphore: Arc<Semaphore>,
     vip_semaphore: Arc<Semaphore>,
+    system1_semaphore: Arc<Semaphore>,
     max_output_tokens: Option<u32>,
     opencode_mode: bool,
     extra_headers: BTreeMap<String, String>,
@@ -322,6 +324,7 @@ impl AnthropicProvider {
         let opencode_mode = is_opencode_endpoint(&norm_url);
         let semaphore = shared_provider_semaphore(&norm_url, &api_key);
         let vip_semaphore = shared_vip_provider_semaphore(&norm_url, &api_key);
+        let system1_semaphore = shared_system1_provider_semaphore(&norm_url, &api_key);
         Ok(Self {
             name,
             base_url: norm_url,
@@ -329,6 +332,7 @@ impl AnthropicProvider {
             client,
             semaphore,
             vip_semaphore,
+            system1_semaphore,
             max_output_tokens: None,
             opencode_mode,
             extra_headers: BTreeMap::new(),
@@ -589,6 +593,10 @@ impl LlmProvider for AnthropicProvider {
 
     fn provider_regular_semaphore(&self) -> Option<Arc<Semaphore>> {
         Some(Arc::clone(&self.semaphore))
+    }
+
+    fn provider_system1_semaphore(&self) -> Option<Arc<Semaphore>> {
+        Some(Arc::clone(&self.system1_semaphore))
     }
 
     async fn complete_system1(&self, req: System1RawRequest) -> Result<System1RawResponse> {

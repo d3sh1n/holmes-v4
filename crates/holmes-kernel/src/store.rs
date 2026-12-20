@@ -32,7 +32,7 @@ use crate::model::{
 use crate::projection::{
     AnchorView, AttackGraphView, BlackboardView, CaseOverview, EndpointCoverageFilter,
     EndpointCoverageView, EventQuery, EventQueryPage, EventRecordView, ScopedContextLens,
-    build_case_overview, run_event_query,
+    run_event_query,
 };
 use crate::state::CaseState;
 use crate::{Error, MAX_ARTIFACT_BYTES, Result, ensure, unix_millis, valid_hash, valid_id};
@@ -239,11 +239,10 @@ impl CaseStore {
     pub fn overview(&self) -> Result<CaseOverview> {
         let lock = self.open_lock()?;
         lock.lock_shared()?;
-        let (state, views) = self.load_cached_unlocked()?;
-        if !state.initialized {
-            return Err(Error::NotInitialized);
+        match self.open_ledger_read()? {
+            Some(mut file) => cache::load_or_replay_overview(&self.ledger_path(), &mut file),
+            None => Err(Error::NotInitialized),
         }
-        Ok(build_case_overview(&state, views.last().cloned()))
     }
 
     pub fn query_events(&self, query: &EventQuery) -> Result<EventQueryPage> {

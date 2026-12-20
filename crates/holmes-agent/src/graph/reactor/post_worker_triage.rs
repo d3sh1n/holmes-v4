@@ -527,30 +527,55 @@ impl GraphReactor {
     pub(super) fn apply_triage_plan(&self, plan: TriageSynthesisPlan) {
         let mut last_updated_state: Option<Arc<holmes_kernel::CaseState>> = None;
         for edge in plan.blocked_edges_to_upsert {
-            if let Ok(st) = self.broker.store().upsert_blocked_edge(
+            match self.broker.store().upsert_blocked_edge(
                 holmes_kernel::ActorRole::Runtime,
                 "anomaly-triage",
                 edge,
             ) {
-                last_updated_state = Some(st);
+                Ok(st) => last_updated_state = Some(st),
+                Err(err) => {
+                    tracing::warn!(error = %err, "anomaly-triage: upsert_blocked_edge failed");
+                }
             }
         }
-        for lead in plan.resolved_leads {
-            if let Ok(st) = self.broker.store().record_anomaly_lead(
-                holmes_kernel::ActorRole::Runtime,
-                "anomaly-triage",
-                lead,
-            ) {
-                last_updated_state = Some(st);
-            }
-        }
+        let mut failed_intent_ids: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         for intent in plan.intents_to_upsert {
-            if let Ok(st) = self.broker.store().upsert_intent(
+            let intent_id = intent.id.clone();
+            match self.broker.store().upsert_intent(
                 holmes_kernel::ActorRole::Runtime,
                 "anomaly-triage",
                 intent,
             ) {
-                last_updated_state = Some(st);
+                Ok(st) => last_updated_state = Some(st),
+                Err(err) => {
+                    tracing::warn!(
+                        intent_id = %intent_id,
+                        error = %err,
+                        "anomaly-triage: upsert_intent failed; quarantining dependent anomaly leads to prevent E8 spin"
+                    );
+                    failed_intent_ids.insert(intent_id);
+                }
+            }
+        }
+        for mut lead in plan.resolved_leads {
+            if lead
+                .spawned_intent_id
+                .as_ref()
+                .is_some_and(|sid| failed_intent_ids.contains(sid))
+            {
+                lead.spawned_intent_id = None;
+                lead.resolved = true;
+            }
+            match self.broker.store().record_anomaly_lead(
+                holmes_kernel::ActorRole::Runtime,
+                "anomaly-triage",
+                lead,
+            ) {
+                Ok(st) => last_updated_state = Some(st),
+                Err(err) => {
+                    tracing::warn!(error = %err, "anomaly-triage: record_anomaly_lead failed");
+                }
             }
         }
         if let Some(st) = last_updated_state {

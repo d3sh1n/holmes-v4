@@ -171,6 +171,22 @@ fn shared_vip_provider_semaphore(base_url: &str, api_key: &str) -> Arc<Semaphore
     )
 }
 
+/// Dedicated 1-permit System-1 micro-decision semaphore isolated from BOTH the interactive
+/// `VIP_SEMAPHORES` lane (preserving `C3` non-VIP isolation) AND the long-running Worker
+/// `SEMAPHORES` queue (preventing 80s coding-plan Worker turns from starving 1-token System-1
+/// probes while strictly capping System-1 to 1 concurrent call per API key).
+fn shared_system1_provider_semaphore(base_url: &str, api_key: &str) -> Arc<Semaphore> {
+    static SYS1_SEMAPHORES: OnceLock<Mutex<HashMap<String, Arc<Semaphore>>>> = OnceLock::new();
+    let key = format!("sys1|{}|{}", base_url.trim_end_matches('/'), api_key);
+    let map = SYS1_SEMAPHORES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(Semaphore::new(1))),
+    )
+}
+
 fn select_provider_semaphore<'a>(regular: &'a Semaphore, vip: &'a Semaphore) -> &'a Semaphore {
     if is_vip_llm_call() { vip } else { regular }
 }
@@ -406,6 +422,13 @@ pub trait LlmProvider: Send + Sync {
     /// can hold a single acquired permit across Tier-B dual-permutation probes without self-deadlock on `concurrency=1`.
     fn provider_regular_semaphore(&self) -> Option<Arc<Semaphore>> {
         None
+    }
+
+    /// Semaphore acquired by `HolmesSystem1Engine` before dispatching `complete_system1`.
+    /// Real providers return a dedicated 1-permit System-1 semaphore (isolated from both VIP and
+    /// long-running Worker turns); mock/test providers default to `provider_regular_semaphore()`.
+    fn provider_system1_semaphore(&self) -> Option<Arc<Semaphore>> {
+        self.provider_regular_semaphore()
     }
 
     async fn complete_system1(&self, _request: System1RawRequest) -> Result<System1RawResponse> {

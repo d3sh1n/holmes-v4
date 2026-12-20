@@ -1475,3 +1475,288 @@ async fn issue_93_mock_cdp_multislot_protocol_blocks_origin_headers_hooks_replay
     http_a_task.abort();
     http_b_task.abort();
 }
+
+#[tokio::test]
+async fn pinned_browser_vault_sync_merges_cookies_non_destructively_and_exempts_5xx_stacktrace() {
+    use holmes_kernel::FindingGranularity;
+    use serde_json::json;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+    let stack_body = "HTTP/1.1 500 Server Error\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n\
+java.lang.IllegalArgumentException: Missing required auth header\n\
+\tat com.acme.gateway.AuthRequestFilter.doFilter(AuthRequestFilter.java:259)\n\
+\tat org.eclipse.jetty.servlet.ServletHandler.doHandle(ServletHandler.java:545)\n";
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let resp = stack_body.to_string();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let case_dir = temp.path().join("case-cookie-merge");
+    let store = CaseStore::new(&case_dir);
+    store
+        .open_case(
+            "case-cookie-merge",
+            "Verify non-destructive pinned cookie sync and 5xx stacktrace exemption",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.clone(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+
+    // 1. Seed a full multi-cookie Vault profile (`digest`, `user_jwt`, `csrfToken`).
+    let initial_vault = json!([{
+        "id": "root_a",
+        "role": "root_a",
+        "allowed_origins": [origin],
+        "header_name": "Cookie",
+        "header_value": "digest=jwt_session_alpha; user_jwt=jwt_user_beta; csrfToken=old_csrf_111",
+        "headers": {
+            "Cookie": "digest=jwt_session_alpha; user_jwt=jwt_user_beta; csrfToken=old_csrf_111"
+        },
+        "verified": false
+    }]);
+    crate::vault::persist_case_vault_and_projection(&store, &initial_vault.to_string(), true)
+        .unwrap();
+
+    // Tolerate `prim-auth-root_a` lookup alias.
+    let synced_entries = crate::vault::ensure_case_vault_synced(&store).unwrap();
+    assert!(
+        crate::vault::find_vault_profile_by_name(&synced_entries, "prim-auth-root_a").is_some(),
+        "prim-auth-<role> alias must resolve existing Vault profile"
+    );
+
+    // 2. Simulate browser slot syncing back only ambient `Set-Cookie` subset (`__spti=1; csrfToken=new_csrf_222`).
+    let mut cookies_by_origin = std::collections::BTreeMap::new();
+    cookies_by_origin.insert(
+        origin.clone(),
+        vec!["__spti=ambient_99".to_string(), "csrfToken=new_csrf_222".to_string()],
+    );
+    crate::browser::slot::sync_browser_captures_to_case_vault(
+        &store,
+        "a",
+        ActorRole::Worker,
+        "worker-1",
+        Some("root_a"),
+        &format!("{origin}/home"),
+        Some(&origin),
+        &cookies_by_origin,
+        &std::collections::BTreeMap::new(),
+        false,
+        &std::collections::BTreeSet::new(),
+    )
+    .unwrap();
+
+    let after_entries = crate::vault::ensure_case_vault_synced(&store).unwrap();
+    let root_prof = crate::vault::find_vault_profile_by_name(&after_entries, "root_a").unwrap();
+    let merged_hv = root_prof["header_value"].as_str().unwrap();
+    assert!(
+        merged_hv.contains("digest=jwt_session_alpha")
+            && merged_hv.contains("user_jwt=jwt_user_beta")
+            && merged_hv.contains("csrfToken=new_csrf_222")
+            && merged_hv.contains("__spti=ambient_99"),
+        "pinned browser sync must preserve existing session cookies while updating rotated ones, got: {merged_hv}"
+    );
+
+    // 3. Establish uniform 500 stack-trace OriginResponseBaseline across 3 routes, then verify
+    //    that genuine stack-trace `SensitiveDataExposure` verifies cleanly while bogus BAC falsifies.
+    let (tx, _) = tokio::sync::broadcast::channel(32);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+    let mut last_art = String::new();
+    for p in ["/v1/a", "/v1/b", "/v1/c"] {
+        let r = broker
+            .http_request(
+                ActorRole::Worker,
+                "worker-1",
+                crate::HttpProbeRequest {
+                    method: "GET".into(),
+                    url: format!("{origin}{p}"),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status, 500);
+        last_art = r.artifact_hash;
+    }
+    assert!(
+        store
+            .read_arc()
+            .unwrap()
+            .matches_origin_fault_baseline(&origin, 500, 211)
+            || !store.read_arc().unwrap().origin_fault_baselines.is_empty()
+    );
+
+    store
+        .propose_finding(
+            ActorRole::Worker,
+            "worker-1",
+            Finding {
+                id: "f-genuine-500-stacktrace".into(),
+                title: "Jetty 500 stack-trace leak".into(),
+                class: FindingClass::SensitiveDataExposure,
+                severity_candidate: SeverityCandidate::Low,
+                cwe: Some("CWE-209".into()),
+                target: format!("{origin}/v1/statement"),
+                summary: "Unauthenticated request leaks internal filter stack trace".into(),
+                impact: "Internal class/line disclosure".into(),
+                remediation: None,
+                hypothesis_id: None,
+                primitive_ids: Default::default(),
+                artifact_hashes: [last_art].into(),
+                verification: VerificationSpec::HttpReplay {
+                    method: "GET".into(),
+                    url: format!("{origin}/v1/statement"),
+                    headers: Default::default(),
+                    body: None,
+                    expect_status: Some(500),
+                    expect_body_contains: Some("AuthRequestFilter.java:259".into()),
+                    expect_header_contains: None,
+                    negative_control_url: None,
+                    negative_control_method: None,
+                    negative_control_headers: Default::default(),
+                    negative_control_body: None,
+                    negative_control_must_not_contain: None,
+                    negative_control_must_not_contain_header: None,
+                    object_id_location: None,
+                    sentinel_object_id: None,
+                },
+                status: FindingStatus::Candidate,
+                proposed_by: "worker-1".into(),
+                proposed_at_revision: 1,
+                verifications: Vec::new(),
+                signoff: None,
+                granularity: FindingGranularity::OriginConfig,
+                root_cause_key: Some(format!("origin://{origin}#jetty-stacktrace")),
+                appends_to: None,
+                base_severity_candidate: None,
+                instances: Vec::new(),
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
+            },
+        )
+        .unwrap();
+
+    let receipt = broker
+        .run_verification("verifier-stack", None, "f-genuine-500-stacktrace")
+        .await
+        .unwrap();
+    assert_eq!(
+        receipt.outcome,
+        VerificationOutcome::Verified,
+        "genuine 5xx stack-trace SensitiveDataExposure must not be false-falsified by OriginResponseBaseline: {}",
+        receipt.summary
+    );
+
+    // 4. `auth_profile="default"` auto-resolves when exactly 1 active Vault profile allows the target
+    //    origin, and produces an actionable origin-aware hint when no profile allows another origin.
+    let mut hdrs_match = std::collections::BTreeMap::new();
+    let st_now = store.read_arc().unwrap();
+    broker
+        .resolve_auth_profile_headers_for_url("default", &format!("{origin}/home"), &st_now, &mut hdrs_match)
+        .expect("default auth_profile should auto-resolve to sole matching origin profile");
+    assert!(
+        hdrs_match
+            .get("Cookie")
+            .is_some_and(|c| c.contains("digest=jwt_session_alpha")),
+        "auto-resolved default profile must inject root_a Cookie: {hdrs_match:?}"
+    );
+    let mut hdrs_other = std::collections::BTreeMap::new();
+    let err_other = broker
+        .resolve_auth_profile_headers_for_url(
+            "default",
+            "https://unmatched-dataplane.example.test/v1/info",
+            &st_now,
+            &mut hdrs_other,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_other.contains("auth_profile='none'") && err_other.contains("root_a->"),
+        "missing origin role error must include actionable none hint and pinned origins: {err_other}"
+    );
+
+    srv.abort();
+}
+
+#[test]
+fn intel_guard_ignores_cookie_names_and_non_secret_preferences_while_blocking_real_tokens() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(temp.path().join("case-ig-cookie-fp"));
+    store
+        .open_case(
+            "case-ig-cookie-fp",
+            "Verify IntelGuard ignores cookie names and region preferences while blocking real secrets",
+            vec![TargetSpec::WebOrigin {
+                origin: "https://api-eu-central.example.test".into(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+
+    let vault_dir = store.directory().join("vault");
+    std::fs::create_dir_all(&vault_dir).unwrap();
+    std::fs::write(
+        vault_dir.join("auth_profiles.json"),
+        serde_json::to_vec(&serde_json::json!([
+            {
+                "id": "root_a",
+                "role": "root_a",
+                "header_name": "Cookie",
+                "header_value": "iaas_global_region=eu-central; user_locale=en-US; account_active_time=1797740000; csrfToken=csrf_secret_987654; userInfo=eyJhbGciOiJSUzI1NiJ9.cGF5bG9hZDEyMzQ1Njc4.sigval999"
+            }
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let state = store.read_arc().unwrap();
+    let guard = crate::web_intel::IntelGuard::build(&state, &store);
+
+    // 1. In-scope URL containing region preference value is NOT blocked as a credential.
+    assert!(
+        guard
+            .vault_credential_violation("url", "https://api-eu-central.example.test/v1/info")
+            .is_none(),
+        "region preference cookie value must not false-positive against in-scope URL"
+    );
+
+    // 2. JS referencing cookie names (`userInfo`, `csrfToken`, `account_active_time`) is NOT blocked.
+    assert!(
+        guard
+            .vault_credential_violation(
+                "js",
+                r#"(() => { const keep = new Set(["userInfo", "csrfToken", "account_active_time", "user_locale"]); return document.cookie; })()"#,
+            )
+            .is_none(),
+        "cookie names in browser_eval JS must not false-positive as vault credentials"
+    );
+
+    // 3. Real cookie secret values MUST still be blocked strictly!
+    assert!(
+        guard
+            .vault_credential_violation("js", "fetch('/?leak=csrf_secret_987654')")
+            .is_some(),
+        "real CSRF token value must remain blocked by IntelGuard"
+    );
+    assert!(
+        guard
+            .vault_credential_violation(
+                "url",
+                "https://api-eu-central.example.test/?t=eyJhbGciOiJSUzI1NiJ9.cGF5bG9hZDEyMzQ1Njc4.sigval999"
+            )
+            .is_some(),
+        "real JWT cookie value must remain blocked by IntelGuard"
+    );
+}

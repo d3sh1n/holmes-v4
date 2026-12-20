@@ -25,6 +25,8 @@ mod cache;
 pub mod capability;
 pub mod cognition;
 pub mod dataflow;
+pub mod discovery;
+pub mod discovery_gate;
 pub mod estate;
 pub mod events;
 pub mod evolution;
@@ -74,6 +76,35 @@ pub use dataflow::{
     DataflowEdge, JsonSchemaSkeleton, MAX_TYPED_DATAFLOW_SLICE_BYTES, ParameterDataflowGraph,
     ParameterValueKind, SecretMaterialRef, TypedDataflowSlice, is_secret_or_ephemeral_param_name,
     sanitize_non_sensitive_entity_preview,
+};
+pub use discovery::{
+    AssetInventory, AssetKind, AssetLifecycle, AssetRecord, AssetReviewEvent, AssetSource,
+    AttributionEvidence, BatchUpsertOutcome, DiscoveryAiMode, DiscoveryCrossDomainLead,
+    DiscoveryPolicy, DiscoveryRun, DiscoveryRunDiff, DiscoveryRunProfile, DiscoveryRunStatus,
+    DiscoverySchedule, DiscoveryStore, DiscoveryToolLogEntry, DiscoveryTriageReport, DnsFacts,
+    InventoryPage, InventoryQuery, LivenessFacts, MAX_ASSET_DISCOVERED_ENDPOINTS,
+    MAX_ASSET_REVIEW_HISTORY, MAX_ASSET_TLS_SANS, MAX_DISCOVERY_ASSETS, MAX_DISCOVERY_DEAD_LEADS,
+    MAX_DISCOVERY_SCHEDULES, MAX_DISCOVERY_TOOL_LOG, NormalizedObservation, OverlapPolicy,
+    PipelineStageStatus, ReviewFlag, TriageCampaignRecommendation, TriageExpansionLead,
+    TriageNoiseExclusion, TriageShadowEnvPair, TriageSurfaceCluster, UpsertAssetOutcome,
+    WordlistTier, asset_priority_score, canonical_asset_id, is_cloud_storage_bucket,
+    is_deterministic_attribution_kind, is_discovery_seed_target, is_http_status_alive,
+    is_known_takeover_cname_target, is_multi_tenant_cloud_lb_host, is_non_prod_env_host,
+    is_wildcard_provider_bucket_host, new_asset_record, new_discovery_run_id,
+    new_discovery_schedule_id, new_discovery_triage_id, normalize_and_cap_discovered_endpoints,
+    normalize_asset_value, normalize_discovered_endpoint_path, putative_prod_counterpart_host,
+    rank_discovered_endpoint_priority, target_spec_for_approved_asset, target_spec_for_asset,
+    target_spec_for_asset_with_options,
+};
+pub use discovery_gate::{
+    AssetGateAction, AssetGateConfig, AssetGateDecision, AssetGateRule, AssetGateRuleKind,
+    DeclaredShellTool, DeclaredShellToolsConfig, ExternalDiscoverySourcesConfig,
+    ExternalDiscoverySourcesView, FofaConfig, HunterConfig, MAX_ASSET_GATE_RULES,
+    MAX_DECLARED_SHELL_TOOLS, ScopeSentryConfig, declared_shell_tools_path,
+    default_builtin_asset_gate_rules, evaluate_asset_gate, external_sources_config_path,
+    format_declared_shell_tools_prompt, global_asset_gate_path, load_asset_gate_config,
+    load_declared_shell_tools, load_external_sources_config, new_asset_gate_rule_id,
+    save_asset_gate_config, save_declared_shell_tools, save_external_sources_config,
 };
 pub use estate::{
     ESTATE_PRIOR_BANNER, EmbeddedEstateGraph, EstateEdgeKind, EstateEdgeRecord, EstateGraphStats,
@@ -168,6 +199,7 @@ pub use projection_sqlite::{
 pub use recon_memory::*;
 pub use redact::{
     extract_auth_profiles_secret_literals, harvest_case_vault_secret_literals,
+    is_non_secret_cookie_pair,
     is_sensitive_header_name, is_sensitive_json_key_name, json_secret_kv_regex,
     looks_like_inline_auth_token, mask_header_value, mask_token_atom,
     redact_inline_credentials_in_text, redact_secrets_in_text, redact_with_extra_secrets,

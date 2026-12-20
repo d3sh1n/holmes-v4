@@ -946,3 +946,629 @@ async fn v422_spec_repair_field_isolation_pause_exemption_and_reserved_slot6_e6(
     cur_slot6.curator_runs_done = 6;
     assert!(evaluate_e6_drain_auto_curator(&st_e6, true, &idle, &cur_slot6).is_none());
 }
+
+struct MockDowngradeSpecRepairProvider {
+    calls: Arc<AtomicUsize>,
+    severity: &'static str,
+    claim: &'static str,
+}
+
+#[async_trait]
+impl LlmProvider for MockDowngradeSpecRepairProvider {
+    fn provider_name(&self) -> &str {
+        "mock-downgrade-spec-repair"
+    }
+
+    async fn complete(&self, _req: ChatRequest) -> crate::Result<LlmResponse> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(LlmResponse {
+            text: String::new(),
+            reasoning_exhausted: false,
+            tool_calls: vec![ToolCall {
+                id: "call-sr-downgrade".into(),
+                name: "curate_findings".into(),
+                arguments: json!({
+                    "patches": [{
+                        "finding_id": "f-downgrade-1",
+                        "title": "MUST_STILL_BE_STRIPPED",
+                        "severity_candidate": self.severity,
+                        "claim": self.claim
+                    }]
+                }),
+            }],
+            usage: TokenUsage::default(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn rsi_cycle7_auth_diff_probe_origin_pinning_filter_and_spec_repair_downgrade() {
+    // 1. Live loopback HTTP server verifying `auth_diff_probe` origin-aware filtering on multi-origin Vaults
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let authed = req_str.to_ascii_lowercase().contains("authorization: bearer tok_local_12345678");
+                let (status, body) = if authed {
+                    ("200 OK", r#"{"user":"local_user","ok":true}"#)
+                } else {
+                    ("401 Unauthorized", r#"{"error":"not_logged_in"}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(tmp.path().join("case-cycle7"));
+    store
+        .open_case(
+            "case-cycle7",
+            "Verify auth_diff_probe multi-origin filtering and Spec-Repair downward severity recalibration",
+            vec![
+                TargetSpec::WebOrigin {
+                    origin: origin.clone(),
+                    notes: None,
+                },
+                TargetSpec::WebOrigin {
+                    origin: "https://other.example.test".into(),
+                    notes: None,
+                },
+            ],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let (tx, _) = broadcast::channel::<RuntimeEvent>(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+    let exec = ToolExecutor::new(broker.clone(), McpRegistry::default());
+    let w_ctx = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-c7".into(),
+        ..Default::default()
+    };
+
+    // Save two Vault profiles pinned to two distinct origins.
+    let save_local = exec
+        .execute(
+            &w_ctx,
+            "save_auth_profile",
+            json!({
+                "role": "local_user",
+                "header_name": "Authorization",
+                "header_value": "Bearer tok_local_12345678",
+                "allowed_origins": [origin.clone()]
+            }),
+        )
+        .await;
+    assert!(!save_local.is_error, "save local_user failed: {}", save_local.content);
+    let save_other = exec
+        .execute(
+            &w_ctx,
+            "save_auth_profile",
+            json!({
+                "role": "other_origin_user",
+                "header_name": "Authorization",
+                "header_value": "Bearer tok_other_99887766",
+                "allowed_origins": ["https://other.example.test"]
+            }),
+        )
+        .await;
+    assert!(!save_other.is_error, "save other_origin_user failed: {}", save_other.content);
+
+    // 1a. Default profiles (omitted) skips `other_origin_user` cleanly and probes `none` + `local_user`.
+    let default_diff = exec
+        .execute(
+            &w_ctx,
+            "auth_diff_probe",
+            json!({
+                "method": "GET",
+                "url": format!("{origin}/api/me")
+            }),
+        )
+        .await;
+    assert!(
+        !default_diff.is_error,
+        "auth_diff_probe with default profiles must skip other-origin profiles cleanly: {}",
+        default_diff.content
+    );
+    let default_val: serde_json::Value = serde_json::from_str(&default_diff.content).unwrap();
+    let tested: Vec<&str> = default_val["profiles_tested"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(tested, vec!["none", "local_user"]);
+    assert_eq!(
+        default_val["skipped_profiles"].as_array().unwrap().len(),
+        1,
+        "other_origin_user must be reported in skipped_profiles: {default_val}"
+    );
+
+    // 1b. Explicit mixed profiles skips `other_origin_user` while probing `none` + `local_user`.
+    let mixed_diff = exec
+        .execute(
+            &w_ctx,
+            "auth_diff_probe",
+            json!({
+                "method": "GET",
+                "url": format!("{origin}/api/me"),
+                "profiles": ["none", "other_origin_user", "local_user"]
+            }),
+        )
+        .await;
+    assert!(
+        !mixed_diff.is_error,
+        "explicit mixed profiles should skip origin-mismatched profile when >=1 auth profile matches: {}",
+        mixed_diff.content
+    );
+
+    // 1c. Explicit ONLY wrong-origin profile still fails closed with Origin-Pinning denied!
+    let wrong_only = exec
+        .execute(
+            &w_ctx,
+            "auth_diff_probe",
+            json!({
+                "method": "GET",
+                "url": format!("{origin}/api/me"),
+                "profiles": ["none", "other_origin_user"]
+            }),
+        )
+        .await;
+    assert!(
+        wrong_only.is_error && wrong_only.content.contains("Origin-Pinning"),
+        "explicit wrong-origin-only auth_diff_probe must stay fail-closed: {}",
+        wrong_only.content
+    );
+
+    // 2. Spec-Repair allows strictly downward `severity_candidate` + narrowed `claim` (never upward)
+    //    while continuing to strip prose `title` and queuing re-verification!
+    let art = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "runtime",
+            "application/json",
+            "csrf-401.json",
+            br#"{"error":"not_logged_in"}"#,
+        )
+        .unwrap();
+    store
+        .propose_finding(
+            ActorRole::Worker,
+            "worker-c7",
+            Finding {
+                id: "f-downgrade-1".into(),
+                title: "Original CSRF Title".into(),
+                class: FindingClass::CryptoProtocol,
+                severity_candidate: SeverityCandidate::Medium,
+                cwe: Some("CWE-352".into()),
+                target: origin.clone(),
+                summary: "Static pre-login token observed".into(),
+                impact: "Over-claimed medium impact".into(),
+                remediation: None,
+                hypothesis_id: None,
+                primitive_ids: BTreeSet::new(),
+                artifact_hashes: [art.hash.clone()].into(),
+                verification: VerificationSpec::HttpReplay {
+                    method: "GET".into(),
+                    url: format!("{origin}/api/me"),
+                    headers: BTreeMap::new(),
+                    body: None,
+                    expect_status: Some(401),
+                    expect_body_contains: Some("not_logged_in".into()),
+                    expect_header_contains: None,
+                    negative_control_url: None,
+                    negative_control_method: None,
+                    negative_control_headers: BTreeMap::new(),
+                    negative_control_body: None,
+                    negative_control_must_not_contain: None,
+                    negative_control_must_not_contain_header: None,
+                    object_id_location: None,
+                    sentinel_object_id: None,
+                },
+                status: FindingStatus::Candidate,
+                proposed_by: "worker-c7".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+                signoff: None,
+                granularity: FindingGranularity::EndpointLogic,
+                root_cause_key: None,
+                appends_to: None,
+                base_severity_candidate: None,
+                instances: Vec::new(),
+                claim_kind: Some(holmes_kernel::FindingClaimKind::Config),
+                attempt_id: None,
+                claim: Some("Over-claimed unauthenticated CSRF bypass".into()),
+            },
+        )
+        .unwrap();
+    let f_cur = store.read_arc().unwrap().findings["f-downgrade-1"].clone();
+    store
+        .append_latest(
+            ActorRole::Verifier,
+            "ver-c7",
+            Event::FindingVerified {
+                receipt: VerificationReceipt {
+                    id: "vr-needs-downgrade".into(),
+                    finding_id: "f-downgrade-1".into(),
+                    verifier_id: "ver-c7".into(),
+                    verifier_model: None,
+                    verification_hash: Some(f_cur.verification.canonical_hash()),
+                    outcome: VerificationOutcome::NeedsRepair,
+                    summary: "Wire confirms static pre-login token only".into(),
+                    repair_hint: Some("Downgrade to Low/Info as static pre-login token hygiene note".into()),
+                    assurance_level: None,
+                    artifact_hashes: [art.hash.clone()].into(),
+                    verified_at_ms: 1_000,
+                    max_severity: None,
+                    claim_hash: Some(f_cur.canonical_claim_hash()),
+                    expired: false,
+                },
+            },
+        )
+        .unwrap();
+
+    // 2a. Upward severity (`medium -> high`) must be stripped by Spec-Repair!
+    let prov_up = Arc::new(MockDowngradeSpecRepairProvider {
+        calls: Arc::new(AtomicUsize::new(0)),
+        severity: "high",
+        claim: "Narrowed hygiene claim: static pre-login token only",
+    });
+    let _ = run_spec_repair_pass(
+        broker.clone(),
+        prov_up,
+        "mock-sr".into(),
+        None,
+        None,
+        false,
+        None,
+        BTreeSet::from(["f-downgrade-1".to_string()]),
+        AblationSwitches::all_on(),
+        None,
+    )
+    .await
+    .unwrap();
+    let f_after_up = store.read_arc().unwrap().findings["f-downgrade-1"].clone();
+    assert_eq!(
+        f_after_up.severity_candidate,
+        SeverityCandidate::Medium,
+        "Spec-Repair must never escalate severity upward"
+    );
+    assert_eq!(
+        f_after_up.title, "Original CSRF Title",
+        "Spec-Repair must continue stripping prose title"
+    );
+
+    // 2b. Downward severity (`medium -> low`) + narrowed claim applies cleanly and triggers reverify!
+    let prov_down = Arc::new(MockDowngradeSpecRepairProvider {
+        calls: Arc::new(AtomicUsize::new(0)),
+        severity: "low",
+        claim: "Pre-login endpoint issues static csrf cookie without session binding (low hygiene anomaly)",
+    });
+    let down_sum = run_spec_repair_pass(
+        broker.clone(),
+        prov_down,
+        "mock-sr".into(),
+        None,
+        None,
+        false,
+        None,
+        BTreeSet::from(["f-downgrade-1".to_string()]),
+        AblationSwitches::all_on(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(down_sum.updated_count, 1);
+    assert!(
+        down_sum.reverify_triggered.iter().any(|id| id == "f-downgrade-1"),
+        "Narrowed claim must re-trigger verification: {:?}",
+        down_sum.reverify_triggered
+    );
+    let f_after_down = store.read_arc().unwrap().findings["f-downgrade-1"].clone();
+    assert_eq!(f_after_down.severity_candidate, SeverityCandidate::Low);
+    assert_eq!(
+        f_after_down.claim.as_deref(),
+        Some("Pre-login endpoint issues static csrf cookie without session binding (low hygiene anomaly)")
+    );
+    assert_eq!(f_after_down.title, "Original CSRF Title");
+
+    srv.abort();
+}
+
+struct MockTruncatedThenOkSpecRepairProvider {
+    observed_max_tokens: Arc<std::sync::Mutex<Vec<u32>>>,
+    new_url: String,
+}
+
+#[async_trait]
+impl LlmProvider for MockTruncatedThenOkSpecRepairProvider {
+    fn provider_name(&self) -> &str {
+        "mock-trunc-spec-repair"
+    }
+
+    async fn complete(&self, req: ChatRequest) -> crate::Result<LlmResponse> {
+        let mut guard = self.observed_max_tokens.lock().unwrap();
+        let turn = guard.len();
+        guard.push(req.max_tokens.unwrap_or(0));
+        drop(guard);
+        if turn == 0 {
+            Ok(LlmResponse {
+                text: String::new(),
+                reasoning_exhausted: false,
+                tool_calls: vec![ToolCall {
+                    id: "call-trunc-0".into(),
+                    name: "curate_findings".into(),
+                    arguments: json!({
+                        "__finish_reason": "length",
+                        "__truncated_by_max_tokens": true,
+                        "__malformed_json_args": "{\"patches\":[{\"finding_id\":\"f-trunc-1\",\"claim\":\"Truncated"
+                    }),
+                }],
+                usage: TokenUsage::default(),
+            })
+        } else {
+            Ok(LlmResponse {
+                text: String::new(),
+                reasoning_exhausted: false,
+                tool_calls: vec![ToolCall {
+                    id: "call-ok-1".into(),
+                    name: "curate_findings".into(),
+                    arguments: json!({
+                        "patches": [{
+                            "finding_id": "f-trunc-1",
+                            "verification": {
+                                "kind": "http_replay",
+                                "method": "GET",
+                                "url": self.new_url,
+                                "expect_status": 200,
+                                "expect_body_contains": "RECOVERED_OK"
+                            }
+                        }]
+                    }),
+                }],
+                usage: TokenUsage::default(),
+            })
+        }
+    }
+}
+
+#[tokio::test]
+async fn rsi_cycle8_web_surface_probe_skips_thirdparty_cdn_auth_and_spec_repair_escalates_truncation() {
+    // 1. `web_surface_probe` with an origin-pinned `auth_profile` skips out-of-scope third-party
+    //    `<script src="https://thirdparty-cdn.invalid/..." />` (0 Origin-Pinning / OutOfScope denials)
+    //    while fetching same-origin `/app.js` with the pinned auth header!
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                let (status, ct, body) = if path == "/" {
+                    (
+                        "200 OK",
+                        "text/html",
+                        r#"<html><head><script src="https://thirdparty-cdn.invalid/vendor.min.js"></script><script src="/app.js"></script></head><body>ok</body></html>"#,
+                    )
+                } else if path == "/app.js" {
+                    (
+                        "200 OK",
+                        "application/javascript",
+                        r#"fetch("/api/v1/internal-orders");"#,
+                    )
+                } else {
+                    ("404 Not Found", "text/plain", "not found")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = CaseStore::new(tmp.path().join("case-cycle8"));
+    store
+        .open_case(
+            "case-cycle8",
+            "Verify web_surface_probe subresource scope/auth isolation and Spec-Repair truncation recovery",
+            vec![TargetSpec::WebOrigin {
+                origin: origin.clone(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let (tx, _) = broadcast::channel::<RuntimeEvent>(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+    let exec = ToolExecutor::new(broker.clone(), McpRegistry::default());
+    let w_ctx = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-c8".into(),
+        ..Default::default()
+    };
+
+    let save = exec
+        .execute(
+            &w_ctx,
+            "save_auth_profile",
+            json!({
+                "role": "pinned_app_user",
+                "header_name": "Authorization",
+                "header_value": "Bearer tok_cycle8_11223344",
+                "allowed_origins": [origin.clone()]
+            }),
+        )
+        .await;
+    assert!(!save.is_error, "save_auth_profile failed: {}", save.content);
+
+    let probe_res = exec
+        .execute(
+            &w_ctx,
+            "web_surface_probe",
+            json!({
+                "origin": origin.clone(),
+                "auth_profile": "pinned_app_user"
+            }),
+        )
+        .await;
+    assert!(!probe_res.is_error, "web_surface_probe failed: {}", probe_res.content);
+    let probe_val: serde_json::Value = serde_json::from_str(&probe_res.content).unwrap();
+    let scripts = probe_val["inspected_js_bundles"].as_array().unwrap();
+    assert!(
+        scripts.iter().any(|s| s.as_str().is_some_and(|u| u.ends_with("/app.js"))),
+        "same-origin /app.js must be inspected: {probe_val}"
+    );
+    let st = store.read_arc().unwrap();
+    let denied_thirdparty = st
+        .executions
+        .values()
+        .filter(|e| {
+            e.target
+                .as_deref()
+                .is_some_and(|t| t.contains("thirdparty-cdn.invalid"))
+        })
+        .count();
+    assert_eq!(
+        denied_thirdparty, 0,
+        "out-of-scope third-party CDN script must be skipped before http_request (0 denials)"
+    );
+    drop(st);
+
+    // 2. `Spec-Repair` forwards `__malformed_json_args` to `ToolExecutor` so `TurnRunner`
+    //    escalates `max_tokens` (8192 -> 16384) and recovers cleanly on the next turn!
+    let art = store
+        .store_artifact(
+            ActorRole::Runtime,
+            "runtime",
+            "text/plain",
+            "ok.txt",
+            b"RECOVERED_OK",
+        )
+        .unwrap();
+    store
+        .propose_finding(
+            ActorRole::Worker,
+            "worker-c8",
+            Finding {
+                id: "f-trunc-1".into(),
+                title: "Truncated Repair Test".into(),
+                class: FindingClass::SensitiveDataExposure,
+                severity_candidate: SeverityCandidate::Low,
+                cwe: None,
+                target: origin.clone(),
+                summary: "Needs repair".into(),
+                impact: "Low".into(),
+                remediation: None,
+                hypothesis_id: None,
+                primitive_ids: BTreeSet::new(),
+                artifact_hashes: [art.hash.clone()].into(),
+                verification: VerificationSpec::HttpReplay {
+                    method: "GET".into(),
+                    url: format!("{origin}/old"),
+                    headers: BTreeMap::new(),
+                    body: None,
+                    expect_status: Some(200),
+                    expect_body_contains: Some("OLD_NEEDLE".into()),
+                    expect_header_contains: None,
+                    negative_control_url: None,
+                    negative_control_method: None,
+                    negative_control_headers: BTreeMap::new(),
+                    negative_control_body: None,
+                    negative_control_must_not_contain: None,
+                    negative_control_must_not_contain_header: None,
+                    object_id_location: None,
+                    sentinel_object_id: None,
+                },
+                status: FindingStatus::Candidate,
+                proposed_by: "worker-c8".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+                signoff: None,
+                granularity: FindingGranularity::EndpointLogic,
+                root_cause_key: None,
+                appends_to: None,
+                base_severity_candidate: None,
+                instances: Vec::new(),
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
+            },
+        )
+        .unwrap();
+    store
+        .append_latest(
+            ActorRole::Verifier,
+            "ver-c8",
+            Event::FindingVerified {
+                receipt: VerificationReceipt {
+                    id: "vr-c8-nr".into(),
+                    finding_id: "f-trunc-1".into(),
+                    verifier_id: "ver-c8".into(),
+                    verifier_model: None,
+                    verification_hash: None,
+                    outcome: VerificationOutcome::NeedsRepair,
+                    summary: "needle mismatch".into(),
+                    repair_hint: Some("match RECOVERED_OK".into()),
+                    assurance_level: None,
+                    artifact_hashes: [art.hash.clone()].into(),
+                    verified_at_ms: 1_000,
+                    max_severity: None,
+                    claim_hash: None,
+                    expired: false,
+                },
+            },
+        )
+        .unwrap();
+
+    let observed_max_tokens = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let prov = Arc::new(MockTruncatedThenOkSpecRepairProvider {
+        observed_max_tokens: Arc::clone(&observed_max_tokens),
+        new_url: format!("{origin}/"),
+    });
+    let sum = run_spec_repair_pass(
+        broker.clone(),
+        prov,
+        "mock-trunc".into(),
+        None,
+        None,
+        false,
+        None,
+        BTreeSet::from(["f-trunc-1".to_string()]),
+        AblationSwitches::all_on(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(sum.updated_count, 1, "Spec-Repair must recover on Turn 1 after truncation");
+    let tokens = observed_max_tokens.lock().unwrap().clone();
+    assert_eq!(
+        tokens,
+        vec![8_192, 16_384],
+        "Spec-Repair must start at 8192 max_tokens and escalate to 16384 on __malformed_json_args truncation"
+    );
+
+    srv.abort();
+}

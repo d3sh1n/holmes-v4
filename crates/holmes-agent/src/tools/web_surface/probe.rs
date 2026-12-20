@@ -267,6 +267,11 @@ pub(in crate::tools) async fn execute_web_surface_probe(
         if waf_halted {
             break;
         }
+        let Some((js_headers, js_role)) =
+            subresource_fetch_auth(broker, js_url, &origin_str, &base_headers, &probe_role)
+        else {
+            continue;
+        };
         if let Ok(js_res) = broker
             .http_request(
                 ctx.actor,
@@ -274,13 +279,13 @@ pub(in crate::tools) async fn execute_web_surface_probe(
                 HttpProbeRequest {
                     method: "GET".into(),
                     url: js_url.clone(),
-                    headers: base_headers.clone(),
+                    headers: js_headers,
                     body: None,
                     timeout_secs: Some(15),
                     intent_id: ctx.active_intent_id.clone(),
                     session_slot: None,
                     follow_redirects: false,
-                    auth_role: probe_role.clone(),
+                    auth_role: js_role,
                     suppress_ambient_headers: std::collections::BTreeSet::new(),
                 },
             )
@@ -329,20 +334,26 @@ pub(in crate::tools) async fn execute_web_surface_probe(
                 {
                     external_map_probes += 1;
                     let map_url = resolve_external_sourcemap_url(js_url, &js_body);
-                    if let Ok(map_res) = broker
+                    if let Some((map_headers, map_role)) = subresource_fetch_auth(
+                        broker,
+                        &map_url,
+                        &origin_str,
+                        &base_headers,
+                        &probe_role,
+                    ) && let Ok(map_res) = broker
                         .http_request(
                             ctx.actor,
                             &ctx.actor_id,
                             HttpProbeRequest {
                                 method: "GET".into(),
                                 url: map_url.clone(),
-                                headers: base_headers.clone(),
+                                headers: map_headers,
                                 body: None,
                                 timeout_secs: Some(10),
                                 intent_id: ctx.active_intent_id.clone(),
                                 session_slot: None,
                                 follow_redirects: false,
-                                auth_role: probe_role.clone(),
+                                auth_role: map_role,
                                 suppress_ambient_headers: std::collections::BTreeSet::new(),
                             },
                         )
@@ -436,6 +447,11 @@ pub(in crate::tools) async fn execute_web_surface_probe(
         if waf_halted {
             break;
         }
+        let Some((ch_headers, ch_role)) =
+            subresource_fetch_auth(broker, chunk_url, &origin_str, &base_headers, &probe_role)
+        else {
+            continue;
+        };
         if let Ok(ch_res) = broker
             .http_request(
                 ctx.actor,
@@ -443,13 +459,13 @@ pub(in crate::tools) async fn execute_web_surface_probe(
                 HttpProbeRequest {
                     method: "GET".into(),
                     url: chunk_url.clone(),
-                    headers: base_headers.clone(),
+                    headers: ch_headers,
                     body: None,
                     timeout_secs: Some(15),
                     intent_id: ctx.active_intent_id.clone(),
                     session_slot: None,
                     follow_redirects: false,
-                    auth_role: probe_role.clone(),
+                    auth_role: ch_role,
                     suppress_ambient_headers: std::collections::BTreeSet::new(),
                 },
             )
@@ -514,6 +530,11 @@ pub(in crate::tools) async fn execute_web_surface_probe(
             if !discovered_dynamic_chunks.contains(chunk_url) {
                 discovered_dynamic_chunks.push(chunk_url.clone());
             }
+            let Some((ch_headers, ch_role)) =
+                subresource_fetch_auth(broker, chunk_url, &origin_str, &base_headers, &probe_role)
+            else {
+                continue;
+            };
             if let Ok(ch_res) = broker
                 .http_request(
                     ctx.actor,
@@ -521,13 +542,13 @@ pub(in crate::tools) async fn execute_web_surface_probe(
                     HttpProbeRequest {
                         method: "GET".into(),
                         url: chunk_url.clone(),
-                        headers: base_headers.clone(),
+                        headers: ch_headers,
                         body: None,
                         timeout_secs: Some(15),
                         intent_id: ctx.active_intent_id.clone(),
                         session_slot: None,
                         follow_redirects: false,
-                        auth_role: probe_role.clone(),
+                        auth_role: ch_role,
                         suppress_ambient_headers: std::collections::BTreeSet::new(),
                     },
                 )
@@ -1516,4 +1537,42 @@ pub(super) fn same_origin_str(u: &url::Url) -> String {
         Some(p) => format!("{}://{}:{}", u.scheme(), u.host_str().unwrap_or(""), p),
         None => format!("{}://{}", u.scheme(), u.host_str().unwrap_or("")),
     }
+}
+
+/// Gate and scope-bind subresource (`<script>`, `.js.map`, dynamic chunk) fetches during
+/// `web_surface_probe`:
+/// - Returns `None` for invalid or out-of-scope third-party CDN URLs so we never waste requests
+///   or pollute `events.jsonl` with `Origin-Pinning` / `OutOfScope` denials.
+/// - Preserves `base_headers` + `probe_role` only on the primary probed origin (or another
+///   in-scope origin explicitly permitted by `apply_auth_profile_for_url`); other in-scope CDN
+///   origins are fetched anonymously (`BTreeMap::new(), None`).
+fn subresource_fetch_auth(
+    broker: &RuntimeBroker,
+    target_url: &str,
+    primary_origin: &str,
+    base_headers: &BTreeMap<String, String>,
+    probe_role: &Option<String>,
+) -> Option<(BTreeMap<String, String>, Option<String>)> {
+    let parsed = url::Url::parse(target_url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let port = parsed.port_or_known_default();
+    if let Ok(st) = broker.store().read_arc()
+        && !st.is_network_in_scope(host, port)
+    {
+        return None;
+    }
+    let target_orig = same_origin_str(&parsed);
+    if target_orig.eq_ignore_ascii_case(primary_origin) {
+        return Some((base_headers.clone(), probe_role.clone()));
+    }
+    if let Some(prof) = probe_role {
+        let mut cross_headers = BTreeMap::new();
+        if apply_auth_profile_for_url(broker, prof, target_url, &mut cross_headers).is_ok() {
+            return Some((cross_headers, Some(prof.clone())));
+        }
+    }
+    Some((BTreeMap::new(), None))
 }

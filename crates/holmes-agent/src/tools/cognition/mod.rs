@@ -280,7 +280,8 @@ impl ToolExecutor {
     /// to invoke an execution tool from memory when `enable_swarm == true`.
     ///
     /// Permits `<= 4` bounded read-only direct network probes (`web_surface_probe`, `dns_lookup`,
-    /// and read-only `http_request`), plus local `search_traffic` and guarded `fs_read`, while
+    /// and read-only `http_request`), evidence-backed `propose_finding` (enforcing all truth gates
+    /// and independent verification), plus local `search_traffic` and guarded `fs_read`, while
     /// blocking `shell_exec`, `http_batch`, `browser_*`, `fs_write`, and `crystallize_tool`.
     pub async fn execute_swarm_supervisor_only(
         &self,
@@ -288,14 +289,6 @@ impl ToolExecutor {
         name: &str,
         args: Value,
     ) -> ToolExecutionOutput {
-        if name == "propose_finding" {
-            return ToolExecutionOutput {
-                content: "{\"error\":\"Direct `propose_finding` is disabled on Lead in Swarm Supervisor mode (`enable_swarm=true`). Delegate endpoint exploitation and finding submission to the parallel Worker pool via `upsert_intent`!\"}"
-                    .into(),
-                is_error: true,
-                proposed_finding_id: None,
-            };
-        }
         if name == "curate_findings"
             && let Ok(state) = self.broker.store().read_arc()
             && state.operational_state == holmes_kernel::CaseOperationalState::Active

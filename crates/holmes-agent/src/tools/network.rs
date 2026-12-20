@@ -34,26 +34,42 @@ impl ToolExecutor {
         let store = self.broker.store();
         match tool_name {
             "dns_lookup" => {
+                let clean_dns_tok = |raw: &str| -> String {
+                    raw.trim()
+                        .trim_matches(|c: char| matches!(c, '[' | ']' | '"' | '\'' | '`'))
+                        .trim()
+                        .to_string()
+                };
                 let mut names: Vec<String> = match args.get("names") {
                     Some(Value::Array(arr)) => arr
                         .iter()
                         .filter_map(Value::as_str)
-                        .map(str::trim)
+                        .map(clean_dns_tok)
                         .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned)
                         .collect(),
-                    Some(Value::String(s)) => s
-                        .split([',', ' ', '\n', '\t'])
-                        .map(str::trim)
-                        .filter(|x| !x.is_empty())
-                        .map(ToOwned::to_owned)
-                        .collect(),
+                    Some(Value::String(s)) => {
+                        if let Ok(parsed) = serde_json::from_str::<Vec<String>>(s.trim()) {
+                            parsed
+                                .into_iter()
+                                .map(|x| clean_dns_tok(&x))
+                                .filter(|x| !x.is_empty())
+                                .collect()
+                        } else {
+                            s.split([',', ' ', '\n', '\t'])
+                                .map(clean_dns_tok)
+                                .filter(|x| !x.is_empty())
+                                .collect()
+                        }
+                    }
                     _ => Vec::new(),
                 };
                 if names.is_empty()
                     && let Some(single) = opt_str(&args, "name")
                 {
-                    names.push(single.trim().to_string());
+                    let cleaned = clean_dns_tok(&single);
+                    if !cleaned.is_empty() {
+                        names.push(cleaned);
+                    }
                 }
                 if names.is_empty() {
                     return Err("dns_lookup requires `names` (array of domain strings or single domain string)".into());
@@ -757,9 +773,19 @@ impl ToolExecutor {
                         ));
                     }
                 };
-                let anchor_artifact_hash = opt_str(&args, "anchor_artifact_hash")
+                let cur_state = store.read_arc().map_err(|e| e.to_string())?;
+                let mut anchor_artifact_hash = opt_str(&args, "anchor_artifact_hash")
                     .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
+                    .filter(|s| !s.is_empty())
+                    .map(|raw_h| {
+                        crate::tools::resolve_artifact_hashes(
+                            &cur_state,
+                            std::collections::BTreeSet::from([raw_h.clone()]),
+                        )
+                        .into_iter()
+                        .next()
+                        .unwrap_or(raw_h)
+                    });
                 if ctx.actor != ActorRole::Operator {
                     let anchor = anchor_artifact_hash.as_deref().ok_or(
                         "upsert_origin_transport_profile requires `anchor_artifact_hash` proving a non-blocked on-wire response on this origin",
@@ -774,9 +800,22 @@ impl ToolExecutor {
                         .get("request")
                         .and_then(|r| r.get("url"))
                         .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            art_json
+                                .get("url")
+                                .or_else(|| art_json.get("origin"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                        })
                         .unwrap_or("");
-                    let art_orig =
-                        holmes_kernel::normalize_web_origin_url(req_u).unwrap_or_default();
+                    let art_orig = holmes_kernel::normalize_web_origin_url(req_u)
+                        .or_else(|| {
+                            cur_state
+                                .resolve_observation_by_artifact(anchor)
+                                .and_then(|obs| holmes_kernel::normalize_web_origin_url(&obs.origin))
+                        })
+                        .unwrap_or_default();
                     if !art_orig.eq_ignore_ascii_case(&origin) {
                         return Err(format!(
                             "anchor_artifact_hash '{anchor}' belongs to origin '{art_orig}', expected '{origin}'"
@@ -786,12 +825,19 @@ impl ToolExecutor {
                         .get("response")
                         .and_then(|r| r.get("status"))
                         .and_then(Value::as_u64)
+                        .or_else(|| art_json.get("status").and_then(Value::as_u64))
+                        .or_else(|| {
+                            cur_state
+                                .resolve_observation_by_artifact(anchor)
+                                .and_then(|obs| obs.status.map(u64::from))
+                        })
                         .unwrap_or(0);
                     if matches!(resp_status, 0 | 403 | 429 | 503) {
                         return Err(format!(
                             "anchor_artifact_hash '{anchor}' recorded blocked/error HTTP status {resp_status}; verify a non-blocked response first before persisting OriginTransportProfile"
                         ));
                     }
+                    anchor_artifact_hash = Some(anchor.to_string());
                 }
                 let profile = holmes_kernel::OriginTransportProfile {
                     origin: origin.clone(),
@@ -1201,20 +1247,59 @@ pub(super) async fn execute_auth_diff_probe(
     };
 
     let mut profiles: Vec<String> = opt_str_vec(args, "profiles");
-    if profiles.is_empty() {
+    let explicit_profiles = !profiles.is_empty();
+    let mut skipped_profiles: Vec<Value> = Vec::new();
+    if !explicit_profiles {
         profiles.push("none".into());
         for p in list_auth_profile_names(broker) {
             if !profiles.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
-                profiles.push(p);
+                let mut probe_h = BTreeMap::new();
+                match apply_auth_profile_for_url(broker, &p, &url, &mut probe_h) {
+                    Ok(()) => profiles.push(p),
+                    Err(reason) if reason.contains("Origin-Pinning") => {
+                        skipped_profiles.push(json!({
+                            "profile": p,
+                            "reason": reason,
+                        }));
+                    }
+                    Err(_) => profiles.push(p),
+                }
             }
         }
     }
 
+    let is_anon_profile = |p: &str| -> bool {
+        let t = p.trim();
+        t.is_empty()
+            || t.eq_ignore_ascii_case("none")
+            || t.eq_ignore_ascii_case("unauth")
+            || t.eq_ignore_ascii_case("anonymous")
+    };
+    let explicit_non_anon_requested = explicit_profiles
+        && profiles.iter().any(|p| !is_anon_profile(p));
+
     let mut matrix = Vec::new();
+    let mut tested_profiles: Vec<String> = Vec::new();
+    let mut non_anon_probed = 0usize;
+    let mut last_origin_pin_err: Option<String> = None;
     let mut captured_wire: Vec<(String, u16, bool, String, String)> = Vec::new();
     for prof in &profiles {
         let mut h = base_headers.clone();
-        apply_auth_profile_for_url(broker, prof, &url, &mut h)?;
+        if let Err(err) = apply_auth_profile_for_url(broker, prof, &url, &mut h) {
+            if err.contains("Origin-Pinning") {
+                last_origin_pin_err = Some(err.clone());
+                skipped_profiles.push(json!({
+                    "profile": prof,
+                    "reason": err,
+                }));
+                continue;
+            }
+            return Err(err);
+        }
+        if !is_anon_profile(prof) {
+            non_anon_probed += 1;
+        }
+        tested_profiles.push(prof.clone());
         let res = broker
             .http_request(
                 ctx.actor,
@@ -1375,10 +1460,18 @@ pub(super) async fn execute_auth_diff_probe(
         alerts.push(exp);
     }
 
+    if explicit_non_anon_requested
+        && non_anon_probed == 0
+        && let Some(pin_err) = last_origin_pin_err
+    {
+        return Err(pin_err);
+    }
+
     Ok(json!({
         "method": method,
         "url": url,
-        "profiles_tested": profiles,
+        "profiles_tested": tested_profiles,
+        "skipped_profiles": skipped_profiles,
         "results": matrix,
         "differential_alerts": alerts,
     }))

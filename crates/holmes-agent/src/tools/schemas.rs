@@ -47,8 +47,10 @@ impl ToolExecutor {
 
     /// Swarm `Supervisor` toolset for `Lead` when `enable_swarm == true`: exposes bounded
     /// read-only direct recon (`web_surface_probe`, `dns_lookup`, `search_traffic`, `fs_read`,
-    /// and read-only `http_request` capped at `<= 4` probes per wakeup), while stripping bulk/mutating
-    /// execution tools (`shell_exec`, `http_batch`, `browser_*`, `fs_write`, `crystallize_tool`).
+    /// and read-only `http_request` capped at `<= 4` probes per wakeup) plus evidence-backed
+    /// `propose_finding` (subject to all truth gates & independent verification), while stripping
+    /// bulk/mutating execution tools (`shell_exec`, `http_batch`, `browser_*`, `fs_write`,
+    /// `crystallize_tool`).
     pub async fn definitions_for_swarm_supervisor(&self) -> Vec<ToolDefinition> {
         let _ = self.mcp.all_tools().await;
         let state = self.broker.store().read_arc().unwrap_or_default();
@@ -84,7 +86,6 @@ impl ToolExecutor {
                         | "fs_write"
                         | "fs_list"
                         | "fs_search"
-                        | "propose_finding"
                         | "crystallize_tool"
                         | "run_crystallized_tool"
                         | "run_global_operator"
@@ -1349,7 +1350,7 @@ impl ToolExecutor {
                 curate_findings_tool_def(has_repo_target),
                 ToolDefinition {
                     name: "dispatch_curator".into(),
-                    description: "Dispatch an asynchronous `Curator` pass (`ActorRole::Curator`) for full-board finding deduplication, `verification` repair, and SRC report polishing (use `curate_findings` directly for 1–2 item updates).".into(),
+                    description: "Dispatch an asynchronous `Curator` pass (`ActorRole::Curator`) for finding deduplication, `verification` repair, and SRC report polishing (required for `Lead` while the Case is `Active`; direct `curate_findings` is blocked while `Active` and only allowed when `Paused`).".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
@@ -2076,7 +2077,7 @@ pub(super) fn curate_findings_tool_def(has_repo_target: bool) -> ToolDefinition 
     };
     ToolDefinition {
         name: "curate_findings".into(),
-        description: "Batch-curate Case findings (`<= 4` patches per call to prevent output truncation): merge duplicates via `merged_into`, archive false-positive Candidates via `archive_reason`, polish `title`/`summary`/`impact`/`remediation`/`granularity`/`root_cause_key`, and repair `verification` specs (re-queuing Verifier when Active).".into(),
+        description: "Batch-curate Case findings (`<= 4` patches per call to prevent output truncation): merge duplicates via `merged_into`, archive false-positive Candidates via `archive_reason`, polish `title`/`summary`/`impact`/`remediation`/`granularity`/`root_cause_key`, and repair `verification` specs (re-queuing Verifier when Active). For `Lead`: allowed only when the Case is `Paused`; while `Active`, call `dispatch_curator` instead.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -2101,6 +2102,7 @@ pub(super) fn curate_findings_tool_def(has_repo_target: bool) -> ToolDefinition 
                                 ]
                             },
                             "severity_candidate": { "type": "string", "enum": ["critical", "high", "medium", "low", "info"] },
+                            "claim": { "type": "string", "description": "Optional narrowed falsifiable claim (<= 512 bytes, Candidate findings only; ignored on Verified findings)" },
                             "cwe": { "type": "string" },
                             "target": { "type": "string" },
                             "summary": { "type": "string" },

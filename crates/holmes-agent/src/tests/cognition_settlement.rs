@@ -4286,3 +4286,356 @@ async fn stage1_multi_surface_coverages_mandatory_axis_nudge_and_strategist_reop
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn complete_intent_finding_logged_accepts_appended_instance_and_capability_attrs_coercion() {
+    use holmes_kernel::{Finding, FindingGranularity};
+    use std::collections::BTreeMap;
+    let temp = tempfile::tempdir().unwrap();
+    let origin = "https://api.inst-settle.test";
+    let store = open_switch_case(
+        &temp.path().join("case-inst-settle"),
+        "case-inst-settle",
+        origin,
+    );
+    let (ev_tx, _) = broadcast::channel(32);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), ev_tx).unwrap();
+    let exec = ToolExecutor::new(broker.clone(), McpRegistry::new());
+
+    // 1. Worker A proposes a parent finding; Worker B appends a new FindingInstance and settles
+    //    its own intent with `disposition="finding_logged"` -> MUST succeed!
+    let art_a = store
+        .store_artifact(
+            ActorRole::Worker,
+            "worker-a",
+            "application/json",
+            "art-a",
+            br#"{"error":"stack trace A"}"#,
+        )
+        .unwrap();
+    let art_b = store
+        .store_artifact(
+            ActorRole::Worker,
+            "worker-b",
+            "application/json",
+            "art-b",
+            br#"{"error":"stack trace B"}"#,
+        )
+        .unwrap();
+    store
+        .propose_finding(
+            ActorRole::Worker,
+            "worker-a",
+            Finding {
+                id: "finding-parent-stack".into(),
+                title: "Verbose stack trace leak".into(),
+                class: FindingClass::SensitiveDataExposure,
+                severity_candidate: SeverityCandidate::Low,
+                cwe: Some("CWE-209".into()),
+                target: format!("{origin}/v1/a"),
+                summary: "Stack trace leaked".into(),
+                impact: "Internal symbols disclosed".into(),
+                remediation: None,
+                hypothesis_id: None,
+                primitive_ids: BTreeSet::new(),
+                artifact_hashes: [art_a.hash.clone()].into(),
+                verification: VerificationSpec::HttpReplay {
+                    method: "GET".into(),
+                    url: format!("{origin}/v1/a"),
+                    headers: BTreeMap::new(),
+                    body: None,
+                    expect_status: Some(500),
+                    expect_body_contains: Some("stack trace A".into()),
+                    expect_header_contains: None,
+                    negative_control_url: None,
+                    negative_control_method: None,
+                    negative_control_headers: BTreeMap::new(),
+                    negative_control_body: None,
+                    negative_control_must_not_contain: None,
+                    negative_control_must_not_contain_header: None,
+                    object_id_location: None,
+                    sentinel_object_id: None,
+                },
+                status: FindingStatus::Candidate,
+                proposed_by: "worker-a".into(),
+                proposed_at_revision: 0,
+                verifications: Vec::new(),
+                signoff: None,
+                granularity: FindingGranularity::EndpointLogic,
+                root_cause_key: None,
+                appends_to: None,
+                base_severity_candidate: None,
+                instances: Vec::new(),
+                claim_kind: None,
+                attempt_id: None,
+                claim: None,
+            },
+        )
+        .unwrap();
+
+    store
+        .append_finding_instance(
+            ActorRole::Worker,
+            "worker-b",
+            "finding-parent-stack",
+            holmes_kernel::FindingInstance {
+                id: "inst-b-doubleslash".into(),
+                location: format!("{origin}/v1/b//id"),
+                symptom: "Double-slash route leaks stack trace".into(),
+                artifact_hashes: [art_b.hash.clone()].into(),
+                verification: None,
+                status: holmes_kernel::InstanceVerificationStatus::Unverified,
+                severity_candidate: Some(SeverityCandidate::Medium),
+                proposed_by: "worker-b".into(),
+                proposed_at_revision: 0,
+                proposed_at_ms: 0,
+                verifications: Vec::new(),
+            },
+        )
+        .unwrap();
+
+    store
+        .upsert_intent(
+            ActorRole::Strategist,
+            "strategist-1",
+            Intent {
+                id: "int-worker-b-inst".into(),
+                title: "Verify double-slash stack trace".into(),
+                description: "Test double-slash route".into(),
+                kind: IntentKind::DeepDive,
+                target: Some(origin.into()),
+                status: IntentStatus::Open,
+                ..Intent::default()
+            },
+        )
+        .unwrap();
+    let rev = store.read_arc().unwrap().revision;
+    store
+        .claim_intent(rev, "int-worker-b-inst", "worker-b", 60_000)
+        .unwrap();
+
+    let wb_ctx = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-b".into(),
+        active_intent_id: Some("int-worker-b-inst".into()),
+        ..Default::default()
+    };
+    let settle_res = exec
+        .execute(
+            &wb_ctx,
+            "complete_intent",
+            json!({
+                "intent_id": "int-worker-b-inst",
+                "disposition": "finding_logged",
+                "summary": "Appended double-slash instance onto finding-parent-stack",
+                "evidence_hashes": [art_b.hash]
+            }),
+        )
+        .await;
+    assert!(
+        !settle_res.is_error,
+        "complete_intent(disposition='finding_logged') must recognize appended FindingInstance: {}",
+        settle_res.content
+    );
+    let st_after = store.read_arc().unwrap();
+    assert!(
+        matches!(
+            st_after.intents["int-worker-b-inst"].settlement_verdict,
+            Some(holmes_kernel::SettlementVerdict::Broken { ref finding_ids, .. })
+                if finding_ids.contains(&"finding-parent-stack".to_string())
+        ),
+        "expected Broken verdict citing finding-parent-stack, got: {:?}",
+        st_after.intents["int-worker-b-inst"].settlement_verdict
+    );
+
+    // 2. `record_primitive` with non-string JSON array/number/bool values inside
+    //    `capability_contract.attributes` must coerce cleanly into strings instead of failing serde!
+    let prim_res = exec
+        .execute(
+            &wb_ctx,
+            "record_primitive",
+            json!({
+                "id": "prim-attrs-coercion",
+                "kind": "auth_session",
+                "target": origin,
+                "summary": "Live session with structured attributes",
+                "verified": true,
+                "artifact_hashes": [art_b.hash],
+                "capability_contract": {
+                    "family": "auth_session",
+                    "target_scope": {
+                        "scope_kind": "exact_origin",
+                        "origin": origin
+                    },
+                    "attributes": {
+                        "cookie_keys": ["session_id", "csrf_token"],
+                        "cookie_count": 2,
+                        "verified_live": true
+                    }
+                }
+            }),
+        )
+        .await;
+    assert!(
+        !prim_res.is_error,
+        "record_primitive must coerce array/number/bool CapabilityContract.attributes: {}",
+        prim_res.content
+    );
+    let st_prim = store.read_arc().unwrap();
+    let cc = &st_prim.capability_contracts["prim-attrs-coercion"];
+    assert_eq!(
+        cc.attributes.get("cookie_keys").map(String::as_str),
+        Some("session_id, csrf_token")
+    );
+    assert_eq!(cc.attributes.get("cookie_count").map(String::as_str), Some("2"));
+    assert_eq!(
+        cc.attributes.get("verified_live").map(String::as_str),
+        Some("true")
+    );
+
+    // 3. `propose_finding` with explicit `append_to_finding_id` inherits `impact` from the parent
+    //    when omitted (eliminating unnecessary retries after collision reminders), while standalone
+    //    `propose_finding` still strictly requires `impact`.
+    let append_no_impact = exec
+        .execute(
+            &wb_ctx,
+            "propose_finding",
+            json!({
+                "id": "finding-child-no-impact",
+                "append_to_finding_id": "finding-parent-stack",
+                "title": "Sibling stack trace route /v1/c",
+                "class": "sensitive_data_exposure",
+                "claim_kind": "read",
+                "severity_candidate": "low",
+                "target": format!("{origin}/v1/c"),
+                "summary": "Unauthenticated /v1/c returns identical stack trace",
+                "artifact_hashes": [art_b.hash],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "GET",
+                    "url": format!("{origin}/v1/c"),
+                    "expect_status": 500,
+                    "expect_body_contains": "stack trace B"
+                }
+            }),
+        )
+        .await;
+    assert!(
+        !append_no_impact.is_error,
+        "propose_finding with append_to_finding_id should inherit parent impact when omitted: {}",
+        append_no_impact.content
+    );
+    let standalone_no_impact = exec
+        .execute(
+            &wb_ctx,
+            "propose_finding",
+            json!({
+                "id": "finding-standalone-no-impact",
+                "title": "Standalone without impact",
+                "class": "sensitive_data_exposure",
+                "claim_kind": "read",
+                "severity_candidate": "low",
+                "target": format!("{origin}/v1/d"),
+                "summary": "Summary only",
+                "artifact_hashes": [art_b.hash],
+                "verification": {
+                    "kind": "http_replay",
+                    "method": "GET",
+                    "url": format!("{origin}/v1/d"),
+                    "expect_status": 500,
+                    "expect_body_contains": "stack trace B"
+                }
+            }),
+        )
+        .await;
+    assert!(
+        standalone_no_impact.is_error && standalone_no_impact.content.contains("impact"),
+        "standalone propose_finding must still require impact: {}",
+        standalone_no_impact.content
+    );
+
+    // 4. RSI Cycle #5: `upsert_intent` & `complete_intent(spawn_followups)` strip unknown /
+    //    intent-ID `prerequisite_plan_id` values while preserving genuine `crystallized_wire_plans` IDs.
+    let plan_spec = holmes_kernel::wire_plan::WirePlanSpec {
+        plan_id: "plan-valid-auth-seed".into(),
+        steps: vec![holmes_kernel::wire_plan::WirePlanStep {
+            step_id: "step_1".into(),
+            request: holmes_kernel::wire_plan::WireRequestTemplate {
+                method: "GET".into(),
+                url: format!("{origin}/v1/seed"),
+                ..Default::default()
+            },
+            auth_profile: None,
+            via_browser_slot: None,
+            when: None,
+            extractors: Vec::new(),
+            assertions: Vec::new(),
+            idempotent_replay_safe: true,
+            allow_mutating_rerun: false,
+        }],
+        terminal_concurrency_cohort: None,
+        session_slot: None,
+        idempotency_key: None,
+    };
+    store
+        .record_wire_plan_crystallized(ActorRole::Worker, "worker-a", plan_spec, Vec::new())
+        .unwrap();
+
+    let strat_ctx = ToolContext {
+        actor: ActorRole::Strategist,
+        actor_id: "strategist-1".into(),
+        ..Default::default()
+    };
+
+    let bad_plan_res = exec
+        .execute(
+            &strat_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-bad-prereq-plan",
+                "title": "Intent mistakenly referencing another intent ID as prerequisite_plan_id",
+                "description": "Should silently drop bogus prerequisite_plan_id",
+                "kind": "deep_dive",
+                "target": origin,
+                "prerequisite_plan_id": "int-worker-b-inst"
+            }),
+        )
+        .await;
+    assert!(
+        !bad_plan_res.is_error,
+        "upsert_intent should succeed while stripping unknown prerequisite_plan_id: {}",
+        bad_plan_res.content
+    );
+    assert_eq!(
+        store.read_arc().unwrap().intents["int-bad-prereq-plan"].prerequisite_plan_id,
+        None,
+        "unknown/intent-ID prerequisite_plan_id must not be persisted"
+    );
+
+    let good_plan_res = exec
+        .execute(
+            &strat_ctx,
+            "upsert_intent",
+            json!({
+                "id": "int-good-prereq-plan",
+                "title": "Intent referencing genuine crystallized wire plan",
+                "description": "Should preserve valid prerequisite_plan_id",
+                "kind": "deep_dive",
+                "target": origin,
+                "prerequisite_plan_id": "plan-valid-auth-seed"
+            }),
+        )
+        .await;
+    assert!(
+        !good_plan_res.is_error,
+        "upsert_intent should preserve valid prerequisite_plan_id: {}",
+        good_plan_res.content
+    );
+    assert_eq!(
+        store.read_arc().unwrap().intents["int-good-prereq-plan"]
+            .prerequisite_plan_id
+            .as_deref(),
+        Some("plan-valid-auth-seed"),
+        "genuine crystallized wire plan ID must be preserved"
+    );
+}

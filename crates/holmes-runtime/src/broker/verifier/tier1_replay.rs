@@ -12,7 +12,8 @@ use uuid::Uuid;
 
 use super::blind_judge_packet::clip_str_utf8;
 use super::http_sequence::{
-    interpolate_known_vars_lossless, is_origin_baseline_guarded_class, match_origin_fault_baseline,
+    interpolate_known_vars_lossless, is_5xx_verbose_disclosure_exempt,
+    is_origin_baseline_guarded_class, match_origin_fault_baseline,
     response_headers_contain, seed_run_scoped_random_vars,
 };
 use super::{
@@ -432,8 +433,16 @@ impl RuntimeBroker {
                         .is_some_and(|s| !s.trim().is_empty());
 
                 // #94 Item 9: Tier-1 Deterministic OriginResponseBaseline Guard — falsify 5xx
-                // positive replays that match the target origin's uniform application fault baseline.
-                if pos.status >= 500 && is_origin_baseline_guarded_class(finding.class) {
+                // positive replays that match the target origin's uniform application fault baseline
+                // (exempting genuine verbose stack-trace / internal-symbol disclosures).
+                if pos.status >= 500
+                    && is_origin_baseline_guarded_class(finding.class)
+                    && !is_5xx_verbose_disclosure_exempt(
+                        finding.class,
+                        expect_body_contains.as_deref(),
+                        &pos_full_body,
+                    )
+                {
                     let cur_state = self.store.read_arc().unwrap_or_else(|_| Arc::clone(&state));
                     if let Some(sig) = match_origin_fault_baseline(
                         &cur_state,

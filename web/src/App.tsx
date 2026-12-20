@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { MAX_REPO_ZIP_BYTES, api, formatByteSize, getStoredToken, setStoredToken } from "./api";
 import { CaseWorkbench, type WorkbenchTab } from "./components/CaseWorkbench";
 import { EvolutionPanel } from "./components/EvolutionPanel";
+import { LocalToolchainPanel } from "./components/LocalToolchainPanel";
 import {
   HolmesMark,
   IconActivity,
@@ -59,7 +60,7 @@ const VALID_WB_TABS: WorkbenchTab[] = [
   "approvals",
 ];
 
-const VALID_PROG_TABS: ProgramTab[] = ["cases", "scope", "cognition", "vault"];
+const VALID_PROG_TABS: ProgramTab[] = ["cases", "discovery", "scope", "cognition", "vault"];
 
 function safeDecodeUriComponent(raw: string): string {
   try {
@@ -296,6 +297,9 @@ export function App() {
   const zipInputRef = useRef<HTMLInputElement | null>(null);
   const zipAbortRef = useRef<AbortController | null>(null);
   const [newAutoPromote, setNewAutoPromote] = useState(true);
+  const [newAutoStartDiscovery, setNewAutoStartDiscovery] = useState(true);
+  const [newDiscoveryAutoScan, setNewDiscoveryAutoScan] = useState(false);
+  const [programDiscoveryHint, setProgramDiscoveryHint] = useState<string | null>(null);
   const [newIgnoreRisk, setNewIgnoreRisk] = useState(false);
   const [formMsg, setFormMsg] = useState<string | null>(null);
 
@@ -643,6 +647,10 @@ export function App() {
     }
 
     const derivedName = progFormName.trim() || formatTargetLabel(targets[0]);
+    const hasOsintSeed = targets.some(
+      (item) => item.kind === "organization" || item.kind === "domain_wildcard"
+    );
+    const shouldAutoDiscover = hasOsintSeed && newAutoStartDiscovery;
     try {
       const created = await api.createProgram({
         id: progFormId.trim() || undefined,
@@ -651,6 +659,8 @@ export function App() {
         targets,
         auto_promote_high_confidence_assets: newAutoPromote,
         ignore_risk_approvals: newIgnoreRisk,
+        auto_start_discovery: shouldAutoDiscover,
+        discovery_auto_scan_verified_live: shouldAutoDiscover && newDiscoveryAutoScan,
       });
       setProgFormId("");
       setProgFormName("");
@@ -661,9 +671,30 @@ export function App() {
       setNewWildcardExcl("");
       setStagedTargets([]);
       setNewIgnoreRisk(false);
+      if (shouldAutoDiscover && created.discovery_launch) {
+        if (created.discovery_launch.started) {
+          setProgramDiscoveryHint(
+            lang === "zh"
+              ? "已自动启动 OSINT 资产发现 Agent，正在后台编排多源枚举与归属核验。"
+              : "OSINT Asset Discovery Agent started automatically."
+          );
+        } else if (created.discovery_launch.reason === "no_provider") {
+          setProgramDiscoveryHint(
+            lang === "zh"
+              ? "项目已创建，但尚未配置 LLM Provider，无法自动启动发现；请先到「系统设置 → 模型服务商」配置后点击「启动资产发现」。"
+              : "Program created, but no LLM provider is configured yet. Configure a provider in Settings, then click Start discovery."
+          );
+        } else {
+          setProgramDiscoveryHint(
+            `${created.discovery_launch.reason || "not_started"}${created.discovery_launch.detail ? ": " + created.discovery_launch.detail : ""}`
+          );
+        }
+      } else {
+        setProgramDiscoveryHint(null);
+      }
       await loadAll();
       setActiveCaseId(null);
-      setActiveProgramTab("cases");
+      setActiveProgramTab(shouldAutoDiscover ? "discovery" : "cases");
       setActiveProgramId(created.id);
     } catch (err) {
       setFormMsg((err as Error).message);
@@ -1443,6 +1474,8 @@ export function App() {
             programId={activeProgramId}
             lang={lang}
             initialTab={activeProgramTab}
+            initialDiscoveryHint={programDiscoveryHint}
+            onClearDiscoveryHint={() => setProgramDiscoveryHint(null)}
             activeMissions={activeMissionSet}
             onTabChange={setActiveProgramTab}
             onOpenCase={(cid, targetTab, fid) => {
@@ -2127,26 +2160,39 @@ export function App() {
                       </div>
 
                       {newTargetKind === "organization" && (
-                        <div className="grid-auto" style={{ marginBottom: 10 }}>
-                          <div className="form-field" style={{ marginBottom: 0 }}>
-                            <label>{t(lang, "orgAliasesLabel")}</label>
-                            <input
-                              className="input"
-                              value={newOrgAliases}
-                              onChange={(e) => setNewOrgAliases(e.target.value)}
-                              placeholder="lixiang, lixiangoa"
-                            />
+                        <>
+                          <div className="grid-auto" style={{ marginBottom: 10 }}>
+                            <div className="form-field" style={{ marginBottom: 0 }}>
+                              <label>{t(lang, "orgAliasesLabel")}</label>
+                              <input
+                                className="input"
+                                value={newOrgAliases}
+                                onChange={(e) => setNewOrgAliases(e.target.value)}
+                                placeholder="Acme Corp, acme.example"
+                              />
+                            </div>
+                            <div className="form-field" style={{ marginBottom: 0 }}>
+                              <label>{t(lang, "orgIcpLabel")}</label>
+                              <input
+                                className="input mono"
+                                value={newOrgIcp}
+                                onChange={(e) => setNewOrgIcp(e.target.value)}
+                                placeholder="京ICP备..."
+                              />
+                            </div>
                           </div>
-                          <div className="form-field" style={{ marginBottom: 0 }}>
-                            <label>{t(lang, "orgIcpLabel")}</label>
-                            <input
-                              className="input mono"
-                              value={newOrgIcp}
-                              onChange={(e) => setNewOrgIcp(e.target.value)}
-                              placeholder="京ICP备..."
-                            />
-                          </div>
-                        </div>
+                          {createWizardMode === "program" &&
+                            /[\u4e00-\u9fff]/.test(newTargetVal) &&
+                            !newOrgAliases.trim() &&
+                            !newOrgIcp.trim() &&
+                            (overview?.mcp_servers_connected ?? 0) === 0 && (
+                              <div className="muted" style={{ fontSize: 11.5, marginBottom: 10 }}>
+                                {lang === "zh"
+                                  ? "提示：当前仅输入中文简称且未连接外部测绘/ICP MCP，海外公开源较难仅凭中文反查根域。建议顺手补充英文/域名别名（如 Acme Corp, acme.example）或在「系统设置 → 资产发现引擎」配置 FOFA / Hunter / ScopeSentry 以显著提高召回率。"
+                                  : "Tip: Chinese-only org names have lower recall on global public RDAP/CT without English/domain aliases or an external OSINT MCP (FOFA/Hunter/ICP). Adding aliases or connecting a read-only MCP in Settings improves recall."}
+                              </div>
+                            )}
+                        </>
                       )}
 
                       {newTargetKind === "domain_wildcard" && (
@@ -2296,13 +2342,44 @@ export function App() {
                         )}
                       </div>
 
-                      <div className="row" style={{ marginTop: 12, marginBottom: 12, gap: 18 }}>
+                      <div className="row" style={{ marginTop: 12, marginBottom: 12, gap: 18, flexWrap: "wrap" }}>
                         {createWizardMode === "program" ? (
-                          <Switch
-                            checked={newAutoPromote}
-                            onChange={setNewAutoPromote}
-                            label={t(lang, "autoPromoteAssetsLabel")}
-                          />
+                          <>
+                            <Switch
+                              checked={newAutoPromote}
+                              onChange={setNewAutoPromote}
+                              label={t(lang, "autoPromoteAssetsLabel")}
+                            />
+                            {(newTargetKind === "organization" ||
+                              newTargetKind === "domain_wildcard" ||
+                              stagedTargets.some(
+                                (item) =>
+                                  item.kind === "organization" || item.kind === "domain_wildcard"
+                              )) && (
+                              <>
+                                <Switch
+                                  checked={newAutoStartDiscovery}
+                                  onChange={setNewAutoStartDiscovery}
+                                  label={
+                                    lang === "zh"
+                                      ? "创建后自动启动 OSINT 资产发现"
+                                      : "Auto-start OSINT asset discovery"
+                                  }
+                                />
+                                {newAutoStartDiscovery && (
+                                  <Switch
+                                    checked={newDiscoveryAutoScan}
+                                    onChange={setNewDiscoveryAutoScan}
+                                    label={
+                                      lang === "zh"
+                                        ? "核验存活后自动拉起扫描 Case（首批 ≤10 个）"
+                                        : "Auto-launch scan Case for verified live assets (<=10)"
+                                    }
+                                  />
+                                )}
+                              </>
+                            )}
+                          </>
                         ) : (
                           <span className="badge b-cyan mono">
                             {lang === "zh"
@@ -3004,6 +3081,11 @@ export function App() {
 
                   <ProxyConfigEditor
                     mode="global"
+                    lang={lang}
+                    onError={(msg) => setFormMsg(msg)}
+                  />
+
+                  <LocalToolchainPanel
                     lang={lang}
                     onError={(msg) => setFormMsg(msg)}
                   />

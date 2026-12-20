@@ -125,6 +125,10 @@ impl ToolExecutor {
             collect_browser_intel_guard_fields(&args, &mut pairs_owned);
             let field_refs: Vec<(&str, &str)> = pairs_owned
                 .iter()
+                // On `browser_replay`, `find` is strictly a local in-memory search-and-remove
+                // pattern (`str::replace(find, replace_with)`) and NEVER leaves the host;
+                // `replace_with`, `url`, `headers`, and `body` remain scanned verbatim.
+                .filter(|(k, _)| !(tool_name == "browser_replay" && k == "find"))
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
             if !field_refs.is_empty() {
@@ -233,14 +237,47 @@ impl ToolExecutor {
                     && dest_is_strictly_in_scope
                     && !any_out_of_scope_literal
                 {
+                    // For an authorized in-scope destination URL, strip `scheme://authority` so an
+                    // in-scope hostname itself can never false-positive against vault metadata while
+                    // path, query, fragment, JS, and all other fields are still scanned verbatim.
+                    let scoped_fields_owned: Vec<(&str, String)> = field_refs
+                        .iter()
+                        .map(|(k, v)| {
+                            if matches!(*k, "url" | "start_url")
+                                && let Ok(parsed) = url::Url::parse(v.trim())
+                            {
+                                let mut tail = parsed.path().to_string();
+                                if let Some(q) = parsed.query() {
+                                    tail.push('?');
+                                    tail.push_str(q);
+                                }
+                                if let Some(frag) = parsed.fragment() {
+                                    tail.push('#');
+                                    tail.push_str(frag);
+                                }
+                                (*k, tail)
+                            } else {
+                                (*k, (*v).to_string())
+                            }
+                        })
+                        .collect();
+                    let scoped_refs: Vec<(&str, &str)> = scoped_fields_owned
+                        .iter()
+                        .map(|(k, v)| (*k, v.as_str()))
+                        .collect();
                     self.broker
-                        .intel_guard_vault_only_check(&state, &field_refs)
+                        .intel_guard_vault_only_check(&state, &scoped_refs)
                 } else {
                     self.broker.intel_guard_dns_check(&state, &field_refs)
                 };
 
                 if let Err(leak_err) = guard_res {
-                    let msg = format!("IntelGuard blocked `{tool_name}`: {leak_err}");
+                    let hint = if tool_name == "browser_cookies_set" {
+                        " Hint: do NOT pass raw Vault cookie/token values in `browser_cookies_set`; call `browser_launch` or `browser_navigate` with `auth_profile=\"<vault_role>\"` so Holmes injects Vault cookies directly."
+                    } else {
+                        " Hint: never inline raw Vault secrets in browser tool arguments; reference Vault sessions via `auth_profile=\"<vault_role>\"`."
+                    };
+                    let msg = format!("IntelGuard blocked `{tool_name}`: {leak_err}{hint}");
                     let _ = self.broker.record_execution_attributed(ExecutionRecord {
                         id: exec_id,
                         actor: ctx.actor,

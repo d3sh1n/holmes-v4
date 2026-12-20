@@ -1048,7 +1048,14 @@ impl ToolExecutor {
                                 f.status != FindingStatus::Rejected
                                     && (f.proposed_by == ctx.actor_id
                                         || (!all_valid_hashes.is_empty()
-                                            && !f.artifact_hashes.is_disjoint(&all_valid_hashes)))
+                                            && !f.artifact_hashes.is_disjoint(&all_valid_hashes))
+                                        || f.instances.iter().any(|inst| {
+                                            inst.proposed_by == ctx.actor_id
+                                                || (!all_valid_hashes.is_empty()
+                                                    && !inst
+                                                        .artifact_hashes
+                                                        .is_disjoint(&all_valid_hashes))
+                                        }))
                             })
                             .map(|f| f.id.clone())
                             .collect();
@@ -1190,6 +1197,21 @@ impl ToolExecutor {
                                                     ev.insert(fh.clone());
                                                 }
                                             }
+                                            for inst in &f.instances {
+                                                if inst.proposed_by == ctx.actor_id
+                                                    || !inst
+                                                        .artifact_hashes
+                                                        .is_disjoint(&all_valid_hashes)
+                                                {
+                                                    for ih in &inst.artifact_hashes {
+                                                        if ev.len()
+                                                            < holmes_kernel::MAX_ARTIFACT_REFS
+                                                        {
+                                                            ev.insert(ih.clone());
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                     holmes_kernel::SettlementVerdict::Broken {
@@ -1211,6 +1233,21 @@ impl ToolExecutor {
                                             for fh in &f.artifact_hashes {
                                                 if ev.len() < holmes_kernel::MAX_ARTIFACT_REFS {
                                                     ev.insert(fh.clone());
+                                                }
+                                            }
+                                            for inst in &f.instances {
+                                                if inst.proposed_by == ctx.actor_id
+                                                    || !inst
+                                                        .artifact_hashes
+                                                        .is_disjoint(&all_valid_hashes)
+                                                {
+                                                    for ih in &inst.artifact_hashes {
+                                                        if ev.len()
+                                                            < holmes_kernel::MAX_ARTIFACT_REFS
+                                                        {
+                                                            ev.insert(ih.clone());
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -4214,7 +4251,8 @@ impl ToolExecutor {
                     surface_profile: parent_intent.surface_profile,
                     prerequisite_plan_id: spec
                         .prerequisite_plan_id
-                        .or_else(|| parent_intent.prerequisite_plan_id.clone()),
+                        .or_else(|| parent_intent.prerequisite_plan_id.clone())
+                        .filter(|pid| cur_state.crystallized_wire_plans.contains_key(pid)),
                     ..holmes_kernel::Intent::default()
                 };
                 child.tactical_phase = cur_state.derive_tactical_phase(&child);

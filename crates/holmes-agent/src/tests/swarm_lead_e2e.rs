@@ -1136,6 +1136,7 @@ async fn artex_cyberstrike_supervisor_isolation_backpressure_anti_census_playboo
     assert!(!sup_names.contains(&"fs_search"));
     assert!(sup_names.contains(&"upsert_intent"));
     assert!(sup_names.contains(&"save_auth_profile"));
+    assert!(sup_names.contains(&"propose_finding"));
     assert!(sup_names.contains(&"dispatch_curator"));
 
     let lead_ctx = ToolContext {

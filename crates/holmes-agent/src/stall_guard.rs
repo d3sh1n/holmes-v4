@@ -1413,6 +1413,49 @@ pub fn detect_and_notify_stalled_workstreams(
         return Vec::new();
     }
 
+    let normalize_origin_key = |raw: &str| -> String {
+        holmes_kernel::normalize_web_origin_url(raw)
+            .unwrap_or_else(|| raw.trim().to_ascii_lowercase())
+    };
+
+    let mut origin_claimed: BTreeSet<String> = BTreeSet::new();
+    let mut origin_last_act_ms: BTreeMap<String, u64> = BTreeMap::new();
+    for intent in state.intents.values() {
+        let Some(raw_tgt) = intent
+            .target
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let okey = normalize_origin_key(raw_tgt);
+        if intent.status == IntentStatus::Claimed {
+            origin_claimed.insert(okey.clone());
+        }
+        if let Some(&(_, last)) = state.intent_activity_ms.get(&intent.id) {
+            origin_last_act_ms
+                .entry(okey)
+                .and_modify(|prev| *prev = (*prev).max(last))
+                .or_insert(last);
+        }
+    }
+    for ex in state.executions.values() {
+        let ts = ex.finished_at_ms.unwrap_or(ex.started_at_ms);
+        if let Some(raw_tgt) = ex
+            .target
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let okey = normalize_origin_key(raw_tgt);
+            origin_last_act_ms
+                .entry(okey)
+                .and_modify(|prev| *prev = (*prev).max(ts))
+                .or_insert(ts);
+        }
+    }
+
     let mut buckets: BTreeMap<String, WorkstreamBucket> = BTreeMap::new();
     for intent in state.intents.values() {
         if state.is_intent_out_of_focus(intent) {
@@ -1460,6 +1503,10 @@ pub fn detect_and_notify_stalled_workstreams(
         if bucket.open_intent_ids.is_empty() || bucket.claimed_count > 0 {
             continue;
         }
+        let origin_key = normalize_origin_key(&bucket.target_label);
+        if !bucket.is_cve && origin_claimed.contains(&origin_key) {
+            continue;
+        }
         if state
             .deferred_directions
             .get(&bucket.def_id)
@@ -1485,6 +1532,11 @@ pub fn detect_and_notify_stalled_workstreams(
             .filter_map(|id| state.intent_activity_ms.get(id).map(|&(_, last)| last))
             .max()
             .unwrap_or(0);
+        if !bucket.is_cve
+            && let Some(&orig_ts) = origin_last_act_ms.get(&origin_key)
+        {
+            last_act_ms = last_act_ms.max(orig_ts);
+        }
 
         let bucket_intent_set: BTreeSet<&str> =
             bucket.all_intent_ids.iter().map(String::as_str).collect();
@@ -1574,18 +1626,46 @@ pub fn detect_and_notify_stalled_workstreams(
                 case_id: st_after.case_id.clone(),
                 revision: st_after.revision,
             });
-            system_reply(
-                broker,
-                format!(
-                    "⏰ **【方向长期停摆提醒 / 待确认】**\n- **决定**：将「{}」标记为 `{}`（`stalled`）\n- **原因**：{}\n- **影响范围**：{}\n请确认是否需要重新置顶继续推进该方向，或明确暂缓/放弃。",
-                    deferral.workstream,
-                    deferral.kind.zh_label(),
-                    deferral.reason,
-                    deferral.affected_scope
-                ),
-            );
             emitted.push(deferral);
         }
     }
+
+    if emitted.len() == 1 {
+        let deferral = &emitted[0];
+        system_reply(
+            broker,
+            format!(
+                "⏰ **【方向长期停摆提醒 / 待确认】**\n- **决定**：将「{}」标记为 `{}`（`stalled`）\n- **原因**：{}\n- **影响范围**：{}\n请确认是否需要重新置顶继续推进该方向，或明确暂缓/放弃。",
+                deferral.workstream,
+                deferral.kind.zh_label(),
+                deferral.reason,
+                deferral.affected_scope
+            ),
+        );
+    } else if emitted.len() > 1 {
+        let mut lines = Vec::with_capacity(emitted.len().min(8) + 3);
+        lines.push(format!(
+            "⏰ **【方向长期停摆汇总提醒 / 待确认】**（本轮共标记 `{}` 个停摆方向为 `stalled`）",
+            emitted.len()
+        ));
+        for deferral in emitted.iter().take(8) {
+            lines.push(format!(
+                "- **决定**：将「{}」标记为 `{}` — **原因**：{}；**影响范围**：{}",
+                deferral.workstream,
+                deferral.kind.zh_label(),
+                deferral.reason,
+                deferral.affected_scope
+            ));
+        }
+        if emitted.len() > 8 {
+            lines.push(format!(
+                "- … 其余 {} 个停摆方向已同步记录至账本 DeferredDirections",
+                emitted.len() - 8
+            ));
+        }
+        lines.push("请确认需要重新置顶继续推进的目标，或直接回复明确暂缓/放弃。".to_string());
+        system_reply(broker, lines.join("\n"));
+    }
+
     emitted
 }

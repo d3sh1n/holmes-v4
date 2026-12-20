@@ -223,6 +223,8 @@ pub struct GraphReactor {
     last_completion_gate_op_action_rev: u64,
     last_completion_gate_target_count: usize,
     last_completion_gate_credential_epoch: u64,
+    pub(super) tokens_at_budget_anchor: u64,
+    pub(super) budget_hard_brake_tripped: bool,
     last_estate_dispatched_rev: u64,
     pub(super) last_e75_synthesized_rev: u64,
     pub(super) e74_inflight_origins: BTreeSet<String>,
@@ -388,12 +390,15 @@ impl GraphReactor {
         let curator_busy = Arc::new(AtomicBool::new(false));
         let auto_repair_counts = Arc::new(Mutex::new(BTreeMap::new()));
         let resume_pending = Arc::new(AtomicBool::new(false));
-        let system1 = Arc::new(HolmesSystem1Engine::new(
-            mission_case_id.clone(),
-            Arc::clone(&config.models.fast_provider),
-            config.models.fast_model.clone(),
-            Arc::clone(&usage),
-        ));
+        let system1 = Arc::new(
+            HolmesSystem1Engine::new(
+                mission_case_id.clone(),
+                Arc::clone(&config.models.fast_provider),
+                config.models.fast_model.clone(),
+                Arc::clone(&usage),
+            )
+            .with_trace_broker(broker.clone()),
+        );
 
         let reactor = Self::new(GraphReactorInit {
             broker,
@@ -486,13 +491,20 @@ impl GraphReactor {
             Arc::clone(&shared_lead_steer_rx),
         );
         let system1 = init.system1.unwrap_or_else(|| {
-            Arc::new(HolmesSystem1Engine::new(
-                init.mission_case_id.clone(),
-                Arc::clone(&init.config.models.fast_provider),
-                init.config.models.fast_model.clone(),
-                Arc::clone(&init.usage),
-            ))
+            Arc::new(
+                HolmesSystem1Engine::new(
+                    init.mission_case_id.clone(),
+                    Arc::clone(&init.config.models.fast_provider),
+                    init.config.models.fast_model.clone(),
+                    Arc::clone(&init.usage),
+                )
+                .with_trace_broker(init.broker.clone()),
+            )
         });
+        let init_total_tokens = {
+            let snap = init.usage.snapshot();
+            snap.input_tokens.saturating_add(snap.output_tokens)
+        };
 
         let init_worker_len = init
             .worker_ids
@@ -554,6 +566,8 @@ impl GraphReactor {
             last_completion_gate_op_action_rev: init_op_action_rev,
             last_completion_gate_target_count: init_target_count,
             last_completion_gate_credential_epoch: init_cred_epoch,
+            tokens_at_budget_anchor: init_total_tokens,
+            budget_hard_brake_tripped: false,
             last_estate_dispatched_rev: 0,
             last_e75_synthesized_rev: 0,
             e74_inflight_origins: BTreeSet::new(),

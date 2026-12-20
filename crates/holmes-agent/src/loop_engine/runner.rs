@@ -909,6 +909,20 @@ impl TurnRunner {
             }
 
             // 9. Assistant message + tool execution batch with cancellation & TraceRecorder:
+            let any_truncated_tool_call = resp.tool_calls.iter().any(|tc| {
+                tc.arguments
+                    .get("__truncated_by_max_tokens")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                    || (tc.arguments.get("__malformed_json_args").is_some()
+                        && tc.arguments
+                            .get("__finish_reason")
+                            .and_then(serde_json::Value::as_str)
+                            == Some("length"))
+            });
+            if any_truncated_tool_call {
+                current_max_tokens = current_max_tokens.max(params.token_policy.escalated_max_tokens);
+            }
             messages.push(LlmMessage::Assistant {
                 text: resp.text.clone(),
                 tool_calls: resp.tool_calls.clone(),

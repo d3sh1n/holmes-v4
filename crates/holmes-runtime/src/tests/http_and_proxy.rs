@@ -2796,3 +2796,161 @@ fn v42_stage2_infer_role_tier_eliminates_substring_guessing() {
     assert_eq!(infer_role_tier("anonymous", None), "anon");
     assert_eq!(infer_role_tier("guest", None), "anon");
 }
+
+#[tokio::test]
+async fn rsi_cycle6_chromium_anti_telemetry_flags_and_proxy_telemetry_denial_dedup() {
+    use crate::browser::launcher::BrowserLauncher;
+    use crate::proxy::capture::is_browser_telemetry_host;
+
+    let temp = tempfile::tempdir().unwrap();
+    let profile_dir = temp.path().join("browser-profile");
+    for args in [
+        BrowserLauncher::build_headless_args("http://127.0.0.1:9999", &profile_dir, &[]),
+        BrowserLauncher::build_headed_real_args("http://127.0.0.1:9999", &profile_dir),
+    ] {
+        for flag in [
+            "--disable-component-update",
+            "--disable-default-apps",
+            "--disable-domain-reliability",
+            "--disable-client-side-phishing-detection",
+            "--disable-breakpad",
+            "--metrics-recording-only",
+        ] {
+            assert!(
+                args.iter().any(|a| a == flag),
+                "Chromium launcher must include {flag}: {args:?}"
+            );
+        }
+        assert!(
+            args.iter()
+                .any(|a| a.starts_with("--disable-features=") && a.contains("AutofillServerCommunication")),
+            "Chromium launcher must disable AutofillServerCommunication: {args:?}"
+        );
+    }
+
+    assert!(is_browser_telemetry_host("update.googleapis.com:443"));
+    assert!(is_browser_telemetry_host("http://clients2.google.com/time/1/current"));
+    assert!(is_browser_telemetry_host("android.clients.google.com:443"));
+    assert!(is_browser_telemetry_host("content-autofill.googleapis.com:443"));
+    assert!(!is_browser_telemetry_host("evil.example:443"));
+    assert!(!is_browser_telemetry_host("www.google.com:443"));
+    assert!(!is_browser_telemetry_host("api.example.test:443"));
+
+    // Live proxy check: repeated OutOfScope requests to a browser telemetry host are ALL strictly
+    // 403-blocked while writing only ONE audited `proxy_http` denial to `events.jsonl`; repeated
+    // non-telemetry OutOfScope requests (`evil.example`) are ALL blocked AND ALL recorded.
+    let store = CaseStore::new(temp.path().join("case-proxy-telemetry-dedup"));
+    store
+        .open_case(
+            "case-proxy-telemetry-dedup",
+            "Verify proxy telemetry OutOfScope dedup keeps strict 403 blocking",
+            vec![TargetSpec::WebOrigin {
+                origin: "http://127.0.0.1:1".into(),
+                notes: None,
+            }],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let (tx, _) = broadcast::channel::<RuntimeEvent>(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+    let proxy_url = broker.ensure_proxy().await.unwrap();
+    let px_client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(&proxy_url).unwrap())
+        .build()
+        .unwrap();
+
+    for i in 0..3 {
+        let resp = px_client
+            .get(format!("http://update.googleapis.com/service/update2/json?run={i}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            403,
+            "telemetry host request #{i} must remain strictly 403 blocked"
+        );
+    }
+    for i in 0..2 {
+        let resp = px_client
+            .get(format!("http://evil.example/probe/{i}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            403,
+            "non-telemetry OutOfScope request #{i} must remain strictly 403 blocked"
+        );
+    }
+
+    let st = store.read_arc().unwrap();
+    let telemetry_denials = st
+        .executions
+        .values()
+        .filter(|e| {
+            e.tool == "proxy_http"
+                && e.status == ExecutionStatus::Denied
+                && e.target
+                    .as_deref()
+                    .is_some_and(|t| t.contains("update.googleapis.com"))
+        })
+        .count();
+    let evil_denials = st
+        .executions
+        .values()
+        .filter(|e| {
+            e.tool == "proxy_http"
+                && e.status == ExecutionStatus::Denied
+                && e.target
+                    .as_deref()
+                    .is_some_and(|t| t.contains("evil.example"))
+        })
+        .count();
+    assert_eq!(
+        telemetry_denials, 1,
+        "repeated OutOfScope browser telemetry denials must dedup to 1 ledger record per proxy session"
+    );
+    assert_eq!(
+        evil_denials, 2,
+        "non-telemetry OutOfScope denials must still be recorded on every attempt"
+    );
+    broker.shutdown_proxy().await;
+}
+
+#[test]
+fn rsi_cycle7_browser_eval_async_iife_wrapper_and_preconnect_suppression() {
+    use crate::browser::launcher::BrowserLauncher;
+    use crate::browser::slot::{needs_async_iife_wrap, wrap_js_in_async_iife};
+
+    assert!(needs_async_iife_wrap(
+        "SyntaxError: await is only valid in async functions and the top level bodies of modules"
+    ));
+    assert!(needs_async_iife_wrap(
+        "SyntaxError: Illegal return statement"
+    ));
+    assert!(!needs_async_iife_wrap("ReferenceError: foo is not defined"));
+
+    let stmt_js = "await new Promise(r=>setTimeout(r,10)); return {ok: true};";
+    let wrapped_stmt = wrap_js_in_async_iife(stmt_js);
+    assert!(
+        wrapped_stmt.starts_with("(async () => {") && wrapped_stmt.ends_with("})()"),
+        "statement block with await+return must wrap in async IIFE block: {wrapped_stmt}"
+    );
+
+    let expr_js = "await fetch('/api/ping').then(r => r.text())";
+    let wrapped_expr = wrap_js_in_async_iife(expr_js);
+    assert!(
+        wrapped_expr.starts_with("(async () => (") && wrapped_expr.ends_with("))()"),
+        "bare await expression must wrap in returning async IIFE expression: {wrapped_expr}"
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let args = BrowserLauncher::build_headless_args("http://127.0.0.1:9999", temp.path(), &[]);
+    assert!(
+        args.iter().any(|a| a.starts_with("--disable-features=")
+            && a.contains("SearchEnginePreconnector")
+            && a.contains("PreconnectToSearch")),
+        "Chromium launcher must disable SearchEnginePreconnector/PreconnectToSearch: {args:?}"
+    );
+}

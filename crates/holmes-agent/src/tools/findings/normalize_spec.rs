@@ -79,6 +79,33 @@ fn coerce_body_field_to_string(obj: &mut serde_json::Map<String, Value>, field: 
     }
 }
 
+/// Coerce JSON arrays accidentally passed for scalar string assertion/URL fields (e.g.
+/// `expect_body_contains: ["Exception", "at com."]`) into their first non-empty string element
+/// (or removes empty arrays) so `serde_json::from_value::<VerificationSpec>` never fails with
+/// `invalid type: sequence, expected a string`.
+fn coerce_scalar_string_fields(obj: &mut serde_json::Map<String, Value>, fields: &[&str]) {
+    for &field in fields {
+        if let Some(Value::Array(arr)) = obj.get(field) {
+            let first_str = arr
+                .iter()
+                .filter_map(|item| match item {
+                    Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+                    Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                })
+                .next();
+            match first_str {
+                Some(s) => {
+                    obj.insert(field.into(), Value::String(s));
+                }
+                None => {
+                    obj.remove(field);
+                }
+            }
+        }
+    }
+}
+
 fn normalize_http_sequence_steps_array(
     broker: &RuntimeBroker,
     arr: &mut Vec<Value>,
@@ -100,6 +127,17 @@ fn normalize_http_sequence_steps_array(
             }
         }
         coerce_body_field_to_string(sobj, "body");
+        coerce_scalar_string_fields(
+            sobj,
+            &[
+                "url",
+                "method",
+                "expect_body_contains",
+                "expect_header_contains",
+                "must_not_contain",
+                "must_not_contain_header",
+            ],
+        );
         let method_up = sobj
             .get("method")
             .and_then(Value::as_str)
@@ -179,6 +217,33 @@ pub(super) fn normalize_verification_spec_json(
     }
     coerce_body_field_to_string(obj, "body");
     coerce_body_field_to_string(obj, "negative_control_body");
+    coerce_scalar_string_fields(
+        obj,
+        &[
+            "url",
+            "method",
+            "expect_body_contains",
+            "expect_header_contains",
+            "negative_control_url",
+            "negative_control_method",
+            "negative_control_must_not_contain",
+            "negative_control_must_not_contain_header",
+            "object_id_location",
+            "sentinel_object_id",
+            "start_url",
+            "expect_dom_or_cookie",
+            "expect_dom_contains",
+            "expect_cookie_contains",
+            "expect_dialog_contains",
+            "command",
+            "expect_stdout_contains",
+            "expect_stderr_contains",
+            "repo_target_id",
+            "file_path",
+            "dataflow_summary",
+            "harness_command",
+        ],
+    );
     let has_object_steps = obj
         .get("steps")
         .and_then(Value::as_array)
@@ -976,7 +1041,47 @@ pub(super) fn sanitize_finding_target_input(raw: &str) -> String {
             s = rest_trimmed;
         }
     }
-    s.to_string()
+    // If multiple comma-separated targets were passed at top level (outside `{...}` brace groups),
+    // keep the primary canonical target while preserving `{a,b,c}` brace-group expansion!
+    let mut top_comma_idx: Option<usize> = None;
+    let mut scan_depth = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '{' => scan_depth += 1,
+            '}' => scan_depth = scan_depth.saturating_sub(1),
+            ',' if scan_depth == 0 => {
+                top_comma_idx = Some(idx);
+                break;
+            }
+            _ => {}
+        }
+    }
+    if let Some(cidx) = top_comma_idx {
+        let p = s[..cidx].trim();
+        if !p.is_empty() {
+            s = p;
+        }
+    }
+    // Replace spaces inside `{...}` template placeholders (e.g. `{forged JWT}` -> `{forged_JWT}`).
+    let mut normalized = String::with_capacity(s.len());
+    let mut brace_depth = 0usize;
+    for ch in s.chars() {
+        match ch {
+            '{' => {
+                brace_depth += 1;
+                normalized.push(ch);
+            }
+            '}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                normalized.push(ch);
+            }
+            c if c.is_whitespace() && brace_depth > 0 => {
+                normalized.push('_');
+            }
+            c => normalized.push(c),
+        }
+    }
+    normalized
 }
 
 /// True when an initial step URL looks like an authentication/session bootstrap endpoint

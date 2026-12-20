@@ -426,7 +426,13 @@ pub fn compile_decision_batch(
         is_score_per_question.push(item.program.is_score());
     }
 
-    let max_tokens = (questions.len() as u32).clamp(1, 16);
+    let max_tokens = if high_stakes || questions.len() == 1 {
+        1
+    } else {
+        // Allow up to 2 tokens per question (capped at 16) so whitespace/newline separators
+        // emitted by non-logprobs models between Q1..QK never truncate the final codebook letter.
+        ((questions.len() as u32).saturating_mul(2)).clamp(2, 16)
+    };
     Ok(CompiledDecisionBatch {
         trust_domain: first_domain,
         high_stakes,
