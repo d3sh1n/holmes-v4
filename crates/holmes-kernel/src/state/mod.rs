@@ -186,6 +186,13 @@ pub struct CaseState {
     // --- #99: Deferred / Deprioritized / Stalled Workstream Ledger & Activity Clocks ---
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub deferred_directions: BTreeMap<String, crate::model::DeferredDirection>,
+    /// Persistent Human-in-the-Loop Operator Action Inbox (`v4.6.7`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub operator_actions: BTreeMap<String, crate::operator_action::OperatorActionItem>,
+    #[serde(default, skip_serializing)]
+    pub operator_action_by_dedup: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub declined_operator_action_dedups: BTreeMap<String, String>,
     #[serde(default, skip_serializing)]
     pub intent_activity_ms: BTreeMap<String, (u64, u64)>,
     #[serde(default, skip_serializing)]
@@ -352,6 +359,9 @@ impl Default for CaseState {
             last_mission_run_id: None,
             active_tuning_digest: None,
             deferred_directions: BTreeMap::new(),
+            operator_actions: BTreeMap::new(),
+            operator_action_by_dedup: BTreeMap::new(),
+            declined_operator_action_dedups: BTreeMap::new(),
             intent_activity_ms: BTreeMap::new(),
             finding_proposed_at_ms: BTreeMap::new(),
             penetration_ledger: BTreeMap::new(),

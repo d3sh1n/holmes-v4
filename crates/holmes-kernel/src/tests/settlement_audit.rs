@@ -2749,3 +2749,133 @@ fn rsi_cycle6_surface_coverage_preindex_matches_direct_evaluation_across_all_lev
         );
     }
 }
+
+#[test]
+fn whitebox_repo_root_cause_matching_and_code_location_extraction() {
+    use crate::{
+        Finding, FindingClass, FindingGranularity, FindingStatus, SeverityCandidate,
+        VerificationSpec, extract_finding_code_location, extract_single_finding_repo_id,
+        is_generic_framework_code_path, matches_same_root_cause,
+    };
+
+    let make_wb = |id: &str,
+                   repo: &str,
+                   file: &str,
+                   start: u32,
+                   end: u32,
+                   rck: Option<&str>,
+                   class: FindingClass| {
+        Finding {
+            id: id.into(),
+            title: "Static token codec uses hardcoded key".into(),
+            class,
+            severity_candidate: SeverityCandidate::High,
+            cwe: Some("CWE-321".into()),
+            target: format!("repo:{repo}"),
+            summary: "Static key and IV".into(),
+            impact: "Session forgery".into(),
+            remediation: Some("Load key from KMS".into()),
+            hypothesis_id: None,
+            primitive_ids: BTreeSet::new(),
+            artifact_hashes: BTreeSet::new(),
+            verification: VerificationSpec::StaticCodeProof {
+                repo_target_id: repo.into(),
+                commit: None,
+                file_path: file.into(),
+                start_line: start,
+                end_line: end,
+                dataflow_summary: "const key -> cipher".into(),
+                harness_command: None,
+                expect_harness_stdout_contains: None,
+                trace_spans: vec![],
+                preconditions: vec![],
+            },
+            status: FindingStatus::Verified,
+            proposed_by: "worker-1".into(),
+            proposed_at_revision: 10,
+            verifications: vec![],
+            signoff: None,
+            granularity: FindingGranularity::SharedAsset,
+            root_cause_key: rck.map(ToOwned::to_owned),
+            appends_to: None,
+            base_severity_candidate: None,
+            instances: vec![],
+            claim_kind: None,
+            attempt_id: None,
+            claim: Some("Hardcoded key allows forging session tokens".into()),
+        }
+    };
+
+    let f_alpha = make_wb(
+        "f-alpha",
+        "svc-alpha",
+        "app/Services/Auth/TokenCipher.php",
+        8,
+        28,
+        Some("repo://svc-alpha/app/Services/Auth/TokenCipher.php#static-cipher-key"),
+        FindingClass::CryptoProtocol,
+    );
+    let f_alpha_dup = make_wb(
+        "f-alpha-dup",
+        "svc-alpha",
+        "svc-alpha/app/Services/Auth/TokenCipher.php",
+        14,
+        35,
+        Some("repo://svc-alpha/app/Services/Auth/TokenCipher.php#static-cipher-key"),
+        FindingClass::SensitiveDataExposure,
+    );
+    let f_beta_copied = make_wb(
+        "f-beta-copied",
+        "svc-beta",
+        "app/Services/Auth/TokenCipher.php",
+        8,
+        28,
+        Some("repo://svc-beta/app/Services/Auth/TokenCipher.php#static-cipher-key"),
+        FindingClass::CryptoProtocol,
+    );
+    let f_alpha_routes = make_wb(
+        "f-alpha-routes",
+        "svc-alpha",
+        "routes/api.php",
+        10,
+        20,
+        Some("repo://svc-alpha/routes/api.php#missing-auth"),
+        FindingClass::BrokenAccessControl,
+    );
+    let f_beta_routes = make_wb(
+        "f-beta-routes",
+        "svc-beta",
+        "routes/api.php",
+        10,
+        20,
+        Some("repo://svc-beta/routes/api.php#missing-auth"),
+        FindingClass::BrokenAccessControl,
+    );
+
+    assert_eq!(extract_single_finding_repo_id(&f_alpha).as_deref(), Some("svc-alpha"));
+    assert_eq!(
+        extract_finding_code_location(&f_alpha_dup),
+        Some((
+            "svc-alpha".into(),
+            "app/Services/Auth/TokenCipher.php".into(),
+            Some((14, 35))
+        )),
+        "duplicate repo prefix inside StaticCodeProof.file_path must be stripped"
+    );
+    assert!(!is_generic_framework_code_path("app/Services/Auth/TokenCipher.php"));
+    assert!(is_generic_framework_code_path("routes/api.php"));
+    assert!(is_generic_framework_code_path(".env"));
+
+    assert!(
+        matches_same_root_cause(&f_alpha, &f_alpha_dup),
+        "same-repo repo:// root_cause_key with compatible class must match"
+    );
+    assert!(
+        matches_same_root_cause(&f_alpha, &f_beta_copied),
+        "non-generic copied service file with identical repo:// path+slug across sibling repos must match"
+    );
+    assert!(
+        !matches_same_root_cause(&f_alpha_routes, &f_beta_routes),
+        "generic framework entrypoint routes/api.php across distinct repos must NOT auto-match"
+    );
+}

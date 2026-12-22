@@ -39,6 +39,7 @@ impl ToolExecutor {
                         | "fs_read"
                         | "fs_list"
                         | "fs_search"
+                        | "upsert_operator_action"
                         | "complete_intent"
                 )
             })
@@ -820,6 +821,13 @@ impl ToolExecutor {
         }
 
         // High-level orchestration & architecture tools ONLY for Lead / Strategist (kept off Workers!).
+        if allow_domain_modeling {
+            defs.push(upsert_operator_action_tool_def());
+        }
+        if allow_deep_modeling {
+            defs.push(close_operator_action_tool_def());
+        }
+
         if role == ActorRole::Lead {
             defs.push(ToolDefinition {
                 name: "read_blackboard".into(),
@@ -1344,6 +1352,13 @@ impl ToolExecutor {
             });
         }
 
+        if allow_domain_modeling {
+            defs.push(upsert_operator_action_tool_def());
+        }
+        if allow_deep_modeling {
+            defs.push(close_operator_action_tool_def());
+        }
+
         if role == ActorRole::Lead {
             defs.extend([
                 list_findings_detail_tool_def(),
@@ -1457,6 +1472,7 @@ impl ToolExecutor {
                                     | "upsert_workflow_state_graph"
                                     | "bind_capability_contract"
                                     | "browser_render"
+                                    | "upsert_operator_action"
                             )
                             || is_native_browser_tool(n)
                             || n.starts_with("mcp__chrome-hook__")
@@ -1478,6 +1494,7 @@ impl ToolExecutor {
                                     | "run_global_operator"
                                     | "code_graph_query"
                                     | "manage_fuzz_campaign"
+                                    | "upsert_operator_action"
                             )
                     }
                     SurfaceProfile::WhiteboxCode => !is_whitebox_excluded_network_tool(n),
@@ -1621,10 +1638,66 @@ fn tool_three_zone_sort_key(
         "bind_prerequisite_set" => 38,
         "upsert_cross_origin_trust_edge" => 39,
         "code_graph_query" => 40,
+        "upsert_operator_action" => 41,
+        "close_operator_action" => 42,
         _ if name.starts_with("mcp__") => 90,
         _ => 80,
     };
     (1, zone_b_slot, name)
+}
+
+pub(super) fn upsert_operator_action_tool_def() -> ToolDefinition {
+    ToolDefinition {
+        name: "upsert_operator_action".into(),
+        description: "Register or update a verifiable human-in-the-loop prerequisite card in the Operator Action Inbox (待人工协助清单) when testing hits a real human-only blocker (second-role credentials/MFA, test objects/fixtures, explicit billable/write grant, scope/greybox expansion, manual CAPTCHA/MFA challenge, or missing architecture context/files). Deduplicates canonically by `(kind, target)` and automatically verifies & unparks blocked intents once the Operator submits.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "dedup_key": { "type": "string", "description": "Optional short hint; canonicalized deterministically by the kernel from `kind`" },
+                "priority": { "type": "string", "enum": ["critical", "high", "medium"] },
+                "title": { "type": "string", "description": "Concise actionable card title (<= 200 bytes)" },
+                "why_blocked": { "type": "string", "description": "Concrete observed blocker reason" },
+                "expected_unlock_value": { "type": "string", "description": "What high-value vulnerability class or test path this unlocks" },
+                "instructions": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "minItems": 1,
+                    "maxItems": 8,
+                    "description": "1..=8 concrete step-by-step instructions for the Operator"
+                },
+                "kind": {
+                    "type": "object",
+                    "description": "Tagged enum `{kind: 'credential_delivery'|'data_or_env_prep'|'explicit_grant'|'scope_expansion'|'manual_challenge'|'context_or_file_delivery', ...}`",
+                    "required": ["kind"]
+                },
+                "verify_spec": {
+                    "type": "object",
+                    "description": "Optional tagged verification spec (`{mode: 'vault_role_active'|'http_probe'|'browser_slot_sync_and_check'|'scope_contains_targets'|'grant_immediate'|'context_accepted_immediate'|'agent_verify', ...}`); smart default synthesized from `kind` when omitted."
+                },
+                "blocked_intent_ids": { "type": "array", "items": { "type": "string" } },
+                "blocked_goal_ids": { "type": "array", "items": { "type": "string" } },
+                "blocked_gap_ids": { "type": "array", "items": { "type": "string" } },
+                "evidence_artifact_hashes": { "type": "array", "items": { "type": "string" }, "description": "64-hex artifact hashes proving the observed blocker (required for Workers on credential_delivery / manual_challenge / scope_expansion)" }
+            },
+            "required": ["kind", "title", "why_blocked", "expected_unlock_value", "instructions"]
+        }),
+    }
+}
+
+pub(super) fn close_operator_action_tool_def() -> ToolDefinition {
+    ToolDefinition {
+        name: "close_operator_action".into(),
+        description: "Close an obsolete or superseded Operator Action Inbox card (`status=\"obsolete\"`; only the human Operator may mark a card `declined`).".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "action_id": { "type": "string" },
+                "status": { "type": "string", "enum": ["obsolete", "declined"] },
+                "reason": { "type": "string" }
+            },
+            "required": ["action_id", "reason"]
+        }),
+    }
 }
 
 pub(super) fn code_graph_query_tool_def() -> ToolDefinition {

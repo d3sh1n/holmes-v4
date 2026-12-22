@@ -348,6 +348,8 @@ impl ToolExecutor {
                     | "bind_prerequisite_set"
                     | "upsert_cross_origin_trust_edge"
                     | "defer_direction"
+                    | "upsert_operator_action"
+                    | "close_operator_action"
                     | "search_mind_palace"
                     | "query_estate_graph"
                     | "web_search"
@@ -395,6 +397,7 @@ impl ToolExecutor {
                         | "upsert_workflow_state_graph"
                         | "bind_capability_contract"
                         | "save_auth_profile"
+                        | "upsert_operator_action"
                         | "search_mind_palace"
                         | "query_estate_graph"
                         | "propose_finding"
@@ -644,7 +647,9 @@ impl ToolExecutor {
             | "record_cognition_note"
             | "record_note"
             | "set_focus_targets"
-            | "defer_direction" => self.execute_cognition_tool(ctx, tool_name, args).await,
+            | "defer_direction"
+            | "upsert_operator_action"
+            | "close_operator_action" => self.execute_cognition_tool(ctx, tool_name, args).await,
 
             "propose_finding" | "list_findings_detail" | "curate_findings" => {
                 self.execute_finding_tool(ctx, tool_name, args).await

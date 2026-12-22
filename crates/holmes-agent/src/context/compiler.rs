@@ -16,7 +16,7 @@ use crate::context::compaction::{
 };
 use crate::context::digest::{
     StickyBranchState, build_strategist_compact_digest, build_strategist_risk_briefing,
-    build_worker_origin_findings_index,
+    build_worker_origin_findings_index, build_worker_steering_and_deferrals_block,
     build_worker_tactical_playbook_and_context_with_evolution_meta, is_sticky_continuation,
 };
 use crate::engine::AblationSwitches;
@@ -256,6 +256,7 @@ impl ContextCompiler {
         };
 
         let origin_findings_block = build_worker_origin_findings_index(state_r, params.intent);
+        let steering_deferrals_block = build_worker_steering_and_deferrals_block(state_r);
         let active_capabilities_block = {
             let now_ts = holmes_kernel::unix_millis();
             let target_origins =
@@ -448,7 +449,13 @@ impl ContextCompiler {
             }
             out.push_str(&sticky_note);
             out.push_str(&origin_findings_block);
+            out.push_str(&steering_deferrals_block);
             out.push_str(&active_capabilities_block);
+            let op_inbox = crate::context::digest::build_operator_action_inbox_digest(state_r);
+            if !op_inbox.is_empty() {
+                out.push_str("\n\n");
+                out.push_str(&op_inbox);
+            }
             out
         };
 
@@ -716,9 +723,15 @@ impl ContextCompiler {
         } else {
             String::new()
         };
+        let op_inbox_digest = crate::context::digest::build_operator_action_inbox_digest(state_r);
+        let op_inbox_section = if op_inbox_digest.is_empty() {
+            String::new()
+        } else {
+            format!("\n\n{op_inbox_digest}")
+        };
         let initial_messages = vec![LlmMessage::User {
             content: format!(
-                "{zero_slot_banner}--- RECON_STATE.md ---\n{lean_recon}\n\n--- Live War-Board ---\n{war_board}\n\n--- Compact Case Digest ---\n{compact_digest}{risk_section}{backward_section}{estate_section}"
+                "{zero_slot_banner}--- RECON_STATE.md ---\n{lean_recon}\n\n--- Live War-Board ---\n{war_board}\n\n--- Compact Case Digest ---\n{compact_digest}{risk_section}{backward_section}{estate_section}{op_inbox_section}"
             ),
         }];
 

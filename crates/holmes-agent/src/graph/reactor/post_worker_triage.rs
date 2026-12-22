@@ -1001,6 +1001,12 @@ impl GraphReactor {
             NodeCompletion::CandidateCapVerify { primitive_id } => {
                 self.e74_inflight_candidates.remove(&primitive_id);
             }
+            NodeCompletion::OperatorActionVerify { action_id, passed } => {
+                self.active_opact_verifiers.remove(&action_id);
+                if passed {
+                    self.reset_completion_gate_cycle();
+                }
+            }
             NodeCompletion::EstateProjected { projected_rev } => {
                 self.inflight.estate_busy = false;
                 self.sqlite_sync_busy = false;
@@ -1562,6 +1568,26 @@ impl GraphReactor {
             }
             InflightTaskTag::CandidateCapVerify { primitive_id } => {
                 self.e74_inflight_candidates.remove(&primitive_id);
+            }
+            InflightTaskTag::OperatorActionVerify { action_id } => {
+                self.active_opact_verifiers.remove(&action_id);
+                if let Ok(st) = self.broker.store().read_arc()
+                    && st
+                        .operator_actions
+                        .get(&action_id)
+                        .is_some_and(|i| i.status == holmes_kernel::OperatorActionStatus::Verifying)
+                {
+                    let _ = self.broker.store().record_operator_action_verify_result(
+                        holmes_kernel::ActorRole::Runtime,
+                        "opact-verifier",
+                        &action_id,
+                        false,
+                        format!("Operator action verifier panicked: {panic_msg}"),
+                        std::collections::BTreeSet::new(),
+                        std::collections::BTreeSet::new(),
+                        crate::graph::nodes::now_ms(),
+                    );
+                }
             }
             InflightTaskTag::Estate { dispatched_rev } => {
                 tracing::warn!(

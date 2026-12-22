@@ -33,6 +33,7 @@ pub mod evolution;
 pub mod experience_telemetry;
 pub mod mind_palace;
 pub mod model;
+pub mod operator_action;
 pub mod program;
 pub mod projection;
 pub mod projection_sqlite;
@@ -169,8 +170,9 @@ pub use model::{
     classify_error_oracle, compute_request_shape_hash, default_intel_fetch_allowed_hosts,
     default_osint_allowed_hosts, derive_physical_required_axes, derive_required_axes,
     derive_suggested_axes, endpoint_path_template, endpoint_vector, expand_cidr_or_ip_range_spec,
-    expand_target_specs, extract_finding_origins, extract_single_finding_origin,
-    extract_target_web_origins, finding_classes_compatible_for_consolidation, graphql_root_field,
+    expand_target_specs, extract_finding_code_location, extract_finding_origins,
+    extract_single_finding_origin, extract_single_finding_repo_id, extract_target_web_origins,
+    finding_classes_compatible_for_consolidation, is_generic_framework_code_path, graphql_root_field,
     hosts_belong_to_same_app_family, ipv4_range_to_minimal_cidrs, ipv6_range_to_minimal_cidrs,
     is_broad_root_ban_prefix, is_non_concrete_origin_target, is_self_scoped_operation,
     is_static_asset_path, is_synthetic_role, is_weak_structural_bac_needle,
@@ -181,6 +183,14 @@ pub use model::{
     substitute_fallback_random_sentinel_url, synthesize_sentinel_for_id,
     upsert_target_deduping_origin, url_has_explicit_non_empty_path, valid_oob_token,
     validate_bounded_json_pointer, validate_root_cause_key, wildcard_matches,
+};
+pub use operator_action::{
+    MAX_ACTIVE_OPERATOR_ACTIONS_PER_CASE, MAX_OPERATOR_ACTION_DEDUP_KEY_BYTES,
+    MAX_OPERATOR_ACTION_INSTRUCTIONS, MAX_OPERATOR_ACTION_VERIFY_HISTORY,
+    MAX_OPERATOR_CONTEXT_ANSWER_BYTES, MAX_OPERATOR_NOTE_BYTES, OperatorActionItem,
+    OperatorActionKind, OperatorActionPriority, OperatorActionStatus, OperatorActionSubmission,
+    OperatorActionVerificationAttempt, OperatorActionVerifySpec, canonical_operator_action_id,
+    canonicalize_operator_action_dedup_key,
 };
 pub use program::{
     AssetProgram, AssetProgramOverview, AssetProgramStore, DEDICATED_ISOLATED_PROGRAM_PREFIX,

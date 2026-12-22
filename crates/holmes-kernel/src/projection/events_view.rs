@@ -816,6 +816,75 @@ pub(crate) fn extract_event_record_view(entry: &LedgerEntry) -> EventRecordView 
             Some(origin.clone()),
             format!("origin `{origin}` perimeter posture -> {state:?}"),
         ),
+        Event::OperatorActionUpserted { item } => {
+            artifacts.extend(item.evidence_artifact_hashes.iter().cloned());
+            (
+                item.id.clone(),
+                None,
+                format!(
+                    "operator action `{}` ({}, {:?}) upserted: {}",
+                    item.id,
+                    item.kind.kind_slug(),
+                    item.priority,
+                    item.title
+                ),
+            )
+        }
+        Event::OperatorActionSubmitted {
+            action_id,
+            submission,
+        } => (
+            action_id.clone(),
+            submission.bound_origins.first().cloned(),
+            format!(
+                "operator submitted action `{action_id}` (vault={:?}, fixtures={}, targets={}, greybox={})",
+                submission.vault_profile_name,
+                submission.fixture_values.len(),
+                submission.approved_target_keys.len(),
+                submission.upgraded_to_greybox
+            ),
+        ),
+        Event::OperatorActionVerifyStarted { action_id, .. } => (
+            action_id.clone(),
+            None,
+            format!("started verification for operator action `{action_id}`"),
+        ),
+        Event::OperatorActionVerifyResult {
+            action_id,
+            passed,
+            summary,
+            artifact_hashes,
+            produced_primitive_ids,
+            ..
+        } => {
+            artifacts.extend(artifact_hashes.iter().cloned());
+            (
+                action_id.clone(),
+                None,
+                format!(
+                    "operator action `{action_id}` verification {} (primitives={}): {summary}",
+                    if *passed { "PASSED" } else { "FAILED" },
+                    produced_primitive_ids.len()
+                ),
+            )
+        }
+        Event::OperatorActionClosed {
+            action_id,
+            status,
+            reason,
+            ..
+        } => (
+            action_id.clone(),
+            None,
+            format!("operator action `{action_id}` closed as {status:?}: {reason}"),
+        ),
+        Event::OperatorActionReopened {
+            action_id, reason, ..
+        } => (
+            action_id.clone(),
+            None,
+            format!("operator action `{action_id}` reopened: {reason}"),
+        ),
         Event::Unknown => (
             String::new(),
             None,

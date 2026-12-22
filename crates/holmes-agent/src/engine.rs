@@ -282,6 +282,15 @@ impl MissionHandle {
             .is_ok()
     }
 
+    pub fn verify_operator_action(&self, action_id: impl Into<String>) -> bool {
+        if self.is_stopped() {
+            return false;
+        }
+        self.cmd_tx
+            .send(GraphCommand::VerifyOperatorAction(action_id.into()))
+            .is_ok()
+    }
+
     pub fn resize_worker_pool(&self, target_workers: usize) -> Result<()> {
         let clamped = target_workers.clamp(1, 16);
         self.cmd_tx

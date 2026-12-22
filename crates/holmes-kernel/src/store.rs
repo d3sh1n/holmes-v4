@@ -29,6 +29,9 @@ use crate::model::{
     host_matches_domain_rule, normalize_deny_rule, normalize_pending_chat_hold,
     normalize_rule_path, path_pattern_matches,
 };
+use crate::operator_action::{
+    OperatorActionItem, OperatorActionStatus, OperatorActionSubmission,
+};
 use crate::projection::{
     AnchorView, AttackGraphView, BlackboardView, CaseOverview, EndpointCoverageFilter,
     EndpointCoverageView, EventQuery, EventQueryPage, EventRecordView, ScopedContextLens,
@@ -1020,6 +1023,123 @@ impl CaseStore {
                     reason: reason.into(),
                 },
                 operator_note: Some("auto-denied by runtime (timeout/shutdown)".into()),
+            },
+        )
+    }
+
+    // --- Operator Action Inbox (`v4.6.7`) ---
+
+    pub fn upsert_operator_action(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        item: OperatorActionItem,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::OperatorActionUpserted {
+                item: Box::new(item),
+            },
+        )
+    }
+
+    pub fn submit_operator_action(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        action_id: impl Into<String>,
+        submission: OperatorActionSubmission,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::OperatorActionSubmitted {
+                action_id: action_id.into(),
+                submission: Box::new(submission),
+            },
+        )
+    }
+
+    pub fn start_operator_action_verify(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        action_id: impl Into<String>,
+        started_at_ms: u64,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::OperatorActionVerifyStarted {
+                action_id: action_id.into(),
+                started_at_ms,
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_operator_action_verify_result(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        action_id: impl Into<String>,
+        passed: bool,
+        summary: impl Into<String>,
+        artifact_hashes: BTreeSet<String>,
+        produced_primitive_ids: BTreeSet<String>,
+        verified_at_ms: u64,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::OperatorActionVerifyResult {
+                action_id: action_id.into(),
+                passed,
+                summary: summary.into(),
+                artifact_hashes,
+                produced_primitive_ids,
+                verified_at_ms,
+            },
+        )
+    }
+
+    pub fn close_operator_action(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        action_id: impl Into<String>,
+        status: OperatorActionStatus,
+        reason: impl Into<String>,
+        closed_at_ms: u64,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::OperatorActionClosed {
+                action_id: action_id.into(),
+                status,
+                reason: reason.into(),
+                closed_at_ms,
+            },
+        )
+    }
+
+    pub fn reopen_operator_action(
+        &self,
+        actor: ActorRole,
+        actor_id: impl Into<String>,
+        action_id: impl Into<String>,
+        reason: impl Into<String>,
+        reopened_at_ms: u64,
+    ) -> Result<Arc<CaseState>> {
+        self.append_latest(
+            actor,
+            actor_id,
+            Event::OperatorActionReopened {
+                action_id: action_id.into(),
+                reason: reason.into(),
+                reopened_at_ms,
             },
         )
     }

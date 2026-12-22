@@ -2436,6 +2436,181 @@ pub fn extract_single_finding_origin(f: &Finding) -> Option<String> {
         .flatten()
 }
 
+fn normalize_repo_rel_path_and_lines(raw: &str) -> Option<(String, Option<(u32, u32)>)> {
+    let trimmed = raw.trim().replace('\\', "/");
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (path_only, line_range) = if let Some((left, right)) = trimmed.rsplit_once(':') {
+        let parsed = if let Some((a, b)) = right.split_once('-') {
+            a.parse::<u32>()
+                .ok()
+                .zip(b.parse::<u32>().ok())
+                .filter(|(s, e)| *s >= 1 && *e >= *s)
+        } else {
+            right
+                .parse::<u32>()
+                .ok()
+                .filter(|s| *s >= 1)
+                .map(|s| (s, s))
+        };
+        if parsed.is_some() && !left.is_empty() {
+            (left, parsed)
+        } else {
+            (trimmed.as_str(), None)
+        }
+    } else {
+        (trimmed.as_str(), None)
+    };
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in path_only.split('/') {
+        let s = seg.trim();
+        if s.is_empty() || s == "." {
+            continue;
+        }
+        if s == ".." {
+            return None;
+        }
+        segs.push(s);
+    }
+    if segs.is_empty() {
+        return None;
+    }
+    Some((segs.join("/"), line_range))
+}
+
+fn extract_repo_target_token(raw_target: &str) -> Option<(String, Option<(String, Option<(u32, u32)>)>)> {
+    let trimmed = raw_target.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("repo:") {
+        return None;
+    }
+    let after_prefix = &trimmed["repo:".len()..];
+    let first_tok = after_prefix
+        .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';'))
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let (repo_raw, rest_opt) = match first_tok.split_once('/') {
+        Some((id, rest)) => (id, Some(rest)),
+        None => (first_tok, None),
+    };
+    let repo_id = repo_raw.trim_end_matches(':');
+    if !valid_id(repo_id) {
+        return None;
+    }
+    let rel = rest_opt.and_then(normalize_repo_rel_path_and_lines);
+    Some((repo_id.to_string(), rel))
+}
+
+/// Extract the canonical repository target ID for a white-box / source-code finding.
+pub fn extract_single_finding_repo_id(f: &Finding) -> Option<String> {
+    if let VerificationSpec::StaticCodeProof { repo_target_id, .. } = &f.verification
+        && valid_id(repo_target_id)
+    {
+        return Some(repo_target_id.clone());
+    }
+    if let Some(ref key) = f.root_cause_key
+        && let Some(rest) = key.trim().strip_prefix("repo://")
+        && let Some((repo_part, _)) = rest.split_once('#')
+    {
+        let repo_id = repo_part.split('/').next().unwrap_or("").trim();
+        if valid_id(repo_id) {
+            return Some(repo_id.to_string());
+        }
+    }
+    extract_repo_target_token(&f.target).map(|(id, _)| id)
+}
+
+/// Extract `(repo_id, normalized_rel_path, optional_line_range)` for a source-code finding.
+pub fn extract_finding_code_location(f: &Finding) -> Option<(String, String, Option<(u32, u32)>)> {
+    if let VerificationSpec::StaticCodeProof {
+        repo_target_id,
+        file_path,
+        start_line,
+        end_line,
+        ..
+    } = &f.verification
+        && valid_id(repo_target_id)
+        && let Some((mut norm_path, _)) = normalize_repo_rel_path_and_lines(file_path)
+    {
+        let dup_prefix = format!("{repo_target_id}/");
+        if let Some(stripped) = norm_path.strip_prefix(&dup_prefix)
+            && !stripped.is_empty()
+        {
+            norm_path = stripped.to_string();
+        }
+        let range = (*start_line >= 1 && *end_line >= *start_line)
+            .then_some((*start_line, *end_line));
+        return Some((repo_target_id.clone(), norm_path, range));
+    }
+    if let Some(ref key) = f.root_cause_key
+        && let Some(rest) = key.trim().strip_prefix("repo://")
+        && let Some((repo_part, _)) = rest.split_once('#')
+        && let Some((repo_id, rel_raw)) = repo_part.split_once('/')
+        && valid_id(repo_id)
+        && let Some((norm_path, line_range)) = normalize_repo_rel_path_and_lines(rel_raw)
+    {
+        return Some((repo_id.to_string(), norm_path, line_range));
+    }
+    if let Some((repo_id, Some((norm_path, line_range)))) = extract_repo_target_token(&f.target) {
+        return Some((repo_id, norm_path, line_range));
+    }
+    // Also recover `<rel_path>` when `target` is `"repo:<id> app/Services/Foo.php (...)"`.
+    if let Some((repo_id, None)) = extract_repo_target_token(&f.target) {
+        for tok in f.target.split_whitespace().skip(1) {
+            let cleaned = tok.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';' | '`' | '"'));
+            if cleaned.contains('/')
+                && !cleaned.contains("://")
+                && !cleaned.starts_with('/')
+                && let Some((norm_path, line_range)) = normalize_repo_rel_path_and_lines(cleaned)
+            {
+                return Some((repo_id, norm_path, line_range));
+            }
+        }
+    }
+    None
+}
+
+/// True for generic top-level or boilerplate framework entrypoints whose relative paths naturally
+/// collide across unrelated repositories (excluded from *cross-repo* copied-file collision matching,
+/// while still participating in *same-repo* deduplication).
+pub fn is_generic_framework_code_path(rel_path: &str) -> bool {
+    let lc = rel_path.trim().replace('\\', "/").to_ascii_lowercase();
+    let trimmed = lc.trim_start_matches("./").trim_start_matches('/');
+    if trimmed.is_empty() {
+        return true;
+    }
+    if !trimmed.contains('/') {
+        // Root-level `.env`, `package.json`, `composer.json`, `index.html`, etc. are generic across
+        // distinct repos; only distinctive nested paths or private keys/certs match cross-repo.
+        return !(trimmed.ends_with(".pem") || trimmed.ends_with(".key") || trimmed.ends_with(".p12"));
+    }
+    matches!(
+        trimmed,
+        "routes/api.php"
+            | "routes/web.php"
+            | "routes/console.php"
+            | "routes/channels.php"
+            | "config/app.php"
+            | "config/auth.php"
+            | "config/cors.php"
+            | "config/session.php"
+            | "config/database.php"
+            | "app/http/kernel.php"
+            | "app/http/middleware/verifycsrftoken.php"
+            | "src/main.ts"
+            | "src/main.js"
+            | "src/index.ts"
+            | "src/index.js"
+            | "src/app.tsx"
+            | "src/app.jsx"
+            | "src/app.vue"
+            | "src/router/index.ts"
+            | "src/router/index.js"
+    )
+}
+
 /// Extract normalized Web Origins from an arbitrary target string (e.g. `Intent.target` or `TargetSpec` key).
 pub fn extract_target_web_origins(raw_target: &str) -> BTreeSet<String> {
     if is_non_concrete_origin_target(raw_target) {
@@ -2700,6 +2875,23 @@ pub fn hosts_belong_to_same_app_family(
 }
 
 fn parse_root_cause_key_parts(key: &str) -> Option<(&str, String, String, &str)> {
+    if let Some(rest) = key.strip_prefix("repo://") {
+        let (repo_part, slug) = rest.split_once('#')?;
+        if slug.is_empty() {
+            return None;
+        }
+        let (repo_id, rel_path) = match repo_part.split_once('/') {
+            Some((id, rel)) => {
+                let (norm, _) = normalize_repo_rel_path_and_lines(rel)?;
+                (id, norm)
+            }
+            None => (repo_part, String::new()),
+        };
+        if !valid_id(repo_id) {
+            return None;
+        }
+        return Some(("repo://", repo_id.to_string(), rel_path, slug));
+    }
     let (scheme, rest) = if let Some(r) = key.strip_prefix("origin://") {
         ("origin://", r)
     } else if let Some(r) = key.strip_prefix("ns://") {
@@ -2729,7 +2921,8 @@ fn parse_root_cause_key_parts(key: &str) -> Option<(&str, String, String, &str)>
     Some((scheme, norm_origin, path_tpl, slug))
 }
 
-/// State-aware root-cause equivalence across same origin or same-app-family host aliases (`#84`, `#98`).
+/// State-aware root-cause equivalence across same origin, same-app-family host aliases (`#84`, `#98`),
+/// or white-box `repo://` repositories (including identical non-generic copied relative paths).
 pub fn matches_same_root_cause_in_state(
     state: Option<&crate::state::CaseState>,
     primary: &Finding,
@@ -2755,6 +2948,24 @@ pub fn matches_same_root_cause_in_state(
     };
     if sch_p != sch_c || path_p != path_c || slug_p != slug_c {
         return false;
+    }
+    if sch_p == "repo://" {
+        let same_repo = rck_orig_p == rck_orig_c;
+        let same_copied_file = !path_p.is_empty() && !is_generic_framework_code_path(&path_p);
+        if !same_repo && !same_copied_file {
+            return false;
+        }
+        if let Some(rp) = extract_single_finding_repo_id(primary)
+            && rp != rck_orig_p
+        {
+            return false;
+        }
+        if let Some(rc) = extract_single_finding_repo_id(candidate)
+            && rc != rck_orig_c
+        {
+            return false;
+        }
+        return finding_classes_compatible_for_consolidation(primary.class, candidate.class);
     }
     let (Some(orig_prim), Some(orig_cand)) = (
         extract_single_finding_origin(primary),

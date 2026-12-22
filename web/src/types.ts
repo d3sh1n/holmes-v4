@@ -91,6 +91,8 @@ export interface BoundaryPolicy {
   allow_http_race?: boolean;
   /** `WP9`: Allow stage completion when async OOB verifications remain pending/expired. */
   accept_pending_async_oob_risk?: boolean;
+  /** `v4.6.7`: Opt-in auto-pause when all active work drains while pending operator actions exist (default false). */
+  auto_pause_when_operator_blocked?: boolean;
 }
 
 /** `#90`: policy of `web_search` / `web_fetch`. Closed by default; the two risk-acceptance
@@ -298,6 +300,7 @@ export interface CaseOverview {
   dead_ends_count: number;
   stale_references_count: number;
   pending_approvals_count: number;
+  pending_operator_actions_count?: number;
   pending_assets_count?: number;
   findings_total: number;
   findings_verified: number;
@@ -706,6 +709,7 @@ export interface CaseSnapshot {
     policy: BoundaryPolicy;
     executions: Record<string, ExecutionRecord>;
     approvals: Record<string, ApprovalRequest>;
+    operator_actions?: Record<string, OperatorActionItem>;
     crystallized_tools: Record<
       string,
       {
@@ -1780,3 +1784,174 @@ export interface ExternalIntelImportReport {
   };
 }
 
+
+
+// --- Operator Action Inbox (`v4.6.7`) ---
+
+export type OperatorActionPriority = "critical" | "high" | "medium";
+
+export type OperatorActionStatus =
+  | "open"
+  | "submitted"
+  | "verifying"
+  | "verified"
+  | "needs_retry"
+  | "expired"
+  | "declined"
+  | "obsolete";
+
+export type OperatorActionKind =
+  | {
+      kind: "credential_delivery";
+      role_name: string;
+      target_origin: string;
+      login_url?: string | null;
+      required_privilege?: string;
+      header_hint?: string | null;
+      browser_slot_hint?: string | null;
+    }
+  | {
+      kind: "data_or_env_prep";
+      target_origin: string;
+      expected_object_kind: string;
+      fixture_keys?: string[];
+      owner_role?: string | null;
+    }
+  | {
+      kind: "explicit_grant";
+      grant_key: string;
+      capability_name: string;
+      target_scope_hint: string;
+      cost_or_risk_note: string;
+      cleanup_plan?: string | null;
+      max_uses?: number | null;
+    }
+  | {
+      kind: "scope_expansion";
+      proposed_targets: TargetSpec[];
+      justification: string;
+      allow_greybox_online_upgrade?: boolean;
+    }
+  | {
+      kind: "manual_challenge";
+      target_origin: string;
+      challenge_url?: string | null;
+      browser_slot_hint?: string | null;
+    }
+  | {
+      kind: "context_or_file_delivery";
+      target: string;
+      question_or_file_spec: string;
+      target_workspace_path?: string | null;
+    };
+
+export type OperatorActionVerifySpec =
+  | {
+      mode: "http_probe";
+      method: string;
+      url: string;
+      auth_profile?: string | null;
+      expected_status_in?: number[];
+      must_contain?: string | null;
+      must_not_contain?: string | null;
+    }
+  | {
+      mode: "vault_role_active";
+      role_name: string;
+      target_origin: string;
+      check_url?: string | null;
+      expected_status_in?: number[];
+      must_not_contain?: string | null;
+    }
+  | {
+      mode: "browser_slot_sync_and_check";
+      slot_name: string;
+      role_name: string;
+      target_origin: string;
+      check_url?: string | null;
+    }
+  | { mode: "scope_contains_targets" }
+  | { mode: "grant_immediate" }
+  | { mode: "context_accepted_immediate" }
+  | { mode: "agent_verify"; instructions: string; max_turns?: number };
+
+export interface OperatorActionSubmission {
+  submitted_at_ms: number;
+  vault_profile_name?: string | null;
+  slim_profile_name?: string | null;
+  secret_fingerprint?: string | null;
+  header_names?: string[];
+  bound_origins?: string[];
+  cookie_bytes?: number | null;
+  fixture_values?: Record<string, string>;
+  approved_target_keys?: string[];
+  upgraded_to_greybox?: boolean;
+  shared_with_program?: boolean;
+  saved_workspace_path?: string | null;
+  context_answer?: string | null;
+  operator_note?: string | null;
+}
+
+export interface OperatorActionVerificationAttempt {
+  verified_at_ms: number;
+  passed: boolean;
+  summary: string;
+  artifact_hashes?: string[];
+  produced_primitive_ids?: string[];
+}
+
+export interface OperatorActionItem {
+  id: string;
+  dedup_key: string;
+  kind: OperatorActionKind;
+  priority: OperatorActionPriority;
+  title: string;
+  why_blocked: string;
+  expected_unlock_value: string;
+  instructions: string[];
+  blocked_intent_ids?: string[];
+  blocked_goal_ids?: string[];
+  blocked_gap_ids?: string[];
+  evidence_artifact_hashes?: string[];
+  verify_spec: OperatorActionVerifySpec;
+  status: OperatorActionStatus;
+  submission?: OperatorActionSubmission | null;
+  verification_history?: OperatorActionVerificationAttempt[];
+  granted_primitive_ids?: string[];
+  unparked_intent_ids?: string[];
+  close_or_expiry_reason?: string | null;
+  created_by: string;
+  created_at_revision: number;
+  updated_at_revision: number;
+}
+
+export interface OperatorActionsListResponse {
+  case_id: string;
+  revision: number;
+  pending_count: number;
+  program_id?: string | null;
+  can_share_with_program: boolean;
+  is_pure_whitebox: boolean;
+  has_repo_target: boolean;
+  items: OperatorActionItem[];
+}
+
+export interface SubmitOperatorActionPayload {
+  raw_cookie_or_header_or_curl?: string;
+  header_name?: string;
+  header_value?: string;
+  role_name?: string;
+  browser_slot?: string;
+  auto_slim_cookie?: boolean;
+  share_with_program?: boolean;
+  fixture_values?: Record<string, string>;
+  approved_targets?: TargetSpec[];
+  upgrade_to_greybox?: boolean;
+  confirm_grant?: boolean;
+  context_answer?: string;
+  upload_filename?: string;
+  upload_content_utf8?: string;
+  upload_content_base64?: string;
+  operator_note?: string;
+  await_verify?: boolean;
+}

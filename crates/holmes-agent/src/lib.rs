@@ -52,6 +52,7 @@ pub use engine::{
     try_claim_curator_job, try_claim_spec_repair_job,
 };
 pub use graph::nodes::lead::maybe_auto_release_single_path_chat_holds;
+pub use graph::nodes::verify_operator_action_once;
 pub use graph::{
     CuratorWatermark, GraphCommand, GraphCursors, GraphReactor, TopologyInflight,
     load_curator_watermark, load_graph_cursors, save_curator_watermark, save_graph_cursors,

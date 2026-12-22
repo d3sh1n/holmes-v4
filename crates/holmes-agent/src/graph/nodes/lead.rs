@@ -1179,6 +1179,17 @@ pub async fn execute_lead_invocation_tracked(
             incoming
         }
     };
+    let op_inbox_digest = broker
+        .store()
+        .read_arc()
+        .ok()
+        .map(|st| crate::context::build_operator_action_inbox_digest(&st))
+        .unwrap_or_default();
+    let turn_msg = if !op_inbox_digest.is_empty() {
+        format!("{turn_msg}\n\n{op_inbox_digest}")
+    } else {
+        turn_msg
+    };
     let turn_msg = if cur_op_state == CaseOperationalState::Paused {
         format!("{PAUSED_GOVERNANCE_BANNER}\n\n{turn_msg}")
     } else {

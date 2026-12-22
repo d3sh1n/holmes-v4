@@ -1043,6 +1043,13 @@ impl CaseState {
             .count()
     }
 
+    pub fn pending_operator_actions_count(&self) -> usize {
+        self.operator_actions
+            .values()
+            .filter(|item| item.status.is_pending_operator())
+            .count()
+    }
+
     pub fn open_intents_count(&self) -> usize {
         self.intents
             .values()

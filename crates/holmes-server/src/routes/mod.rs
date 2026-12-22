@@ -6,6 +6,7 @@ pub(crate) mod discovery;
 mod evolution;
 mod findings_reports;
 mod missions;
+mod operator_actions;
 mod policy_bans;
 mod programs;
 mod settings_proxy_mcp;
@@ -60,6 +61,10 @@ use self::findings_reports::{
 use self::missions::{
     control_case, post_chat, post_hint, scale_mission, start_mission, stop_mission,
     upsert_case_goal,
+};
+use self::operator_actions::{
+    decline_operator_action, list_operator_actions, reopen_operator_action,
+    reverify_operator_action, submit_operator_action,
 };
 use self::policy_bans::{
     add_case_ban, confirm_case_hold, decide_discovered_asset, isolate_case_scope, lift_case_ban,
@@ -242,6 +247,23 @@ pub fn router(state: AppState) -> Router {
             post(decide_discovered_asset),
         )
         .route("/cases/{id}/approvals/{req_id}", post(resolve_approval))
+        .route("/cases/{id}/operator-actions", get(list_operator_actions))
+        .route(
+            "/cases/{id}/operator-actions/{action_id}/submit",
+            post(submit_operator_action),
+        )
+        .route(
+            "/cases/{id}/operator-actions/{action_id}/reverify",
+            post(reverify_operator_action),
+        )
+        .route(
+            "/cases/{id}/operator-actions/{action_id}/decline",
+            post(decline_operator_action),
+        )
+        .route(
+            "/cases/{id}/operator-actions/{action_id}/reopen",
+            post(reopen_operator_action),
+        )
         .route("/cases/{id}/findings/curate", post(curate_case_findings))
         .route("/cases/{id}/findings/{fid}/verify", post(verify_finding))
         .route("/cases/{id}/findings/{fid}/sign", post(sign_finding))

@@ -528,6 +528,7 @@ pub fn benchmark_boundary_policy(max_concurrent_workers: u32) -> BoundaryPolicy 
         origin_session_peers: Default::default(),
         allow_http_race: false,
         accept_pending_async_oob_risk: false,
+        auto_pause_when_operator_blocked: false,
     }
 }
 

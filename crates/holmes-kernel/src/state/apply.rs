@@ -11,6 +11,11 @@ use crate::cognition::{
     capability_matches,
 };
 use crate::events::{Event, LedgerEntry};
+use crate::operator_action::{
+    MAX_ACTIVE_OPERATOR_ACTIONS_PER_CASE, MAX_OPERATOR_ACTION_VERIFY_HISTORY, OperatorActionKind,
+    OperatorActionStatus, OperatorActionVerificationAttempt, canonical_operator_action_id,
+    canonicalize_operator_action_dedup_key,
+};
 use crate::model::{
     ActorRole, ApprovalDecision, ApprovalStatus, AssetConfidence, AssetPromotionStatus,
     CalibrationSource, CaseOperationalState, EndpointCoverageNode, EndpointObservation,
@@ -109,13 +114,35 @@ impl CaseState {
                         | Event::EvidenceLinked { .. }
                         | Event::AttemptSettlementCommitted { .. }
                         | Event::OobCanaryRegistered { .. }
+                        | Event::OperatorActionUpserted { .. }
+                        | Event::OperatorActionSubmitted { .. }
+                        | Event::OperatorActionClosed { .. }
+                        | Event::OperatorActionReopened { .. }
+                        | Event::CognitionNoteRecorded { .. }
+                        | Event::ChatMessageRecorded { .. }
                 );
+            let opact_verifier_on_stopped = entry.actor == ActorRole::Runtime
+                && (matches!(
+                    entry.event,
+                    Event::OperatorActionVerifyStarted { .. }
+                        | Event::OperatorActionVerifyResult { .. }
+                ) || (entry.actor_id == "opact-verifier"
+                    && matches!(
+                        entry.event,
+                        Event::ArtifactRegistered { .. }
+                            | Event::PrimitiveRecorded { .. }
+                            | Event::CapabilityContractBound { .. }
+                            | Event::CognitionNoteRecorded { .. }
+                            | Event::DomainFixturesUpdated { .. }
+                            | Event::ChatMessageRecorded { .. }
+                    )));
             // A program rename reaches stopped Cases as well: its name is leak-guard data.
             let program_relink_on_stopped =
                 matches!(entry.actor, ActorRole::Operator | ActorRole::Runtime)
                     && matches!(entry.event, Event::ProgramLinked { .. });
             if self.operational_state == CaseOperationalState::Stopped
                 && !operator_admin_on_stopped
+                && !opact_verifier_on_stopped
                 && !program_relink_on_stopped
                 && !is_replay
             {
@@ -1390,6 +1417,45 @@ impl CaseState {
                     prim.invalidated = true;
                     prim.verified = false;
                     prim.invalidated_reason = Some(reason.clone());
+                }
+                // Operator Action Inbox (`v4.6.7`): automatically transition any `Verified` card
+                // whose granted primitive (or `prim-auth-<role>` credential primitive) was just
+                // invalidated into `Expired` so the operator can refresh it in-place without
+                // opening a duplicate card.
+                for item in self.operator_actions.values_mut() {
+                    if item.status != OperatorActionStatus::Verified {
+                        continue;
+                    }
+                    let matches_granted = item.granted_primitive_ids.contains(primitive_id);
+                    let matches_cred_role = match &item.kind {
+                        OperatorActionKind::CredentialDelivery { role_name, .. } => {
+                            let role_lc = role_name.trim().to_ascii_lowercase();
+                            let slug: String = role_lc
+                                .chars()
+                                .map(|c| {
+                                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                                        c
+                                    } else {
+                                        '-'
+                                    }
+                                })
+                                .collect();
+                            primitive_id.eq_ignore_ascii_case(&format!("prim-auth-{slug}"))
+                                || primitive_id
+                                    .eq_ignore_ascii_case(&format!("prim-auth-{role_lc}"))
+                        }
+                        _ => false,
+                    };
+                    if matches_granted || matches_cred_role {
+                        item.status = OperatorActionStatus::Expired;
+                        item.close_or_expiry_reason = Some(clip_utf8_state(
+                            &format!(
+                                "Associated primitive '{primitive_id}' invalidated: {reason}"
+                            ),
+                            MAX_SUMMARY_BYTES,
+                        ));
+                        item.updated_at_revision = entry.revision;
+                    }
                 }
                 // Reverse Unbridging (#91 Item 3): detach `primitive_id` from every Gap; if a
                 // Bridged Gap has no remaining valid (`!invalidated`) primitive, reopen it!
@@ -4230,6 +4296,407 @@ impl CaseState {
                 }
                 self.origin_perimeter_states.insert(norm, state.clone());
                 self.reconcile_typed_capabilities_and_wakeup(entry.revision, entry.timestamp_ms);
+            }
+
+            Event::OperatorActionUpserted { item } => {
+                let canonical_dedup =
+                    canonicalize_operator_action_dedup_key(&item.kind, &item.dedup_key);
+                if !is_replay {
+                    item.validate()?;
+                    if self
+                        .declined_operator_action_dedups
+                        .contains_key(&canonical_dedup)
+                        && entry.actor != ActorRole::Operator
+                    {
+                        return Err(Error::Denied(format!(
+                            "operator action dedup_key '{canonical_dedup}' was declined by operator; wait for operator to reopen it"
+                        )));
+                    }
+                    for h in &item.evidence_artifact_hashes {
+                        ensure(
+                            self.artifacts.contains_key(h),
+                            format!("operator action cites unregistered artifact '{h}'"),
+                        )?;
+                    }
+                }
+                let existing_id = self
+                    .operator_action_by_dedup
+                    .get(&canonical_dedup)
+                    .cloned()
+                    .or_else(|| {
+                        if self.operator_actions.contains_key(&item.id) {
+                            Some(item.id.clone())
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(id) = existing_id {
+                    if let Some(existing) = self.operator_actions.get_mut(&id) {
+                        if !is_replay
+                            && existing.status == OperatorActionStatus::Declined
+                            && entry.actor != ActorRole::Operator
+                        {
+                            return Err(Error::Denied(format!(
+                                "operator action '{id}' was declined by operator"
+                            )));
+                        }
+                        if item.priority.rank() > existing.priority.rank() {
+                            existing.priority = item.priority;
+                        }
+                        existing
+                            .blocked_intent_ids
+                            .extend(item.blocked_intent_ids.iter().cloned());
+                        existing
+                            .blocked_goal_ids
+                            .extend(item.blocked_goal_ids.iter().cloned());
+                        existing
+                            .blocked_gap_ids
+                            .extend(item.blocked_gap_ids.iter().cloned());
+                        existing
+                            .evidence_artifact_hashes
+                            .extend(item.evidence_artifact_hashes.iter().cloned());
+                        let authoritative_rewrite = matches!(
+                            entry.actor,
+                            ActorRole::Operator | ActorRole::Lead | ActorRole::Strategist
+                        ) || existing.status == OperatorActionStatus::Obsolete;
+                        if authoritative_rewrite {
+                            existing.kind = item.kind.clone();
+                            existing.title = item.title.clone();
+                            existing.why_blocked = item.why_blocked.clone();
+                            existing.expected_unlock_value = item.expected_unlock_value.clone();
+                            existing.instructions = item.instructions.clone();
+                            existing.verify_spec = item.verify_spec.clone();
+                            if existing.status == OperatorActionStatus::Obsolete {
+                                existing.status = OperatorActionStatus::Open;
+                                existing.close_or_expiry_reason = None;
+                            }
+                        }
+                        existing.dedup_key = canonical_dedup.clone();
+                        existing.updated_at_revision = entry.revision;
+                        self.operator_action_by_dedup
+                            .insert(canonical_dedup, existing.id.clone());
+                    }
+                } else {
+                    if !is_replay {
+                        let active_slots = self
+                            .operator_actions
+                            .values()
+                            .filter(|x| x.status.is_active_slot())
+                            .count();
+                        ensure(
+                            active_slots < MAX_ACTIVE_OPERATOR_ACTIONS_PER_CASE,
+                            format!(
+                                "operator action inbox is full ({active_slots}/{MAX_ACTIVE_OPERATOR_ACTIONS_PER_CASE} active items); consolidate or close obsolete items first"
+                            ),
+                        )?;
+                    }
+                    let mut stored = (**item).clone();
+                    if stored.id.trim().is_empty() {
+                        stored.id = canonical_operator_action_id(&canonical_dedup);
+                    }
+                    stored.dedup_key = canonical_dedup.clone();
+                    stored.status = OperatorActionStatus::Open;
+                    stored.submission = None;
+                    stored.verification_history.clear();
+                    stored.granted_primitive_ids.clear();
+                    stored.unparked_intent_ids.clear();
+                    stored.close_or_expiry_reason = None;
+                    if stored.created_by.trim().is_empty() {
+                        stored.created_by = entry.actor_id.clone();
+                    }
+                    stored.created_at_revision = entry.revision;
+                    stored.updated_at_revision = entry.revision;
+                    let id = stored.id.clone();
+                    self.operator_actions.insert(id.clone(), stored);
+                    self.operator_action_by_dedup.insert(canonical_dedup, id);
+                }
+            }
+
+            Event::OperatorActionSubmitted {
+                action_id,
+                submission,
+            } => {
+                if !is_replay {
+                    ensure(
+                        entry.actor == ActorRole::Operator,
+                        "only the Operator may submit an OperatorActionItem",
+                    )?;
+                    submission.validate()?;
+                    let existing = self.operator_actions.get(action_id).ok_or_else(|| {
+                        Error::Denied(format!("unknown operator action '{action_id}'"))
+                    })?;
+                    ensure(
+                        !matches!(
+                            existing.status,
+                            OperatorActionStatus::Declined | OperatorActionStatus::Obsolete
+                        ),
+                        format!(
+                            "operator action '{action_id}' is {:?}; reopen before submitting",
+                            existing.status
+                        ),
+                    )?;
+                }
+                let mut blocked_intents: BTreeSet<String> = BTreeSet::new();
+                if let Some(item) = self.operator_actions.get_mut(action_id) {
+                    item.submission = Some((**submission).clone());
+                    item.status = OperatorActionStatus::Submitted;
+                    item.close_or_expiry_reason = None;
+                    item.updated_at_revision = entry.revision;
+                    blocked_intents = item.blocked_intent_ids.clone();
+                }
+                if submission.upgraded_to_greybox {
+                    for iid in &blocked_intents {
+                        if let Some(intent) = self.intents.get_mut(iid)
+                            && intent.surface_profile == SurfaceProfile::WhiteboxCode
+                        {
+                            intent.surface_profile = SurfaceProfile::HttpCore;
+                            intent.updated_at_revision = entry.revision;
+                        }
+                    }
+                }
+            }
+
+            Event::OperatorActionVerifyStarted {
+                action_id,
+                started_at_ms: _,
+            } => {
+                if !is_replay {
+                    ensure(
+                        self.operator_actions.contains_key(action_id),
+                        format!("unknown operator action '{action_id}'"),
+                    )?;
+                }
+                if let Some(item) = self.operator_actions.get_mut(action_id) {
+                    item.status = OperatorActionStatus::Verifying;
+                    item.updated_at_revision = entry.revision;
+                }
+            }
+
+            Event::OperatorActionVerifyResult {
+                action_id,
+                passed,
+                summary,
+                artifact_hashes,
+                produced_primitive_ids,
+                verified_at_ms,
+            } => {
+                if !is_replay {
+                    ensure(
+                        self.operator_actions.contains_key(action_id),
+                        format!("unknown operator action '{action_id}'"),
+                    )?;
+                    ensure(
+                        valid_text(summary, MAX_SUMMARY_BYTES),
+                        "operator action verify summary is invalid",
+                    )?;
+                    for h in artifact_hashes {
+                        ensure(valid_hash(h), "verify artifact hash is malformed")?;
+                        ensure(
+                            self.artifacts.contains_key(h),
+                            format!("verify cites unregistered artifact '{h}'"),
+                        )?;
+                    }
+                }
+                let mut blocked_intents: BTreeSet<String> = BTreeSet::new();
+                let mut blocked_gaps: BTreeSet<String> = BTreeSet::new();
+                if let Some(item) = self.operator_actions.get_mut(action_id) {
+                    item.verification_history
+                        .push(OperatorActionVerificationAttempt {
+                            verified_at_ms: *verified_at_ms,
+                            passed: *passed,
+                            summary: clip_utf8_state(summary, MAX_SUMMARY_BYTES),
+                            artifact_hashes: artifact_hashes.clone(),
+                            produced_primitive_ids: produced_primitive_ids.clone(),
+                        });
+                    if item.verification_history.len() > MAX_OPERATOR_ACTION_VERIFY_HISTORY {
+                        let excess =
+                            item.verification_history.len() - MAX_OPERATOR_ACTION_VERIFY_HISTORY;
+                        item.verification_history.drain(..excess);
+                    }
+                    item.granted_primitive_ids
+                        .extend(produced_primitive_ids.iter().cloned());
+                    if *passed {
+                        item.status = OperatorActionStatus::Verified;
+                        item.close_or_expiry_reason = None;
+                    } else {
+                        item.status = OperatorActionStatus::NeedsRetry;
+                        item.close_or_expiry_reason =
+                            Some(clip_utf8_state(summary, MAX_SUMMARY_BYTES));
+                    }
+                    item.updated_at_revision = entry.revision;
+                    blocked_intents = item.blocked_intent_ids.clone();
+                    blocked_gaps = item.blocked_gap_ids.clone();
+                }
+                if *passed {
+                    // Track parked blocked intents before and after typed capability reconciliation
+                    // so every unparked intent is recorded on the card's `unparked_intent_ids`.
+                    let previously_parked: BTreeSet<String> = blocked_intents
+                        .iter()
+                        .filter(|iid| {
+                            self.intents
+                                .get(*iid)
+                                .is_some_and(|i| i.status == IntentStatus::Parked)
+                        })
+                        .cloned()
+                        .collect();
+                    self.reconcile_typed_capabilities_and_wakeup(
+                        entry.revision,
+                        entry.timestamp_ms,
+                    );
+                    let mut newly_unparked: BTreeSet<String> = BTreeSet::new();
+                    for iid in &previously_parked {
+                        let currently_parked = self
+                            .intents
+                            .get(iid)
+                            .is_some_and(|i| i.status == IntentStatus::Parked);
+                        if !currently_parked {
+                            if self
+                                .intents
+                                .get(iid)
+                                .is_some_and(|i| i.status == IntentStatus::Open)
+                            {
+                                newly_unparked.insert(iid.clone());
+                            }
+                            continue;
+                        }
+                        // Unpark intents whose prerequisites are now satisfied (including
+                        // intents that parked on a data/context/scope/challenge prerequisite
+                        // with no unresolved capability dependency).
+                        let can_unpark = self.intents.get(iid).is_some_and(|intent| {
+                            self.is_intent_dag_ready_at(intent, entry.timestamp_ms)
+                                || (intent.required_capabilities.is_empty()
+                                    && intent.depends_on_intent_ids.is_empty())
+                        });
+                        if can_unpark && let Some(intent) = self.intents.get_mut(iid) {
+                            intent.status = IntentStatus::Open;
+                            intent.updated_at_revision = entry.revision;
+                            newly_unparked.insert(iid.clone());
+                        }
+                    }
+                    if !produced_primitive_ids.is_empty() {
+                        for gid in &blocked_gaps {
+                            if let Some(gap) = self.gaps.get_mut(gid)
+                                && gap.status == GapStatus::Open
+                            {
+                                gap.bridged_by_primitive_ids
+                                    .extend(produced_primitive_ids.iter().cloned());
+                                gap.status = GapStatus::Bridged;
+                                gap.updated_at_revision = entry.revision;
+                            }
+                        }
+                    }
+                    if !newly_unparked.is_empty()
+                        && let Some(item) = self.operator_actions.get_mut(action_id)
+                    {
+                        item.unparked_intent_ids.extend(newly_unparked);
+                    }
+                }
+            }
+
+            Event::OperatorActionClosed {
+                action_id,
+                status,
+                reason,
+                closed_at_ms: _,
+            } => {
+                if !is_replay {
+                    ensure(
+                        self.operator_actions.contains_key(action_id),
+                        format!("unknown operator action '{action_id}'"),
+                    )?;
+                    ensure(
+                        matches!(
+                            status,
+                            OperatorActionStatus::Declined | OperatorActionStatus::Obsolete
+                        ),
+                        "OperatorActionClosed status must be declined or obsolete",
+                    )?;
+                    if *status == OperatorActionStatus::Declined {
+                        ensure(
+                            entry.actor == ActorRole::Operator,
+                            "only the Operator may decline an OperatorActionItem",
+                        )?;
+                    } else {
+                        ensure(
+                            matches!(
+                                entry.actor,
+                                ActorRole::Operator
+                                    | ActorRole::Lead
+                                    | ActorRole::Strategist
+                                    | ActorRole::Runtime
+                            ),
+                            "only Operator, Lead, Strategist, or Runtime may mark an OperatorActionItem obsolete",
+                        )?;
+                    }
+                }
+                let mut dedup_key = String::new();
+                let mut blocked_intents: BTreeSet<String> = BTreeSet::new();
+                let mut blocked_gaps: BTreeSet<String> = BTreeSet::new();
+                if let Some(item) = self.operator_actions.get_mut(action_id) {
+                    item.status = *status;
+                    item.close_or_expiry_reason = Some(clip_utf8_state(reason, MAX_SUMMARY_BYTES));
+                    item.updated_at_revision = entry.revision;
+                    dedup_key = item.dedup_key.clone();
+                    blocked_intents = item.blocked_intent_ids.clone();
+                    blocked_gaps = item.blocked_gap_ids.clone();
+                }
+                if *status == OperatorActionStatus::Declined {
+                    if !dedup_key.is_empty() {
+                        self.declined_operator_action_dedups
+                            .insert(dedup_key, clip_utf8_state(reason, MAX_SUMMARY_BYTES));
+                    }
+                    for iid in &blocked_intents {
+                        if let Some(intent) = self.intents.get_mut(iid)
+                            && intent.status == IntentStatus::Parked
+                        {
+                            intent.status = IntentStatus::Pruned;
+                            intent.prune_reason = Some(clip_utf8_state(
+                                &format!("Operator declined action '{action_id}': {reason}"),
+                                MAX_SUMMARY_BYTES,
+                            ));
+                            intent.updated_at_revision = entry.revision;
+                        }
+                    }
+                    for gid in &blocked_gaps {
+                        if let Some(gap) = self.gaps.get_mut(gid)
+                            && gap.status == GapStatus::Open
+                        {
+                            gap.status = GapStatus::Closed;
+                            gap.updated_at_revision = entry.revision;
+                        }
+                    }
+                }
+            }
+
+            Event::OperatorActionReopened {
+                action_id,
+                reason,
+                reopened_at_ms: _,
+            } => {
+                if !is_replay {
+                    ensure(
+                        entry.actor == ActorRole::Operator,
+                        "only the Operator may reopen an OperatorActionItem",
+                    )?;
+                    ensure(
+                        self.operator_actions.contains_key(action_id),
+                        format!("unknown operator action '{action_id}'"),
+                    )?;
+                }
+                let mut dedup_key = String::new();
+                if let Some(item) = self.operator_actions.get_mut(action_id) {
+                    dedup_key = item.dedup_key.clone();
+                    item.status = OperatorActionStatus::Open;
+                    item.close_or_expiry_reason = if reason.trim().is_empty() {
+                        None
+                    } else {
+                        Some(clip_utf8_state(reason, MAX_SUMMARY_BYTES))
+                    };
+                    item.updated_at_revision = entry.revision;
+                }
+                if !dedup_key.is_empty() {
+                    self.declined_operator_action_dedups.remove(&dedup_key);
+                }
             }
 
             Event::Unknown => {

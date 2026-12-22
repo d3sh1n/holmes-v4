@@ -54,6 +54,7 @@ pub enum GraphCommand {
     Steer(String),
     NotifyResumed,
     VerifyFinding(String),
+    VerifyOperatorAction(String),
     WakeOobVerification {
         finding_id: String,
     },
@@ -112,6 +113,9 @@ pub(super) enum InflightTaskTag {
     CandidateCapVerify {
         primitive_id: String,
     },
+    OperatorActionVerify {
+        action_id: String,
+    },
 }
 
 enum GraphTaskOutcome {
@@ -134,6 +138,10 @@ enum GraphTaskOutcome {
     },
     CandidateCapVerify {
         primitive_id: String,
+    },
+    OperatorActionVerify {
+        action_id: String,
+        passed: bool,
     },
 }
 
@@ -223,13 +231,12 @@ pub struct GraphReactor {
     last_completion_gate_op_action_rev: u64,
     last_completion_gate_target_count: usize,
     last_completion_gate_credential_epoch: u64,
-    pub(super) tokens_at_budget_anchor: u64,
-    pub(super) budget_hard_brake_tripped: bool,
     last_estate_dispatched_rev: u64,
     pub(super) last_e75_synthesized_rev: u64,
     pub(super) e74_inflight_origins: BTreeSet<String>,
     pub(super) e74_inflight_candidates: BTreeSet<String>,
     pub(super) e74_checked_candidates: BTreeSet<String>,
+    pub(super) active_opact_verifiers: BTreeSet<String>,
     estate_checked_rev: u64,
     estate_pending_from_rev: Option<u64>,
     estate_debounce_deadline: Option<tokio::time::Instant>,
@@ -501,10 +508,6 @@ impl GraphReactor {
                 .with_trace_broker(init.broker.clone()),
             )
         });
-        let init_total_tokens = {
-            let snap = init.usage.snapshot();
-            snap.input_tokens.saturating_add(snap.output_tokens)
-        };
 
         let init_worker_len = init
             .worker_ids
@@ -566,13 +569,12 @@ impl GraphReactor {
             last_completion_gate_op_action_rev: init_op_action_rev,
             last_completion_gate_target_count: init_target_count,
             last_completion_gate_credential_epoch: init_cred_epoch,
-            tokens_at_budget_anchor: init_total_tokens,
-            budget_hard_brake_tripped: false,
             last_estate_dispatched_rev: 0,
             last_e75_synthesized_rev: 0,
             e74_inflight_origins: BTreeSet::new(),
             e74_inflight_candidates: BTreeSet::new(),
             e74_checked_candidates: BTreeSet::new(),
+            active_opact_verifiers: BTreeSet::new(),
             estate_checked_rev: init_estate_checked_rev,
             estate_pending_from_rev: None,
             estate_debounce_deadline: None,
@@ -1085,6 +1087,35 @@ impl GraphReactor {
                 if !self.inflight.active_verifiers.contains(&key) {
                     self.spawn_verifier_for_key(key, None, "cmd:verify_finding", cur_rev);
                 }
+            }
+            GraphCommand::VerifyOperatorAction(action_id) => {
+                let aid = action_id.trim().to_string();
+                if aid.is_empty() || self.active_opact_verifiers.contains(&aid) {
+                    return;
+                }
+                self.active_opact_verifiers.insert(aid.clone());
+                let node_label = format!("opact-verifier:{aid}");
+                self.emit_dispatch_trace("cmd:verify_operator_action", &node_label, cur_rev);
+                let broker = self.broker.clone();
+                let fast_provider = Arc::clone(&self.config.models.fast_provider);
+                let fast_model = self.config.models.fast_model.clone();
+                let aid_ret = aid.clone();
+                let tag = InflightTaskTag::OperatorActionVerify {
+                    action_id: aid.clone(),
+                };
+                self.spawn_node(&node_label, tag, async move {
+                    let passed = crate::graph::nodes::verify_operator_action_once(
+                        &broker,
+                        Some((fast_provider, fast_model)),
+                        &aid,
+                    )
+                    .await
+                    .unwrap_or(false);
+                    GraphTaskOutcome::OperatorActionVerify {
+                        action_id: aid_ret,
+                        passed,
+                    }
+                });
             }
             GraphCommand::WakeOobVerification { finding_id } => {
                 if cur_op_state != CaseOperationalState::Active {

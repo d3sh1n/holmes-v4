@@ -57,6 +57,7 @@ const VALID_WB_TABS: WorkbenchTab[] = [
   "graph",
   "endpoints",
   "findings",
+  "operator_actions",
   "approvals",
 ];
 
@@ -1030,6 +1031,10 @@ export function App() {
   const totalFindings = cases.reduce((s, c) => s + c.findings_total, 0);
   const totalVerified = cases.reduce((s, c) => s + c.findings_verified, 0);
   const totalPendingApprovals = cases.reduce((s, c) => s + c.pending_approvals_count, 0);
+  const totalPendingOperatorActions = cases.reduce(
+    (s, c) => s + (c.pending_operator_actions_count ?? 0),
+    0
+  );
   const totalPrims =
     sharedPrograms.length > 0
       ? sharedPrograms.reduce((s, p) => s + p.primitives_count, 0) +
@@ -1300,8 +1305,10 @@ export function App() {
                               {c.case_id}
                             </span>
                           </span>
-                          {c.pending_approvals_count > 0 ? (
-                            <span className="nav-count amber">{c.pending_approvals_count}</span>
+                          {c.pending_approvals_count + (c.pending_operator_actions_count ?? 0) > 0 ? (
+                            <span className="nav-count amber">
+                              {c.pending_approvals_count + (c.pending_operator_actions_count ?? 0)}
+                            </span>
                           ) : (
                             <span className="nav-count">r{c.revision}</span>
                           )}
@@ -1360,8 +1367,12 @@ export function App() {
                                 {c.case_id}
                               </span>
                             </span>
-                            {c.pending_approvals_count > 0 ? (
-                              <span className="nav-count amber">{c.pending_approvals_count}</span>
+                            {c.pending_approvals_count + (c.pending_operator_actions_count ?? 0) >
+                            0 ? (
+                              <span className="nav-count amber">
+                                {c.pending_approvals_count +
+                                  (c.pending_operator_actions_count ?? 0)}
+                              </span>
                             ) : (
                               <span className="nav-count">r{c.revision}</span>
                             )}
@@ -1621,6 +1632,37 @@ export function App() {
                               }}
                             >
                               {c.case_id} ({c.pending_approvals_count})
+                            </button>
+                          ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {totalPendingOperatorActions > 0 && (
+                    <div className="approval-banner" style={{ marginBottom: 14 }}>
+                      <div className="row" style={{ gap: 8 }}>
+                        <IconAlertTriangle size={14} style={{ color: "var(--sem-amber)" }} />
+                        <strong>
+                          {lang === "zh"
+                            ? `有 ${totalPendingOperatorActions} 项前置条件正在等待人工协助`
+                            : `${totalPendingOperatorActions} prerequisite(s) awaiting operator assistance`}
+                        </strong>
+                      </div>
+                      <div className="row" style={{ gap: 6 }}>
+                        {cases
+                          .filter((c) => (c.pending_operator_actions_count ?? 0) > 0)
+                          .slice(0, 3)
+                          .map((c) => (
+                            <button
+                              key={`opact-${c.case_id}`}
+                              type="button"
+                              className="btn btn-sm btn-amber mono"
+                              onClick={() => {
+                                setActiveCaseTab("operator_actions");
+                                setActiveCaseId(c.case_id);
+                              }}
+                            >
+                              {c.case_id} ({c.pending_operator_actions_count})
                             </button>
                           ))}
                       </div>

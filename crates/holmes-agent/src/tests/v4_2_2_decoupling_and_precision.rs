@@ -1572,3 +1572,403 @@ async fn rsi_cycle8_web_surface_probe_skips_thirdparty_cdn_auth_and_spec_repair_
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn whitebox_dedup_collision_e6_clustering_and_worker_live_steering() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_a = dir.path().join("svc-alpha");
+    let repo_b = dir.path().join("svc-beta");
+    std::fs::create_dir_all(repo_a.join("app/Services/Auth")).unwrap();
+    std::fs::create_dir_all(repo_a.join("routes")).unwrap();
+    std::fs::create_dir_all(repo_b.join("app/Services/Auth")).unwrap();
+    std::fs::create_dir_all(repo_b.join("routes")).unwrap();
+    let cipher_src = (1..=45)
+        .map(|i| format!("// line {i}: const KEY = 'hardcoded-demo-key';"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(repo_a.join("app/Services/Auth/TokenCipher.php"), &cipher_src).unwrap();
+    std::fs::write(repo_b.join("app/Services/Auth/TokenCipher.php"), &cipher_src).unwrap();
+    std::fs::write(repo_a.join("routes/api.php"), "<?php\n// alpha routes\n").unwrap();
+    std::fs::write(repo_b.join("routes/api.php"), "<?php\n// beta routes\n").unwrap();
+
+    let store = CaseStore::new(dir.path().join("case-wb-dedup"));
+    store
+        .open_case(
+            "case-wb-dedup",
+            "White-box code audit across svc-alpha and svc-beta",
+            vec![
+                TargetSpec::RepoPath {
+                    id: "svc-alpha".into(),
+                    path: repo_a.to_string_lossy().into_owned(),
+                    commit: None,
+                    bound_web_origin: None,
+                },
+                TargetSpec::RepoPath {
+                    id: "svc-beta".into(),
+                    path: repo_b.to_string_lossy().into_owned(),
+                    commit: None,
+                    bound_web_origin: None,
+                },
+            ],
+            BoundaryPolicy::authorized_assessment_default(),
+        )
+        .unwrap();
+    let (tx, _) = broadcast::channel::<RuntimeEvent>(64);
+    let broker = RuntimeBroker::new(store.clone(), ApprovalHub::new(), tx).unwrap();
+    let exec = ToolExecutor::new(broker.clone(), McpRegistry::default());
+
+    let ctx_w1 = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-1".into(),
+        active_intent_id: Some("int-wb-alpha".into()),
+        ..Default::default()
+    };
+    let ctx_w2 = ToolContext {
+        actor: ActorRole::Worker,
+        actor_id: "worker-2".into(),
+        active_intent_id: Some("int-wb-alpha-2".into()),
+        ..Default::default()
+    };
+
+    // 1. Worker-1 files primary white-box AES/cipher finding on svc-alpha lines 8-28 (CWE-798, CryptoProtocol).
+    let out1 = exec
+        .execute(
+            &ctx_w1,
+            "propose_finding",
+            json!({
+                "id": "f-alpha-cipher-1",
+                "title": "Hardcoded static cipher key in TokenCipher.php",
+                "claim_kind": "config",
+                "class": "crypto_protocol",
+                "granularity": "shared_asset",
+                "root_cause_key": "repo://svc-alpha/app/Services/Auth/TokenCipher.php#static-key",
+                "cwe": "CWE-798",
+                "severity_candidate": "high",
+                "target": "repo:svc-alpha",
+                "claim": "Hardcoded cipher key allows forging tokens",
+                "summary": "Static key/IV in TokenCipher.php",
+                "impact": "Token forgery",
+                "remediation": "Load key from secret store",
+                "verification": {
+                    "kind": "static_code_proof",
+                    "repo_target_id": "svc-alpha",
+                    "file_path": "app/Services/Auth/TokenCipher.php",
+                    "start_line": 8,
+                    "end_line": 28,
+                    "dataflow_summary": "const KEY -> openssl_encrypt"
+                }
+            }),
+        )
+        .await;
+    assert!(!out1.is_error, "primary whitebox finding must succeed: {}", out1.content);
+
+    // 2. Worker-2 tries to file overlapping slice (lines 14-40) on the SAME file with DIFFERENT CWE/class and NO root_cause_key:
+    //    MUST hit 1-shot collision reminder citing `f-alpha-cipher-1` and `same_repo_same_file_overlap`!
+    let out2 = exec
+        .execute(
+            &ctx_w2,
+            "propose_finding",
+            json!({
+                "id": "f-alpha-cipher-dup-2",
+                "title": "Session token forgeable via static key",
+                "claim_kind": "config",
+                "class": "authentication_bypass",
+                "cwe": "CWE-321",
+                "severity_candidate": "critical",
+                "target": "repo:svc-alpha/app/Services/Auth/TokenCipher.php",
+                "claim": "Forgeable session token",
+                "summary": "Hardcoded key in TokenCipher.php",
+                "impact": "Auth bypass",
+                "remediation": "Rotate key",
+                "verification": {
+                    "kind": "static_code_proof",
+                    "repo_target_id": "svc-alpha",
+                    "file_path": "app/Services/Auth/TokenCipher.php",
+                    "start_line": 14,
+                    "end_line": 40,
+                    "dataflow_summary": "hardcoded key -> session verify"
+                }
+            }),
+        )
+        .await;
+    assert!(
+        out2.is_error
+            && out2.content.contains("Finding collision reminder")
+            && out2.content.contains("f-alpha-cipher-1")
+            && out2.content.contains("same_repo_same_file_overlap"),
+        "overlapping same-file whitebox finding must trigger 1-shot collision reminder: {}",
+        out2.content
+    );
+
+    // 3. Sibling-repo copied file (`svc-beta/app/Services/Auth/TokenCipher.php`) MUST trigger
+    //    `cross_repo_copied_file` reminder instructing `append_to_finding_id`.
+    let out3 = exec
+        .execute(
+            &ctx_w2,
+            "propose_finding",
+            json!({
+                "id": "f-beta-cipher-copy",
+                "title": "Hardcoded cipher key in svc-beta TokenCipher.php",
+                "claim_kind": "config",
+                "class": "crypto_protocol",
+                "cwe": "CWE-321",
+                "severity_candidate": "high",
+                "target": "repo:svc-beta",
+                "claim": "Copied static cipher key in svc-beta",
+                "summary": "Identical static key in svc-beta",
+                "impact": "Token forgery in svc-beta",
+                "remediation": "Remove hardcoded key",
+                "verification": {
+                    "kind": "static_code_proof",
+                    "repo_target_id": "svc-beta",
+                    "file_path": "app/Services/Auth/TokenCipher.php",
+                    "start_line": 8,
+                    "end_line": 28,
+                    "dataflow_summary": "copied const KEY -> cipher"
+                }
+            }),
+        )
+        .await;
+    assert!(
+        out3.is_error
+            && out3.content.contains("cross_repo_copied_file")
+            && out3.content.contains("append_to_finding_id"),
+        "cross-repo copied service file must trigger sibling collision reminder: {}",
+        out3.content
+    );
+
+    // 4. Generic framework file (`routes/api.php`) across DISTINCT repos must NOT falsely collide.
+    let out_ra = exec
+        .execute(
+            &ctx_w1,
+            "propose_finding",
+            json!({
+                "id": "f-alpha-routes",
+                "title": "Unauthenticated debug route in svc-alpha",
+                "claim_kind": "read",
+                "class": "broken_access_control",
+                "severity_candidate": "high",
+                "target": "repo:svc-alpha",
+                "claim": "Missing auth middleware on alpha debug route",
+                "summary": "Unprotected debug route",
+                "impact": "Unauthorized access",
+                "remediation": "Add auth middleware",
+                "verification": {
+                    "kind": "static_code_proof",
+                    "repo_target_id": "svc-alpha",
+                    "file_path": "routes/api.php",
+                    "start_line": 1,
+                    "end_line": 2,
+                    "dataflow_summary": "Route::post -> handler"
+                }
+            }),
+        )
+        .await;
+    assert!(!out_ra.is_error, "svc-alpha routes finding failed: {}", out_ra.content);
+    let out_rb = exec
+        .execute(
+            &ctx_w2,
+            "propose_finding",
+            json!({
+                "id": "f-beta-routes",
+                "title": "Unauthenticated import route in svc-beta",
+                "claim_kind": "mutate",
+                "class": "broken_access_control",
+                "severity_candidate": "high",
+                "target": "repo:svc-beta",
+                "claim": "Missing auth middleware on beta import route",
+                "summary": "Unprotected import route",
+                "impact": "Unauthorized import",
+                "remediation": "Add auth middleware",
+                "verification": {
+                    "kind": "static_code_proof",
+                    "repo_target_id": "svc-beta",
+                    "file_path": "routes/api.php",
+                    "start_line": 1,
+                    "end_line": 2,
+                    "dataflow_summary": "Route::post -> import"
+                }
+            }),
+        )
+        .await;
+    assert!(
+        !out_rb.is_error,
+        "generic routes/api.php in distinct repo svc-beta must NOT falsely collide: {}",
+        out_rb.content
+    );
+
+    // 5. E6 active Curator trigger must activate on pure white-box duplicate file (>= 2 verified)
+    //    even with zero Web Origins!
+    let out_beta_force = exec
+        .execute(
+            &ctx_w2,
+            "propose_finding",
+            json!({
+                "id": "f-beta-cipher-verified",
+                "title": "Hardcoded cipher key in svc-beta TokenCipher.php",
+                "claim_kind": "config",
+                "class": "crypto_protocol",
+                "cwe": "CWE-321",
+                "severity_candidate": "high",
+                "target": "repo:svc-beta",
+                "claim": "Copied static cipher key in svc-beta",
+                "summary": "Identical static key in svc-beta",
+                "impact": "Token forgery in svc-beta",
+                "remediation": "Remove hardcoded key",
+                "distinct_root_cause_rationale": "Testing E6 whitebox cross-repo duplicate clustering",
+                "verification": {
+                    "kind": "static_code_proof",
+                    "repo_target_id": "svc-beta",
+                    "file_path": "app/Services/Auth/TokenCipher.php",
+                    "start_line": 8,
+                    "end_line": 28,
+                    "dataflow_summary": "copied const KEY -> cipher"
+                }
+            }),
+        )
+        .await;
+    assert!(!out_beta_force.is_error, "explicit rationale finding failed: {}", out_beta_force.content);
+
+    let ver_art = store
+        .store_artifact(
+            ActorRole::Verifier,
+            "verifier-1",
+            "text/plain",
+            "slice.txt",
+            b"verified source slice",
+        )
+        .unwrap();
+    for fid in ["f-alpha-cipher-1", "f-beta-cipher-verified"] {
+        store
+            .append_latest(
+                ActorRole::Verifier,
+                "verifier-1",
+                Event::FindingVerified {
+                    receipt: VerificationReceipt {
+                        id: format!("ver-{fid}"),
+                        finding_id: fid.into(),
+                        verifier_id: "verifier-1".into(),
+                        verifier_model: None,
+                        verification_hash: None,
+                        claim_hash: None,
+                        outcome: VerificationOutcome::Verified,
+                        expired: false,
+                        summary: "verified slice".into(),
+                        repair_hint: None,
+                        max_severity: None,
+                        assurance_level: None,
+                        artifact_hashes: [ver_art.hash.clone()].into(),
+                        verified_at_ms: 1_000,
+                    },
+                },
+            )
+            .unwrap();
+    }
+
+    let st_e6 = store.read_arc().unwrap();
+    let mut cursors = crate::graph::cursors::GraphCursors::default();
+    cursors.mission_started_ms = 1;
+    let e6_res = crate::graph::triggers::evaluate_e6_active_verified_merge_curator(
+        &st_e6,
+        true,
+        &crate::graph::triggers::TopologyInflight::default(),
+        &cursors,
+        10_000_000,
+    );
+    assert!(
+        e6_res.is_some(),
+        "E6 active Curator must fire on pure white-box duplicate copied file (>=2 verified)"
+    );
+
+    // 6. Worker Turn-0 context & mid-flight live delta must broadcast white-box repo findings,
+    //    Operator steering, and Lead deprioritizations!
+    let wb_intent = Intent {
+        id: "int-wb-alpha".into(),
+        title: "Audit svc-alpha auth config".into(),
+        kind: IntentKind::ModuleMap,
+        description: "Baseline auth audit".into(),
+        target: Some("repo:svc-alpha".into()),
+        risk_area: Some("authentication_and_config".into()),
+        priority: 100,
+        status: IntentStatus::Open,
+        surface_profile: holmes_kernel::SurfaceProfile::WhiteboxCode,
+        ..Intent::default()
+    };
+    let mut seen_findings: BTreeSet<String> = BTreeSet::new();
+    let mut seen_steering: BTreeSet<String> = BTreeSet::new();
+    let mut seen_deferrals: BTreeSet<(String, u64)> = BTreeSet::new();
+    let target_repos = crate::graph::nodes::worker::extract_intent_target_repos(&st_e6, &wb_intent);
+    assert!(target_repos.contains("svc-alpha") && target_repos.contains("svc-beta"));
+
+    // Record live Operator steering + Lead deprioritization AFTER attempt start.
+    store
+        .record_chat(
+            ActorRole::Operator,
+            "operator",
+            holmes_kernel::ChatMessage {
+                id: "msg-steer-stop-cipher".into(),
+                role: holmes_kernel::ChatRole::Operator,
+                content: "Stop spending turns on hardcoded cipher keys; focus on external auth bypass".into(),
+                steering: true,
+                timestamp_ms: 2_000,
+                artifact_hashes: BTreeSet::new(),
+            },
+        )
+        .unwrap();
+    store
+        .append_latest(
+            ActorRole::Lead,
+            "lead-1",
+            Event::DirectionDeferred {
+                deferral: holmes_kernel::DeferredDirection {
+                    id: "def-deprioritize-hardcoded-keys".into(),
+                    workstream: "Hardcoded keys and secrets".into(),
+                    kind: holmes_kernel::DeferralKind::Deprioritized,
+                    reason: "Operator steering deprioritized source-only hardcoded secrets".into(),
+                    affected_scope: "repo:svc-alpha, repo:svc-beta".into(),
+                    related_intent_ids: vec![],
+                    actor: ActorRole::Lead,
+                    created_at_ms: 2_001,
+                    updated_at_ms: 2_001,
+                    resolved: false,
+                },
+            },
+        )
+        .unwrap();
+
+    let st_live = store.read_arc().unwrap();
+    let turn0_findings = crate::context::digest::build_worker_origin_findings_index(&st_live, &wb_intent);
+    assert!(
+        turn0_findings.contains("f-alpha-cipher-1")
+            && turn0_findings.contains("repo:svc-alpha/app/Services/Auth/TokenCipher.php:8-28"),
+        "Turn-0 worker context must include active white-box repo findings: {turn0_findings}"
+    );
+    let turn0_steer = crate::context::digest::build_worker_steering_and_deferrals_block(&st_live);
+    assert!(
+        turn0_steer.contains("Stop spending turns on hardcoded cipher keys")
+            && turn0_steer.contains("Hardcoded keys and secrets"),
+        "Turn-0 worker context must include active Operator steering and Lead deprioritizations: {turn0_steer}"
+    );
+
+    let (live_f, live_s, live_d) =
+        crate::graph::nodes::worker::collect_live_worker_steering_and_finding_lines(
+            &st_live,
+            &BTreeSet::new(),
+            &target_repos,
+            &mut seen_findings,
+            &mut seen_steering,
+            &mut seen_deferrals,
+        );
+    assert!(
+        live_f.iter().any(|l| l.contains("f-alpha-cipher-1")),
+        "mid-flight worker delta must include sibling white-box findings: {live_f:?}"
+    );
+    assert!(
+        live_s.iter().any(|l| l.contains("Stop spending turns on hardcoded cipher keys")),
+        "mid-flight worker delta must include live Operator steering: {live_s:?}"
+    );
+    assert!(
+        live_d.iter().any(|l| l.contains("Hardcoded keys and secrets")),
+        "mid-flight worker delta must include live Lead deprioritization: {live_d:?}"
+    );
+}

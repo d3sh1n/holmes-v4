@@ -508,6 +508,10 @@ pub struct BoundaryPolicy {
     /// Operator risk switch allowing stage-completion when async OOB findings remain pending/expired (`WP9` `B2b`).
     #[serde(default)]
     pub accept_pending_async_oob_risk: bool,
+    /// Optional opt-in pause when all high-priority lines are blocked on Operator Action Inbox items (`v4.6.7`).
+    /// Strictly defaults to `false` so missions never stop unexpectedly while other lines remain runnable.
+    #[serde(default)]
+    pub auto_pause_when_operator_blocked: bool,
 }
 
 fn default_enable_sandbox_proxy() -> bool {
@@ -1222,6 +1226,7 @@ impl Default for BoundaryPolicy {
             origin_session_peers: BTreeMap::new(),
             allow_http_race: false,
             accept_pending_async_oob_risk: false,
+            auto_pause_when_operator_blocked: false,
         }
     }
 }

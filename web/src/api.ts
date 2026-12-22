@@ -769,6 +769,74 @@ export const api = {
       }
     ),
 
+  getOperatorActions: (caseId: string) =>
+    request<import("./types").OperatorActionsListResponse>(
+      `/api/cases/${encodeURIComponent(caseId)}/operator-actions`
+    ),
+
+  submitOperatorAction: (
+    caseId: string,
+    actionId: string,
+    payload: import("./types").SubmitOperatorActionPayload
+  ) =>
+    request<{
+      ok: boolean;
+      revision: number;
+      pending_count: number;
+      verified_sync?: boolean | null;
+      cookie_slim_warning?: string | null;
+      item?: import("./types").OperatorActionItem;
+    }>(
+      `/api/cases/${encodeURIComponent(caseId)}/operator-actions/${encodeURIComponent(actionId)}/submit`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  reverifyOperatorAction: (caseId: string, actionId: string) =>
+    request<{
+      ok: boolean;
+      revision: number;
+      pending_count: number;
+      verified_sync?: boolean | null;
+      item?: import("./types").OperatorActionItem;
+    }>(
+      `/api/cases/${encodeURIComponent(caseId)}/operator-actions/${encodeURIComponent(actionId)}/reverify`,
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      }
+    ),
+
+  declineOperatorAction: (caseId: string, actionId: string, reason?: string) =>
+    request<{
+      ok: boolean;
+      revision: number;
+      pending_count: number;
+      item?: import("./types").OperatorActionItem;
+    }>(
+      `/api/cases/${encodeURIComponent(caseId)}/operator-actions/${encodeURIComponent(actionId)}/decline`,
+      {
+        method: "POST",
+        body: JSON.stringify({ reason }),
+      }
+    ),
+
+  reopenOperatorAction: (caseId: string, actionId: string, reason?: string) =>
+    request<{
+      ok: boolean;
+      revision: number;
+      pending_count: number;
+      item?: import("./types").OperatorActionItem;
+    }>(
+      `/api/cases/${encodeURIComponent(caseId)}/operator-actions/${encodeURIComponent(actionId)}/reopen`,
+      {
+        method: "POST",
+        body: JSON.stringify({ reason }),
+      }
+    ),
+
   verifyFinding: (caseId: string, findingId: string) =>
     request<{ outcome: string; summary: string }>(
       `/api/cases/${encodeURIComponent(caseId)}/findings/${encodeURIComponent(findingId)}/verify`,

@@ -128,6 +128,8 @@ pub struct CaseOverview {
     pub stale_references_count: usize,
     pub pending_approvals_count: usize,
     #[serde(default)]
+    pub pending_operator_actions_count: usize,
+    #[serde(default)]
     pub pending_assets_count: usize,
     pub findings_total: usize,
     pub findings_verified: usize,
@@ -193,6 +195,7 @@ pub(crate) fn build_case_overview(
         dead_ends_count: state.dead_ends.len(),
         stale_references_count: state.stale_references().len(),
         pending_approvals_count: state.pending_approvals_count(),
+        pending_operator_actions_count: state.pending_operator_actions_count(),
         pending_assets_count: state.pending_assets_count(),
         findings_total: state
             .findings
@@ -1079,7 +1082,8 @@ impl CaseState {
             && !critic_inconclusive
             && opaque_surfaces.is_empty()
             && gate_blocked_intents.is_empty()
-            && explicit_blocked_edges.is_empty();
+            && explicit_blocked_edges.is_empty()
+            && self.pending_operator_actions_count() == 0;
 
         let async_oob_blocks_e8 = !self.policy.accept_pending_async_oob_risk
             && (pending_async_oob_findings_count > 0 || expired_async_oob_findings_count > 0);
@@ -1095,6 +1099,8 @@ impl CaseState {
                     CaseExecutionPhase::Stalled
                 } else if active_or_claimed_intents > 0 {
                     CaseExecutionPhase::Active
+                } else if self.pending_operator_actions_count() > 0 {
+                    CaseExecutionPhase::NeedsOperatorReview
                 } else if parked_intents_count > 0 || self.pending_approvals_count() > 0 {
                     CaseExecutionPhase::BlockedOnPrerequisites
                 } else if settled_intents_count > 0 && base_coverage_satisfied {

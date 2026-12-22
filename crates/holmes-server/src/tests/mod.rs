@@ -2,6 +2,7 @@ mod cases_missions;
 mod common;
 mod discovery_routes;
 mod findings_curation;
+mod operator_actions;
 mod policy_proxy;
 mod repo_upload;
 mod telemetry_export;

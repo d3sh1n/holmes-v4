@@ -119,6 +119,131 @@ fn extract_intent_target_origins(state: &CaseState, intent: &Intent) -> BTreeSet
     target_origins
 }
 
+pub(crate) fn extract_intent_target_repos(state: &CaseState, intent: &Intent) -> BTreeSet<String> {
+    let mut repos = BTreeSet::new();
+    let mut is_repo_intent = state.is_pure_whitebox();
+    if let Some(ref tgt_key) = intent.target {
+        let trimmed = tgt_key.trim();
+        if trimmed == "*" {
+            is_repo_intent = true;
+        } else if let Some(rest) = trimmed
+            .strip_prefix("repo:")
+            .or_else(|| trimmed.strip_prefix("REPO:"))
+        {
+            is_repo_intent = true;
+            let repo_id = rest
+                .split(|c: char| c == '/' || c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';'))
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(id) = repo_id {
+                repos.insert(id.to_string());
+            }
+        } else if let Some(TargetSpec::RepoPath { id, .. }) = state.targets.get(trimmed) {
+            is_repo_intent = true;
+            repos.insert(id.clone());
+        }
+    }
+    // In pure white-box / multi-repo audits, watch ALL mounted sibling repos too so copied shared
+    // service files filed by a sibling worker broadcast immediately across concurrent workers.
+    if is_repo_intent {
+        for spec in state.targets.values() {
+            if let TargetSpec::RepoPath { id, .. } = spec {
+                repos.insert(id.clone());
+            }
+        }
+    }
+    repos
+}
+
+pub(crate) fn collect_live_worker_steering_and_finding_lines(
+    state: &CaseState,
+    target_origins: &BTreeSet<String>,
+    target_repos: &BTreeSet<String>,
+    seen_origin_findings: &mut BTreeSet<String>,
+    seen_operator_steering_ids: &mut BTreeSet<String>,
+    seen_deferred_direction_keys: &mut BTreeSet<(String, u64)>,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut new_finding_items: Vec<String> = Vec::new();
+    if !target_origins.is_empty() || !target_repos.is_empty() {
+        for (fid, f) in &state.findings {
+            if f.status == FindingStatus::Rejected || seen_origin_findings.contains(fid) {
+                continue;
+            }
+            let matches_origin = !target_origins.is_empty()
+                && holmes_kernel::extract_finding_origins(f)
+                    .iter()
+                    .any(|o| target_origins.contains(o));
+            let matches_repo = !target_repos.is_empty()
+                && holmes_kernel::extract_single_finding_repo_id(f)
+                    .as_deref()
+                    .is_some_and(|r| target_repos.contains(r));
+            if !matches_origin && !matches_repo {
+                continue;
+            }
+            seen_origin_findings.insert(fid.clone());
+            if let Some((repo_id, rel_path, range)) = holmes_kernel::extract_finding_code_location(f)
+            {
+                let loc = match range {
+                    Some((s, e)) => format!("repo:{repo_id}/{rel_path}:{s}-{e}"),
+                    None => format!("repo:{repo_id}/{rel_path}"),
+                };
+                new_finding_items.push(format!(
+                    "`{}` | {} | {}",
+                    f.id,
+                    loc,
+                    preview_chars(&f.title, 72)
+                ));
+            } else {
+                let gran = finding_granularity_label(f.granularity);
+                let rck = f.root_cause_key.as_deref().unwrap_or("-");
+                new_finding_items.push(format!(
+                    "`{}` | {} | {} | {}",
+                    f.id,
+                    gran,
+                    rck,
+                    preview_chars(&f.title, 72)
+                ));
+            }
+        }
+    }
+
+    let mut new_steering_items: Vec<String> = Vec::new();
+    for msg in &state.chat_messages {
+        if msg.role == holmes_kernel::ChatRole::Operator
+            && msg.steering
+            && !msg.content.trim().is_empty()
+            && seen_operator_steering_ids.insert(msg.id.clone())
+        {
+            new_steering_items.push(preview_chars(msg.content.trim(), 220));
+        }
+    }
+
+    let mut new_deferral_items: Vec<String> = Vec::new();
+    for def in state.deferred_directions.values() {
+        if def.resolved
+            || def.id.starts_with("def-stalled-")
+            || def.id.starts_with("def-opaque-")
+            || !matches!(
+                def.actor,
+                ActorRole::Operator | ActorRole::Lead | ActorRole::Strategist
+            )
+        {
+            continue;
+        }
+        let key = (def.id.clone(), def.updated_at_ms);
+        if seen_deferred_direction_keys.insert(key) {
+            new_deferral_items.push(format!(
+                "`{}` — {}",
+                preview_chars(def.workstream.trim(), 96),
+                preview_chars(def.reason.trim(), 160)
+            ));
+        }
+    }
+
+    (new_finding_items, new_steering_items, new_deferral_items)
+}
+
 fn finding_granularity_label(granularity: FindingGranularity) -> &'static str {
     match granularity {
         FindingGranularity::OriginConfig => "origin_config",
@@ -379,7 +504,11 @@ struct WorkerTurnHooks<'a> {
     seen_auth_prims: BTreeSet<String>,
     seen_capability_contracts: BTreeSet<String>,
     target_origins: BTreeSet<String>,
+    target_repos: BTreeSet<String>,
     seen_origin_findings: BTreeSet<String>,
+    seen_operator_steering_ids: BTreeSet<String>,
+    seen_deferred_direction_keys: BTreeSet<(String, u64)>,
+    seen_operator_action_states: BTreeMap<String, (holmes_kernel::OperatorActionStatus, u64)>,
     self_recorded_prims: BTreeSet<String>,
     attempt_proposed_finding_ids: BTreeSet<String>,
     attempt_trace: crate::lineage::AttemptTrace,
@@ -458,42 +587,90 @@ impl TurnHooks for WorkerTurnHooks<'_> {
                         }
                     }
                 }
-                let mut new_finding_items: Vec<String> = Vec::new();
-                if !self.target_origins.is_empty() {
-                    for (fid, f) in &st_now.findings {
-                        if f.status != FindingStatus::Rejected
-                            && !self.seen_origin_findings.contains(fid)
-                            && holmes_kernel::extract_finding_origins(f)
-                                .iter()
-                                .any(|o| self.target_origins.contains(o))
-                        {
-                            self.seen_origin_findings.insert(fid.clone());
-                            let gran = finding_granularity_label(f.granularity);
-                            let rck = f.root_cause_key.as_deref().unwrap_or("-");
-                            new_finding_items.push(format!(
-                                "`{}` | {} | {} | {}",
-                                f.id,
-                                gran,
-                                rck,
-                                preview_chars(&f.title, 72)
-                            ));
-                        }
-                    }
-                }
+                let (new_finding_items, new_steering_items, new_deferral_items) =
+                    collect_live_worker_steering_and_finding_lines(
+                        &st_now,
+                        &self.target_origins,
+                        &self.target_repos,
+                        &mut self.seen_origin_findings,
+                        &mut self.seen_operator_steering_ids,
+                        &mut self.seen_deferred_direction_keys,
+                    );
                 let new_cap_items = collect_live_capability_broadcast_lines(
                     &st_now,
                     &self.target_origins,
                     &mut self.seen_capability_contracts,
                     now_ms(),
                 );
+                let mut new_opact_items: Vec<String> = Vec::new();
+                for (aid, item) in &st_now.operator_actions {
+                    let cur_sig = (item.status, item.updated_at_revision);
+                    let prev_sig = self.seen_operator_action_states.insert(aid.clone(), cur_sig);
+                    if prev_sig != Some(cur_sig)
+                        && matches!(
+                            item.status,
+                            holmes_kernel::OperatorActionStatus::Verified
+                                | holmes_kernel::OperatorActionStatus::Declined
+                                | holmes_kernel::OperatorActionStatus::Expired
+                        )
+                    {
+                        let detail = match item.status {
+                            holmes_kernel::OperatorActionStatus::Verified => {
+                                let sum = item
+                                    .verification_history
+                                    .last()
+                                    .map(|v| preview_chars(&v.summary, 110))
+                                    .unwrap_or_else(|| "verified".into());
+                                format!("VERIFIED `{aid}` ({}) — {sum}", preview_chars(&item.title, 64))
+                            }
+                            holmes_kernel::OperatorActionStatus::Declined => format!(
+                                "DECLINED `{aid}` ({}) — {}; DO NOT re-request this prerequisite",
+                                preview_chars(&item.title, 64),
+                                preview_chars(
+                                    item.close_or_expiry_reason.as_deref().unwrap_or("operator declined"),
+                                    80
+                                )
+                            ),
+                            holmes_kernel::OperatorActionStatus::Expired => format!(
+                                "EXPIRED `{aid}` ({}) — awaiting operator credential/grant refresh",
+                                preview_chars(&item.title, 64)
+                            ),
+                            _ => continue,
+                        };
+                        new_opact_items.push(detail);
+                    }
+                }
                 if !new_auth_items.is_empty()
                     || !new_finding_items.is_empty()
                     || !new_cap_items.is_empty()
+                    || !new_steering_items.is_empty()
+                    || !new_deferral_items.is_empty()
+                    || !new_opact_items.is_empty()
                 {
                     let mut lines = vec![format!(
                         "[HOLMES-CTRL:{}] [LIVE SIBLING UPDATE]",
                         self.control_nonce
                     )];
+                    if !new_steering_items.is_empty() {
+                        lines.push("[LIVE OPERATOR STEERING — OBEY IMMEDIATELY]".into());
+                        for item in new_steering_items.iter().rev().take(3).rev() {
+                            lines.push(format!("- Operator: {item}"));
+                        }
+                        lines.push(
+                            "  Do NOT propose findings or spend further turns on directions the operator asked to stop or deprioritize; pivot immediately or settle cleanly."
+                                .into(),
+                        );
+                    }
+                    if !new_deferral_items.is_empty() {
+                        lines.push("[LIVE DIRECTION DEFERRED / DEPRIORITIZED]".into());
+                        for item in new_deferral_items.iter().rev().take(3).rev() {
+                            lines.push(format!("- {item}"));
+                        }
+                        lines.push(
+                            "  Do NOT propose new findings in these deprioritized/deferred workstreams."
+                                .into(),
+                        );
+                    }
                     if !new_auth_items.is_empty() {
                         let shown: Vec<&str> =
                             new_auth_items.iter().take(4).map(String::as_str).collect();
@@ -511,14 +688,20 @@ impl TurnHooks for WorkerTurnHooks<'_> {
                             "  (Only `auto_mounted=true` `AmbientPerimeter` contracts apply automatically; `RoutingAndAcl`/`ParserAndFilter`/`StateAndPrivilegePivot` contracts mount strictly on explicit `source_primitive_ids` chains.)".into(),
                         );
                     }
+                    if !new_opact_items.is_empty() {
+                        lines.push("[LIVE OPERATOR ACTION INBOX UPDATE]".into());
+                        for item in new_opact_items.iter().take(4) {
+                            lines.push(format!("- {item}"));
+                        }
+                    }
                     if !new_finding_items.is_empty() {
                         let shown: Vec<&str> = new_finding_items
                             .iter()
-                            .take(3)
+                            .take(4)
                             .map(String::as_str)
                             .collect();
                         lines.push(format!(
-                            "- Newly registered same-origin finding(s): {} (consolidate matching `granularity` + `root_cause_key`; skip duplicate root causes).",
+                            "- Newly registered sibling finding(s): {} (DO NOT re-propose already-covered files/root causes; use `append_to_finding_id` only for genuinely new sibling instances, or skip).",
                             shown.join("; ")
                         ));
                     }
@@ -526,6 +709,48 @@ impl TurnHooks for WorkerTurnHooks<'_> {
                         content: lines.join("\n"),
                     });
                 }
+            }
+        } else if bt.phase == LoopPhase::Settlement
+            && let Ok(st_now) = self.broker.store().read_arc()
+        {
+            let (new_finding_items, new_steering_items, new_deferral_items) =
+                collect_live_worker_steering_and_finding_lines(
+                    &st_now,
+                    &self.target_origins,
+                    &self.target_repos,
+                    &mut self.seen_origin_findings,
+                    &mut self.seen_operator_steering_ids,
+                    &mut self.seen_deferred_direction_keys,
+                );
+            if !new_steering_items.is_empty() || !new_deferral_items.is_empty() {
+                let mut lines = vec![format!(
+                    "[HOLMES-CTRL:{}] [LIVE STEERING BEFORE SETTLEMENT]",
+                    self.control_nonce
+                )];
+                for item in new_steering_items.iter().rev().take(3).rev() {
+                    lines.push(format!("- Operator: {item}"));
+                }
+                for item in new_deferral_items.iter().rev().take(3).rev() {
+                    lines.push(format!("- Deferred/Deprioritized: {item}"));
+                }
+                if !new_finding_items.is_empty() {
+                    let shown: Vec<&str> = new_finding_items
+                        .iter()
+                        .take(3)
+                        .map(String::as_str)
+                        .collect();
+                    lines.push(format!(
+                        "- Newly registered sibling finding(s): {}",
+                        shown.join("; ")
+                    ));
+                }
+                lines.push(
+                    "Obey the live steering/deprioritization above and do NOT propose duplicate or deprioritized findings during settlement."
+                        .into(),
+                );
+                messages.push(LlmMessage::User {
+                    content: lines.join("\n"),
+                });
             }
         }
         BeforeTurnFlow::Continue
@@ -1455,6 +1680,7 @@ pub async fn execute_worker_attempt(
     let mut state_r = broker.store().read_arc().unwrap_or_default();
     let attempt_start_rev = state_r.revision;
     let target_origins = extract_intent_target_origins(&state_r, &intent);
+    let target_repos = extract_intent_target_repos(&state_r, &intent);
     if intent.kind == IntentKind::ModuleMap && config.ablation.http_batch {
         run_stage1_module_read_prebatch(&broker, &worker_id, &intent, &target_origins).await;
         state_r = broker.store().read_arc().unwrap_or_default();
@@ -1478,7 +1704,7 @@ pub async fn execute_worker_attempt(
         }
         s
     };
-    let seen_origin_findings: BTreeSet<String> = if target_origins.is_empty() {
+    let seen_origin_findings: BTreeSet<String> = if target_origins.is_empty() && target_repos.is_empty() {
         BTreeSet::new()
     } else {
         state_r
@@ -1486,13 +1712,36 @@ pub async fn execute_worker_attempt(
             .iter()
             .filter(|(_, f)| {
                 f.status != FindingStatus::Rejected
-                    && holmes_kernel::extract_finding_origins(f)
-                        .iter()
-                        .any(|o| target_origins.contains(o))
+                    && ((!target_origins.is_empty()
+                        && holmes_kernel::extract_finding_origins(f)
+                            .iter()
+                            .any(|o| target_origins.contains(o)))
+                        || (!target_repos.is_empty()
+                            && holmes_kernel::extract_single_finding_repo_id(f)
+                                .as_deref()
+                                .is_some_and(|r| target_repos.contains(r))))
             })
             .map(|(fid, _)| fid.clone())
             .collect()
     };
+    let seen_operator_steering_ids: BTreeSet<String> = state_r
+        .chat_messages
+        .iter()
+        .filter(|m| m.role == holmes_kernel::ChatRole::Operator && m.steering)
+        .map(|m| m.id.clone())
+        .collect();
+    let seen_deferred_direction_keys: BTreeSet<(String, u64)> = state_r
+        .deferred_directions
+        .values()
+        .filter(|d| !d.resolved)
+        .map(|d| (d.id.clone(), d.updated_at_ms))
+        .collect();
+    let seen_operator_action_states: BTreeMap<String, (holmes_kernel::OperatorActionStatus, u64)> =
+        state_r
+            .operator_actions
+            .iter()
+            .map(|(aid, item)| (aid.clone(), (item.status, item.updated_at_revision)))
+            .collect();
     let init_findings_count = state_r.findings.len();
     let init_prims_count = state_r.primitives.len();
     let init_exec_ids: BTreeSet<String> = state_r.executions.keys().cloned().collect();
@@ -1646,7 +1895,11 @@ pub async fn execute_worker_attempt(
         seen_auth_prims,
         seen_capability_contracts,
         target_origins,
+        target_repos,
         seen_origin_findings,
+        seen_operator_steering_ids,
+        seen_deferred_direction_keys,
+        seen_operator_action_states,
         self_recorded_prims: BTreeSet::new(),
         attempt_proposed_finding_ids: BTreeSet::new(),
         attempt_trace: crate::lineage::AttemptTrace::start(attempt_started_at_ms),

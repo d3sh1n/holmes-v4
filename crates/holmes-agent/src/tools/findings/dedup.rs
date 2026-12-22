@@ -79,6 +79,9 @@ fn primary_url_and_method_from_spec<'a>(
 }
 
 pub(super) fn instance_location_for_finding(f: &Finding) -> String {
+    if let Some((repo_id, rel_path, _)) = holmes_kernel::extract_finding_code_location(f) {
+        return clip_utf8_bytes(&format!("repo:{repo_id}/{rel_path}"), 250);
+    }
     let (_, spec_url) = primary_url_and_method_from_spec(&f.target, &f.verification);
     if let Some(ref u) = spec_url
         && let Ok(parsed) = reqwest::Url::parse(u)
@@ -250,6 +253,107 @@ pub(super) fn extract_finding_surface_signature(
         }
     }
     None
+}
+
+fn is_single_purpose_config_or_secret_file(rel_path: &str) -> bool {
+    let lc = rel_path.trim().to_ascii_lowercase();
+    let file_name = lc.rsplit('/').next().unwrap_or(&lc);
+    file_name == ".env"
+        || file_name.starts_with(".env.")
+        || file_name.ends_with(".pem")
+        || file_name.ends_with(".key")
+        || file_name.ends_with(".p12")
+        || matches!(
+            file_name,
+            "composer.lock" | "package.json" | "yarn.lock" | "package-lock.json"
+        )
+}
+
+fn findings_share_cwe_or_compatible_class(a: &Finding, b: &Finding) -> bool {
+    if holmes_kernel::finding_classes_compatible_for_consolidation(a.class, b.class) {
+        return true;
+    }
+    if let (Some(ca), Some(cb)) = (a.cwe.as_deref(), b.cwe.as_deref()) {
+        let ca_n = ca.trim().to_ascii_uppercase();
+        let cb_n = cb.trim().to_ascii_uppercase();
+        if !ca_n.is_empty() && ca_n == cb_n {
+            return true;
+        }
+        // Hardcoded credentials / crypto key CWEs frequently drift between CWE-798, CWE-321,
+        // CWE-323, CWE-329, and CWE-327 across concurrent workers auditing the same file.
+        let is_hardcoded_crypto_cwe = |c: &str| {
+            matches!(
+                c,
+                "CWE-798" | "CWE-321" | "CWE-323" | "CWE-327" | "CWE-329" | "CWE-330" | "CWE-259"
+            )
+        };
+        if is_hardcoded_crypto_cwe(&ca_n) && is_hardcoded_crypto_cwe(&cb_n) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detect white-box source-code collisions for `propose_finding`:
+/// - Same repository + same normalized file path with overlapping/nearby lines (`±8`), or same
+///   single-purpose config/secret file (`.env`, `*.pem`, `*.key`, dependency lockfile);
+/// - Sibling repositories containing an identical non-generic copied relative file path (e.g.
+///   copied service/helper files shared across microservices) with overlapping lines or compatible
+///   class/CWE.
+pub(super) fn findings_collide_on_code_surface(
+    existing: &Finding,
+    candidate: &Finding,
+) -> Option<&'static str> {
+    let (repo_a, path_a, range_a) = holmes_kernel::extract_finding_code_location(existing)?;
+    let (repo_b, path_b, range_b) = holmes_kernel::extract_finding_code_location(candidate)?;
+    if !path_a.eq_ignore_ascii_case(&path_b) {
+        return None;
+    }
+    let lines_overlap_or_near = match (range_a, range_b) {
+        (Some((sa, ea)), Some((sb, eb))) => {
+            sa <= eb.saturating_add(8) && sb <= ea.saturating_add(8)
+        }
+        _ => true,
+    };
+    if repo_a == repo_b {
+        if lines_overlap_or_near {
+            return Some("same_repo_same_file_overlap");
+        }
+        if is_single_purpose_config_or_secret_file(&path_a)
+            && findings_share_cwe_or_compatible_class(existing, candidate)
+        {
+            return Some("same_repo_same_config_file");
+        }
+        return None;
+    }
+    if !holmes_kernel::is_generic_framework_code_path(&path_a)
+        && (lines_overlap_or_near || findings_share_cwe_or_compatible_class(existing, candidate))
+    {
+        return Some("cross_repo_copied_file");
+    }
+    None
+}
+
+/// Strict same-repo exact-slice overlap detector used to silently deduplicate byte-equivalent
+/// white-box re-submissions without blocking distinct bugs in the same file.
+pub(super) fn is_exact_same_repo_code_slice_clone(existing: &Finding, candidate: &Finding) -> bool {
+    let (Some((repo_a, path_a, range_a)), Some((repo_b, path_b, range_b))) = (
+        holmes_kernel::extract_finding_code_location(existing),
+        holmes_kernel::extract_finding_code_location(candidate),
+    ) else {
+        return false;
+    };
+    if repo_a != repo_b || !path_a.eq_ignore_ascii_case(&path_b) {
+        return false;
+    }
+    if !findings_share_cwe_or_compatible_class(existing, candidate) {
+        return false;
+    }
+    match (range_a, range_b) {
+        (Some((sa, ea)), Some((sb, eb))) => sa == sb && ea == eb,
+        (None, None) => is_single_purpose_config_or_secret_file(&path_a),
+        _ => false,
+    }
 }
 
 /// Deterministic semantic CORS equivalence key (`v4.2.3` `P1.7` / `R4`):

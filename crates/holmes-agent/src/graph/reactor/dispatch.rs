@@ -33,30 +33,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-const DEFAULT_MISSION_SOFT_TOKEN_CAP: u64 = 7_400_000;
-const DEFAULT_MISSION_HARD_TOKEN_CAP: u64 = 14_800_000;
-
-fn effective_mission_token_caps() -> (u64, u64) {
-    let hard = std::env::var("HOLMES_MISSION_HARD_TOKEN_CAP")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .filter(|&v| v >= 500_000)
-        .unwrap_or(DEFAULT_MISSION_HARD_TOKEN_CAP);
-    let soft = (hard / 2).max(250_000).min(DEFAULT_MISSION_SOFT_TOKEN_CAP.max(hard / 2));
-    (soft, hard)
-}
-
 impl GraphReactor {
-    fn current_total_tokens(&self) -> u64 {
-        let snap = self.usage.snapshot();
-        snap.input_tokens.saturating_add(snap.output_tokens)
-    }
-
-    pub(super) fn reanchor_mission_token_budget(&mut self) {
-        self.tokens_at_budget_anchor = self.current_total_tokens();
-        self.budget_hard_brake_tripped = false;
-    }
-
     pub(super) fn dispatch_lead(
         &mut self,
         incoming: String,
@@ -525,37 +502,14 @@ impl GraphReactor {
                 if loop_op_msgs > self.last_completion_gate_op_cursor {
                     self.last_completion_gate_op_cursor = loop_op_msgs;
                     self.reset_completion_gate_cycle();
-                    self.reanchor_mission_token_budget();
                 }
                 if loop_op_msgs > self.cursors.strategist_seen_op_msgs {
                     self.reset_metacognitive_pivot_cycle();
-                    self.reanchor_mission_token_budget();
                 }
                 if cur_st.last_operator_action_revision > self.last_completion_gate_op_action_rev {
                     self.last_completion_gate_op_action_rev = cur_st.last_operator_action_revision;
                     self.reset_completion_gate_cycle();
                     self.reset_metacognitive_pivot_cycle();
-                    self.reanchor_mission_token_budget();
-                }
-                // Mission-level Token Budget Soft/Hard Convergence Brake:
-                // Re-anchor whenever Operator sends a message or performs an action; pause cleanly if
-                // unattended token burn since the last Operator anchor reaches `hard_cap` (default 14.8M = 4x target).
-                let (soft_cap, hard_cap) = effective_mission_token_caps();
-                let used_since_anchor = self
-                    .current_total_tokens()
-                    .saturating_sub(self.tokens_at_budget_anchor);
-                if used_since_anchor >= hard_cap {
-                    if !self.budget_hard_brake_tripped && self.inflight.all_idle() {
-                        self.budget_hard_brake_tripped = true;
-                        record_system_reply(
-                            &self.broker,
-                            format!(
-                                "⏸️ **Token 预算保护门禁已触发**：本轮无人值守累计消耗 `{}` tokens（达到保护上限 `{}` tokens）。已暂停自动派发新 Worker 与 Strategist 轮次以防失控消耗；在对话中发送任意跟进指令即可自动重置本轮预算锚点并继续推进。",
-                                used_since_anchor, hard_cap
-                            ),
-                        );
-                    }
-                    break;
                 }
 
                 let mut claim = evaluate_e2_worker_intent_claim(
@@ -565,16 +519,6 @@ impl GraphReactor {
                     self.config.ablation.lineage_capsule,
                     now_ms(),
                 );
-                if used_since_anchor >= soft_cap
-                    && claim.as_ref().is_some_and(|(it, _)| {
-                        cur_st.effective_tactical_phase(it, now_ms())
-                            == holmes_kernel::TacticalPhase::Phase3PerimeterHygiene
-                            && !cur_st.is_p0_command_or_verified_goal(it)
-                    })
-                {
-                    // Soft convergence brake (>= 7.4M = 2x target): skip low-priority Phase-3 hygiene sweeps.
-                    claim = None;
-                }
                 if claim.is_none()
                     && self.config.ablation.stall_guard
                     && matches!(
@@ -922,7 +866,6 @@ impl GraphReactor {
 
         // E5: Low-frequency 3-Milestone Semantic Architect & Async Strategist schedule (defers while Lead is busy)
         if !is_quiescent_phase
-            && !self.budget_hard_brake_tripped
             && self.config.enable_strategist
             && !self.inflight.strategist_busy
         {
@@ -1007,20 +950,7 @@ impl GraphReactor {
                                     );
                                 }
                                 None => {
-                                    let (soft_cap, _) = effective_mission_token_caps();
-                                    let used_since_anchor = self
-                                        .current_total_tokens()
-                                        .saturating_sub(self.tokens_at_budget_anchor);
-                                    if used_since_anchor < soft_cap {
-                                        self.spawn_strategist_node(&state, "E5", None);
-                                    } else {
-                                        // Under soft token convergence brake, suppress routine non-milestone Strategist expansion.
-                                        self.cursors.strategist_last_rev = state.revision;
-                                        self.cursors.strategist_cog_sig =
-                                            strategist_cognitive_signature(&state);
-                                        self.cursors.strategist_recon_len = cur_recon_len;
-                                        self.mark_cursors_dirty();
-                                    }
+                                    self.spawn_strategist_node(&state, "E5", None);
                                 }
                             }
                         }
@@ -1308,7 +1238,6 @@ impl GraphReactor {
                 | holmes_kernel::CaseExecutionPhase::WaitingAsyncOob
         );
         if !e8_quiescent
-            && !self.budget_hard_brake_tripped
             && self.pending_oob_verifications.is_empty()
             && !self.inflight.curator_busy
             && !self.inflight.critic_busy
@@ -1588,6 +1517,36 @@ impl GraphReactor {
                         self.flush_cursors_async();
                     }
                 }
+            }
+            // Opt-in only (`BoundaryPolicy.auto_pause_when_operator_blocked == true`, default false):
+            // when all active work is idle and pending operator actions are the sole remaining blocker,
+            // pause the Case cleanly so the operator can respond before resuming.
+            if state.policy.auto_pause_when_operator_blocked
+                && self.inflight.all_idle()
+                && self.active_opact_verifiers.is_empty()
+                && state.open_intents_count() == 0
+                && state.pending_operator_actions_count() > 0
+                && let Ok(st_paused) = self.broker.store().append_latest(
+                    holmes_kernel::ActorRole::Runtime,
+                    "reactor",
+                    holmes_kernel::Event::CasePaused {
+                        reason: "All active work drained while waiting on pending Operator Action Inbox items (auto_pause_when_operator_blocked=true)".into(),
+                    },
+                )
+            {
+                let _ = self.broker.events().send(
+                    holmes_runtime::RuntimeEvent::CaseUpdated {
+                        case_id: st_paused.case_id.clone(),
+                        revision: st_paused.revision,
+                    },
+                );
+                record_system_reply(
+                    &self.broker,
+                    format!(
+                        "⏸ **[等待人工协助 · 已按策略自动暂停]** 当前有 {} 项待人工协助卡片，请前往「治理 → 人工协助」提交后自动验证推进。",
+                        st_paused.pending_operator_actions_count()
+                    ),
+                );
             }
         }
 

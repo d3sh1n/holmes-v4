@@ -449,6 +449,8 @@ pub fn evaluate_e6_active_verified_merge_curator(
         return None;
     }
     let mut origin_verified_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut repo_verified_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut code_file_verified_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut verified_ids = BTreeSet::new();
     let mut max_verified_rev = 0u64;
     for f in state.findings.values() {
@@ -460,9 +462,27 @@ pub fn evaluate_e6_active_verified_merge_curator(
         if let Some(orig) = holmes_kernel::extract_single_finding_origin(f) {
             *origin_verified_counts.entry(orig).or_insert(0) += 1;
         }
+        if let Some(repo_id) = holmes_kernel::extract_single_finding_repo_id(f) {
+            *repo_verified_counts.entry(repo_id).or_insert(0) += 1;
+        }
+        if let Some((repo_id, rel_path, _)) = holmes_kernel::extract_finding_code_location(f) {
+            let norm_rel = rel_path.to_ascii_lowercase();
+            *code_file_verified_counts
+                .entry(format!("repo:{repo_id}/{norm_rel}"))
+                .or_insert(0) += 1;
+            if !holmes_kernel::is_generic_framework_code_path(&rel_path) {
+                *code_file_verified_counts
+                    .entry(format!("shared:{norm_rel}"))
+                    .or_insert(0) += 1;
+            }
+        }
     }
     let has_origin_cluster = origin_verified_counts.values().any(|&cnt| cnt >= 3);
-    if !has_origin_cluster || max_verified_rev <= cursors.last_curated_finding_rev {
+    let has_repo_cluster = repo_verified_counts.values().any(|&cnt| cnt >= 3);
+    let has_code_file_duplicate = code_file_verified_counts.values().any(|&cnt| cnt >= 2);
+    if (!has_origin_cluster && !has_repo_cluster && !has_code_file_duplicate)
+        || max_verified_rev <= cursors.last_curated_finding_rev
+    {
         return None;
     }
     Some((max_verified_rev, verified_ids))

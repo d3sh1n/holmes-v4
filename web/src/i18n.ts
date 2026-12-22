@@ -244,6 +244,7 @@ const DICT = {
   tabCognition: { zh: "认知", en: "Cognition" },
   tabGraph: { zh: "图谱", en: "Graph" },
   tabFindings: { zh: "漏洞", en: "Findings" },
+  tabOperatorActions: { zh: "人工协助", en: "Needs You" },
   tabApprovals: { zh: "审批", en: "Policy" },
   tabEndpoints: { zh: "端点", en: "Endpoints" },
 

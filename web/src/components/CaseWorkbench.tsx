@@ -74,6 +74,7 @@ import {
   Switch,
 } from "./Icons";
 import { MarkdownView } from "./MarkdownView";
+import { OperatorActionInbox } from "./OperatorActionInbox";
 import {
   ProxyConfigEditor,
   formatMaskedProxyConfig,
@@ -90,6 +91,7 @@ export type WorkbenchTab =
   | "cognition"
   | "graph"
   | "findings"
+  | "operator_actions"
   | "approvals"
   | "endpoints";
 
@@ -1275,6 +1277,17 @@ export function CaseWorkbench({
 
   const pendingApprovals = Object.values(snap.state.approvals).filter(
     (a) => a.status.state === "pending"
+  );
+  const allOperatorActions = Object.values(snap.state.operator_actions || {});
+  const pendingOperatorActions = allOperatorActions.filter(
+    (a) => a.status === "open" || a.status === "needs_retry" || a.status === "expired"
+  );
+  const pendingOperatorActionsCount = Math.max(
+    pendingOperatorActions.length,
+    snap.overview.pending_operator_actions_count ?? 0
+  );
+  const hasRepoTarget = Object.values(snap.state.targets || {}).some(
+    (t) => t.kind === "repo_path"
   );
   const discoveredAssets = Object.values(snap.state.discovered_assets || {}).sort(
     (a, b) => b.discovered_at_revision - a.discovered_at_revision
@@ -3255,6 +3268,24 @@ export function CaseWorkbench({
               <button
                 type="button"
                 role="tab"
+                aria-selected={tab === "operator_actions"}
+                className={`tab-btn ${tab === "operator_actions" ? "active" : ""}`}
+                onClick={() => selectTab("operator_actions")}
+              >
+                <IconSparkles size={13} />
+                <span>{t(lang, "tabOperatorActions")}</span>
+                {pendingOperatorActionsCount > 0 ? (
+                  <>
+                    <span className="pulse-dot amber" />
+                    <span className="nav-count amber">{pendingOperatorActionsCount}</span>
+                  </>
+                ) : (
+                  <span className="tab-count">{allOperatorActions.length}</span>
+                )}
+              </button>
+              <button
+                type="button"
+                role="tab"
                 aria-selected={tab === "approvals"}
                 className={`tab-btn ${tab === "approvals" ? "active" : ""}`}
                 onClick={() => selectTab("approvals")}
@@ -3276,6 +3307,35 @@ export function CaseWorkbench({
           </div>
 
           <div ref={tabBodyRef} className="tab-body">
+            {pendingOperatorActionsCount > 0 && tab !== "operator_actions" && (
+              <div className="approval-banner">
+                <div className="row" style={{ gap: 8 }}>
+                  <IconSparkles size={14} style={{ color: "var(--sem-amber)" }} />
+                  <div>
+                    <strong>
+                      {lang === "zh"
+                        ? `待人工协助 (${pendingOperatorActionsCount})`
+                        : `Operator Action Needed (${pendingOperatorActionsCount})`}
+                    </strong>
+                    {pendingOperatorActions[0] && (
+                      <>
+                        {" — "}
+                        <span>{pendingOperatorActions[0].title}</span>
+                      </>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() => selectTab("operator_actions")}
+                >
+                  {lang === "zh" ? "前往处理" : "Open Inbox"}
+                  <IconChevronRight size={13} />
+                </button>
+              </div>
+            )}
+
             {pendingApprovals.length > 0 && tab !== "approvals" && (
               <div className="approval-banner">
                 <div className="row" style={{ gap: 8 }}>
@@ -6320,6 +6380,21 @@ export function CaseWorkbench({
                   );
                 })()}
               </div>
+            )}
+
+            {/* 7.5. OPERATOR ACTION INBOX (`v4.6.7`) */}
+            {tab === "operator_actions" && (
+              <OperatorActionInbox
+                caseId={caseId}
+                lang={lang}
+                stateOperatorActions={snap.state.operator_actions}
+                programId={snap.state.program_id}
+                isolateCaseScope={snap.state.policy.isolate_case_scope}
+                hasRepoTarget={hasRepoTarget}
+                onRefreshCase={() => refresh()}
+                onOpenArtifact={(h) => void openArtifact(h)}
+                onJumpToBrowser={() => selectTab("browser")}
+              />
             )}
 
             {/* 8. APPROVALS, DYNAMIC TARGETS & POLICY EDITOR */}

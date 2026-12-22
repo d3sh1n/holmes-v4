@@ -432,6 +432,8 @@ pub struct AnchorView {
     pub operational_state: CaseOperationalState,
     pub targets: Vec<String>,
     pub pending_approvals: usize,
+    #[serde(default)]
+    pub pending_operator_actions: usize,
     pub open_intents: usize,
     pub open_gaps: usize,
     pub stale_references: usize,
@@ -518,6 +520,7 @@ impl CaseState {
             operational_state: self.operational_state,
             targets: self.targets.keys().cloned().collect(),
             pending_approvals: self.pending_approvals_count(),
+            pending_operator_actions: self.pending_operator_actions_count(),
             open_intents: self.open_intents_count(),
             open_gaps: self
                 .gaps

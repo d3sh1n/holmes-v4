@@ -2,6 +2,7 @@
 
 pub mod curator;
 pub mod lead;
+pub mod operator_action_verifier;
 pub mod spec_repair;
 pub mod strategist;
 pub mod tier0;
@@ -39,4 +40,5 @@ pub use verifier::{
     LlmSemanticTruthJudge, collect_ready_oob_wakeup_finding_ids, execute_verifier_node,
     is_oob_finding_wakeup_ready, run_standalone_oob_verification,
 };
+pub use operator_action_verifier::verify_operator_action_once;
 pub use worker::{WorkerAttemptOutcome, execute_worker_attempt};

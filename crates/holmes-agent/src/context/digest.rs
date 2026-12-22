@@ -103,6 +103,11 @@ pub fn strategist_cognitive_signature(state: &CaseState) -> u64 {
         std::mem::discriminant(&goal.status).hash(&mut h);
         goal.title.hash(&mut h);
     }
+    for (id, opact) in &state.operator_actions {
+        id.hash(&mut h);
+        std::mem::discriminant(&opact.status).hash(&mut h);
+        opact.updated_at_revision.hash(&mut h);
+    }
     let op_chat_count = state
         .chat_messages
         .iter()
@@ -161,45 +166,68 @@ pub fn build_worker_origin_findings_index(state: &CaseState, intent: &Intent) ->
             target_origins.insert(norm);
         }
     }
-    if target_origins.is_empty() {
+    let target_repos = crate::graph::nodes::worker::extract_intent_target_repos(state, intent);
+    let primary_intent_repo: Option<String> = intent
+        .target
+        .as_deref()
+        .map(str::trim)
+        .and_then(|t| t.strip_prefix("repo:").or_else(|| t.strip_prefix("REPO:")))
+        .and_then(|rest| {
+            rest.split(|c: char| c == '/' || c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';'))
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        });
+    if target_origins.is_empty() && target_repos.is_empty() {
         return String::new();
     }
 
-    let mut matching: Vec<&Finding> = state
+    let mut matching: Vec<(&Finding, bool)> = state
         .findings
         .values()
-        .filter(|f| {
-            f.status != FindingStatus::Rejected
+        .filter_map(|f| {
+            if f.status == FindingStatus::Rejected {
+                return None;
+            }
+            let matches_origin = !target_origins.is_empty()
                 && holmes_kernel::extract_finding_origins(f)
                     .iter()
-                    .any(|o| target_origins.contains(o))
+                    .any(|o| target_origins.contains(o));
+            let repo_opt = holmes_kernel::extract_single_finding_repo_id(f);
+            let matches_repo = !target_repos.is_empty()
+                && repo_opt
+                    .as_deref()
+                    .is_some_and(|r| target_repos.contains(r));
+            if !matches_origin && !matches_repo {
+                return None;
+            }
+            let is_primary_repo = primary_intent_repo
+                .as_deref()
+                .is_some_and(|pr| repo_opt.as_deref() == Some(pr));
+            Some((f, matches_origin || is_primary_repo))
         })
         .collect();
     if matching.is_empty() {
         return String::new();
     }
-    matching.sort_by(|a, b| {
-        b.proposed_at_revision
-            .cmp(&a.proposed_at_revision)
+    matching.sort_by(|(a, a_prim), (b, b_prim)| {
+        b_prim
+            .cmp(a_prim)
+            .then_with(|| b.proposed_at_revision.cmp(&a.proposed_at_revision))
             .then_with(|| a.id.cmp(&b.id))
     });
+    let is_whitebox_view = target_origins.is_empty() && !target_repos.is_empty();
     let lines: Vec<String> = matching
         .into_iter()
-        .take(16)
-        .map(|f| {
+        .take(20)
+        .map(|(f, _)| {
             let status_s = match f.status {
                 FindingStatus::Signed => "signed",
                 FindingStatus::Verified => "verified",
                 FindingStatus::Candidate => "candidate",
                 FindingStatus::Rejected => "rejected",
             };
-            let gran_s = match f.granularity {
-                FindingGranularity::OriginConfig => "origin_config",
-                FindingGranularity::NamespacePolicy => "namespace_policy",
-                FindingGranularity::SharedAsset => "shared_asset",
-                FindingGranularity::EndpointLogic => "endpoint_logic",
-            };
-            let rck = f.root_cause_key.as_deref().unwrap_or("-");
             let extra = if f.instances.is_empty() && f.primitive_ids.is_empty() {
                 String::new()
             } else {
@@ -214,22 +242,117 @@ pub fn build_worker_origin_findings_index(state: &CaseState, intent: &Intent) ->
                 }
                 format!(" ({})", tags.join(", "))
             };
+            if let Some((repo_id, rel_path, range)) = holmes_kernel::extract_finding_code_location(f)
+            {
+                let loc = match range {
+                    Some((s, e)) => format!("repo:{repo_id}/{rel_path}:{s}-{e}"),
+                    None => format!("repo:{repo_id}/{rel_path}"),
+                };
+                let rck = f.root_cause_key.as_deref().unwrap_or("-");
+                format!(
+                    "- `{}` | {} | {:?} | {} | {} | {}{}",
+                    f.id,
+                    status_s,
+                    f.class,
+                    loc,
+                    rck,
+                    preview_chars(&f.title, 90),
+                    extra
+                )
+            } else {
+                let gran_s = match f.granularity {
+                    FindingGranularity::OriginConfig => "origin_config",
+                    FindingGranularity::NamespacePolicy => "namespace_policy",
+                    FindingGranularity::SharedAsset => "shared_asset",
+                    FindingGranularity::EndpointLogic => "endpoint_logic",
+                };
+                let rck = f.root_cause_key.as_deref().unwrap_or("-");
+                format!(
+                    "- `{}` | {} | {:?} | {} | {} | {}{}",
+                    f.id,
+                    status_s,
+                    f.class,
+                    gran_s,
+                    rck,
+                    preview_chars(&f.title, 90),
+                    extra
+                )
+            }
+        })
+        .collect();
+    if is_whitebox_view {
+        format!(
+            "\n\n[ACTIVE FINDINGS ON TARGET & SIBLING REPOS — DO NOT re-file already-covered source files/root causes; pass `append_to_finding_id` only to attach a new copied-file sibling repo instance, or skip]\n{}",
+            lines.join("\n")
+        )
+    } else {
+        format!(
+            "\n\n[ACTIVE FINDINGS ON TARGET ORIGIN — Single-Fix consolidation: pass matching granularity + root_cause_key to append new route instances to an existing root cause]\n{}",
+            lines.join("\n")
+        )
+    }
+}
+
+/// Compact Turn-0 projection of active Operator steering directives and Lead/Strategist/Operator
+/// direction deferrals/deprioritizations so newly spawned Workers never re-explore stopped tracks.
+pub fn build_worker_steering_and_deferrals_block(state: &CaseState) -> String {
+    let mut steering_lines: Vec<String> = state
+        .chat_messages
+        .iter()
+        .filter(|m| {
+            m.role == holmes_kernel::ChatRole::Operator
+                && m.steering
+                && !m.content.trim().is_empty()
+        })
+        .rev()
+        .take(5)
+        .map(|m| format!("- Operator: {}", preview_chars(m.content.trim(), 220)))
+        .collect();
+    steering_lines.reverse();
+
+    let mut active_defs: Vec<&holmes_kernel::DeferredDirection> = state
+        .deferred_directions
+        .values()
+        .filter(|d| {
+            !d.resolved
+                && !d.id.starts_with("def-stalled-")
+                && !d.id.starts_with("def-opaque-")
+                && matches!(
+                    d.actor,
+                    holmes_kernel::ActorRole::Operator
+                        | holmes_kernel::ActorRole::Lead
+                        | holmes_kernel::ActorRole::Strategist
+                )
+        })
+        .collect();
+    active_defs.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms).then_with(|| a.id.cmp(&b.id)));
+    let deferral_lines: Vec<String> = active_defs
+        .into_iter()
+        .take(5)
+        .map(|d| {
             format!(
-                "- `{}` | {} | {:?} | {} | {} | {}{}",
-                f.id,
-                status_s,
-                f.class,
-                gran_s,
-                rck,
-                preview_chars(&f.title, 90),
-                extra
+                "- `{}` — {}",
+                preview_chars(d.workstream.trim(), 96),
+                preview_chars(d.reason.trim(), 160)
             )
         })
         .collect();
-    format!(
-        "\n\n[ACTIVE FINDINGS ON TARGET ORIGIN — Single-Fix consolidation: pass matching granularity + root_cause_key to append new route instances to an existing root cause]\n{}",
-        lines.join("\n")
-    )
+
+    if steering_lines.is_empty() && deferral_lines.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "\n\n[ACTIVE OPERATOR STEERING & DEPRIORITIZED DIRECTIONS — OBEY STRICTLY; DO NOT RE-FILE OR DEEP-DIVE STOPPED TRACKS]",
+    );
+    for l in steering_lines {
+        out.push('\n');
+        out.push_str(&l);
+    }
+    for l in deferral_lines {
+        out.push('\n');
+        out.push_str(&l);
+    }
+    out
 }
 
 pub fn build_worker_switch_tools_note(switches: AblationSwitches) -> String {
@@ -961,4 +1084,101 @@ pub(crate) fn build_strategist_settled_surface_index(state: &CaseState) -> Vec<s
         out.push(entry);
     }
     out
+}
+
+/// Compact Operator Action Inbox digest (`<= 1,200` chars) injected into Block 2 (`dynamic_delta_block`)
+/// for Workers and live turns for Lead & Strategist. Returns an empty string when no cards exist so
+/// cases without operator actions incur 0-byte prompt overhead.
+pub fn build_operator_action_inbox_digest(state: &CaseState) -> String {
+    if state.operator_actions.is_empty() {
+        return String::new();
+    }
+    let mut items: Vec<&holmes_kernel::OperatorActionItem> =
+        state.operator_actions.values().collect();
+    items.sort_by(|a, b| {
+        let bucket = |s: holmes_kernel::OperatorActionStatus| match s {
+            holmes_kernel::OperatorActionStatus::Open
+            | holmes_kernel::OperatorActionStatus::NeedsRetry
+            | holmes_kernel::OperatorActionStatus::Expired => 0u8,
+            holmes_kernel::OperatorActionStatus::Submitted
+            | holmes_kernel::OperatorActionStatus::Verifying => 1u8,
+            holmes_kernel::OperatorActionStatus::Verified => 2u8,
+            holmes_kernel::OperatorActionStatus::Declined
+            | holmes_kernel::OperatorActionStatus::Obsolete => 3u8,
+        };
+        bucket(a.status)
+            .cmp(&bucket(b.status))
+            .then_with(|| b.priority.rank().cmp(&a.priority.rank()))
+            .then_with(|| b.updated_at_revision.cmp(&a.updated_at_revision))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut lines = vec![format!(
+        "[OPERATOR ACTION INBOX] (pending={})",
+        state.pending_operator_actions_count()
+    )];
+    let mut chars_used = lines[0].chars().count();
+    for item in items.into_iter().take(10) {
+        let prio = match item.priority {
+            holmes_kernel::OperatorActionPriority::Critical => "P0",
+            holmes_kernel::OperatorActionPriority::High => "P1",
+            holmes_kernel::OperatorActionPriority::Medium => "P2",
+        };
+        let extra = match item.status {
+            holmes_kernel::OperatorActionStatus::Declined => format!(
+                " — DECLINED (do NOT re-request): {}",
+                preview_chars(
+                    item.close_or_expiry_reason.as_deref().unwrap_or("operator declined"),
+                    80
+                )
+            ),
+            holmes_kernel::OperatorActionStatus::Expired => format!(
+                " — EXPIRED (awaiting operator refresh): {}",
+                preview_chars(
+                    item.close_or_expiry_reason.as_deref().unwrap_or("expired"),
+                    80
+                )
+            ),
+            holmes_kernel::OperatorActionStatus::NeedsRetry => format!(
+                " — NEEDS_RETRY: {}",
+                preview_chars(
+                    item.close_or_expiry_reason.as_deref().unwrap_or("verification failed"),
+                    80
+                )
+            ),
+            holmes_kernel::OperatorActionStatus::Verified => {
+                if let Some(ref sub) = item.submission {
+                    if let Some(ref sp) = sub.slim_profile_name {
+                        format!(" — VERIFIED (use Vault role `{sp}` or `{}`)", sub.vault_profile_name.as_deref().unwrap_or(sp))
+                    } else if let Some(ref vp) = sub.vault_profile_name {
+                        format!(" — VERIFIED (Vault role `{vp}` ready)")
+                    } else if let Some(ref path) = sub.saved_workspace_path {
+                        format!(" — VERIFIED (file `{path}` ready)")
+                    } else {
+                        " — VERIFIED".to_string()
+                    }
+                } else {
+                    " — VERIFIED".to_string()
+                }
+            }
+            _ => String::new(),
+        };
+        let line = format!(
+            "- [{} {:?} {}] `{}` ({}): {}{}",
+            prio,
+            item.status,
+            item.kind.kind_slug(),
+            item.id,
+            item.dedup_key,
+            preview_chars(&item.title, 72),
+            extra
+        );
+        let len = line.chars().count() + 1;
+        if chars_used + len > 1_200 && lines.len() > 1 {
+            break;
+        }
+        chars_used += len;
+        lines.push(line);
+    }
+    lines.join("\n")
 }

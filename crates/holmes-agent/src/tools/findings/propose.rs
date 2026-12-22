@@ -1,6 +1,7 @@
 use super::dedup::{
     extract_finding_surface_signature, finding_has_wire_crypto_token_forgery, finding_primary_rank,
-    instance_location_for_finding, normalize_agent_root_cause_key,
+    findings_collide_on_code_surface, instance_location_for_finding,
+    is_exact_same_repo_code_slice_clone, normalize_agent_root_cause_key,
 };
 use super::normalize_spec::{
     dedup_only_probe, normalize_verification_spec_json, sanitize_finding_target_input,
@@ -993,16 +994,18 @@ impl ToolExecutor {
                 .findings
                 .values()
                 .filter(|ex| {
-                    ex.status != FindingStatus::Rejected
-                        && ex.appends_to.is_none()
-                        && ex.class == finding.class
+                    if ex.status == FindingStatus::Rejected || ex.appends_to.is_some() {
+                        return false;
+                    }
+                    let exact_web_or_spec = ex.class == finding.class
                         && instance_location_for_finding(ex) == cand_loc
                         && ex.root_cause_key == finding.root_cause_key
                         && (!has_replayable_spec
                             || ex.verification.canonical_hash() == cand_spec_hash)
                         && (has_replayable_spec
                             || finding_has_wire_crypto_token_forgery(store, &cur_state, ex)
-                                == cand_wire_forgery)
+                                == cand_wire_forgery);
+                    exact_web_or_spec || is_exact_same_repo_code_slice_clone(ex, &finding)
                 })
                 .collect();
             exact_clones.sort_by(|a, b| {
@@ -1038,21 +1041,21 @@ impl ToolExecutor {
             );
         }
 
-        // 3(b). 1-Shot Endpoint / Root-Cause Collision Reminder (never silently merges!):
+        // 3(b). 1-Shot Endpoint / Source-File / Root-Cause Collision Reminder (never silently merges!):
         if !ctx.in_settlement_phase && distinct_root_cause_rationale.is_none() {
             let cand_surface = extract_finding_surface_signature(&finding);
             let cand_wire_forgery =
                 finding_has_wire_crypto_token_forgery(store, &cur_state, &finding);
-            let mut colliding: Vec<&Finding> =
+            let mut colliding: Vec<(&Finding, Option<&'static str>)> =
                 cur_state
                     .findings
                     .values()
-                    .filter(|ex| {
+                    .filter_map(|ex| {
                         if ex.status == FindingStatus::Rejected
                             || ex.id == finding.id
                             || ex.appends_to.is_some()
                         {
-                            return false;
+                            return None;
                         }
                         let same_rck = ex.root_cause_key.is_some()
                             && finding.root_cause_key.is_some()
@@ -1075,11 +1078,13 @@ impl ToolExecutor {
                         } else {
                             false
                         };
-                        same_rck || same_surface
+                        let code_collision = findings_collide_on_code_surface(ex, &finding);
+                        (same_rck || same_surface || code_collision.is_some())
+                            .then_some((ex, code_collision))
                     })
                     .collect();
             if !colliding.is_empty() {
-                colliding.sort_by(|a, b| {
+                colliding.sort_by(|(a, _), (b, _)| {
                     finding_primary_rank(b)
                         .cmp(&finding_primary_rank(a))
                         .then_with(|| a.id.cmp(&b.id))
@@ -1091,22 +1096,55 @@ impl ToolExecutor {
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(nudge_key);
                 if first_collision {
+                    let has_cross_repo = colliding
+                        .iter()
+                        .any(|(_, reason)| *reason == Some("cross_repo_copied_file"));
+                    let has_same_file = colliding.iter().any(|(_, reason)| {
+                        matches!(
+                            *reason,
+                            Some("same_repo_same_file_overlap" | "same_repo_same_config_file")
+                        )
+                    });
                     let listed: Vec<String> = colliding
                         .iter()
                         .take(5)
-                        .map(|ex| {
+                        .map(|(ex, reason)| {
+                            let loc_hint =
+                                holmes_kernel::extract_finding_code_location(ex).map(
+                                    |(r, p, rng)| match rng {
+                                        Some((s, e)) => format!("repo:{r}/{p}:{s}-{e}"),
+                                        None => format!("repo:{r}/{p}"),
+                                    },
+                                );
+                            let loc = loc_hint.as_deref().unwrap_or(ex.target.as_str());
+                            let tag = reason.map(|r| format!(" match={r}")).unwrap_or_default();
                             format!(
-                                "- id=`{}` status={:?} class={:?} target=`{}` title=\"{}\"",
-                                ex.id, ex.status, ex.class, ex.target, ex.title
+                                "- id=`{}` status={:?} class={:?}{} loc=`{}` title=\"{}\"",
+                                ex.id, ex.status, ex.class, tag, loc, ex.title
                             )
                         })
                         .collect();
-                    let primary_hint = &colliding[0].id;
+                    let primary_hint = &colliding[0].0.id;
+                    let guidance = if has_same_file {
+                        format!(
+                            "If `{}` describes the same bug in the same source file, DO NOT re-submit (skip it and audit uncovered files/sinks). If it is a genuinely separate vulnerability in this file, pass `\"distinct_root_cause_rationale\": \"<1-sentence reason>\"`. If it is an additional affected call-site of the exact same single-fix root cause, pass `\"append_to_finding_id\": \"{}\"`.",
+                            finding.id, primary_hint
+                        )
+                    } else if has_cross_repo {
+                        format!(
+                            "A sibling repository already has an active finding on the identical relative file path. If `{}` is a copied-code instance of the exact same root cause, pass `\"append_to_finding_id\": \"{}\"` to attach it as a sibling instance instead of filing a duplicate primary finding. Only if it is genuinely independent, pass `\"distinct_root_cause_rationale\": \"<1-sentence reason>\"`.",
+                            finding.id, primary_hint
+                        )
+                    } else {
+                        format!(
+                            "If `{}` shares the exact same single-fix root cause, pass `\"append_to_finding_id\": \"{}\"` to append a child FindingInstance. If it is genuinely independent, pass `\"distinct_root_cause_rationale\": \"<1-sentence reason>\"` (or re-submit) to register an independent Candidate finding.",
+                            finding.id, primary_hint
+                        )
+                    };
                     return Err(format!(
-                        "Finding collision reminder (1-shot): existing active finding(s) already cover this endpoint or root cause:\n{}\nIf `{}` shares the exact same single-fix root cause, pass `\"append_to_finding_id\": \"{}\"` to append a child FindingInstance. If it is genuinely independent, pass `\"distinct_root_cause_rationale\": \"<1-sentence reason>\"` (or re-submit) to register an independent Candidate finding.",
+                        "Finding collision reminder (1-shot): existing active finding(s) already cover this endpoint, source file, or root cause:\n{}\n{}",
                         listed.join("\n"),
-                        finding.id,
-                        primary_hint
+                        guidance
                     ));
                 }
             }

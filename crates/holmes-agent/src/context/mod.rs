@@ -23,7 +23,8 @@ pub use compiler::{
     MAX_WORKER_INITIAL_USER_CHARS, PrefixCacheAddress, WorkerCompileParams,
 };
 pub use digest::{
-    StickyBranchState, active_primitive_count, build_strategist_compact_digest,
+    StickyBranchState, active_primitive_count, build_operator_action_inbox_digest,
+    build_strategist_compact_digest,
     build_strategist_risk_briefing, build_worker_origin_baseline_artifacts_block,
     build_worker_origin_findings_index, build_worker_switch_tools_note,
     build_worker_tactical_playbook_and_context,

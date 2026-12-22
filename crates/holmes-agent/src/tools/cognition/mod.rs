@@ -4,6 +4,7 @@ mod blackboard;
 mod coverage_view;
 mod goals_intents;
 mod hygiene;
+mod operator_actions;
 mod physical_derivation;
 mod settlement;
 
@@ -261,6 +262,7 @@ impl ToolExecutor {
                 | "fs_read"
                 | "fs_list"
                 | "fs_search"
+                | "upsert_operator_action"
                 | "complete_intent"
         ) || (name == "fs_write" && args.get("run_now_args").is_some())
         {
@@ -434,6 +436,8 @@ impl ToolExecutor {
             | "record_dead_end" => {
                 Box::pin(self.execute_settlement_cognition_tool(ctx, store, tool_name, args)).await
             }
+            "upsert_operator_action" => self.execute_upsert_operator_action(ctx, args),
+            "close_operator_action" => self.execute_close_operator_action(ctx, args),
             other => Err(format!("unknown tool '{other}'")),
         }
     }

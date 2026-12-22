@@ -23,6 +23,9 @@ use crate::model::{
     OriginPerimeterState, OriginProtocolExtractors, OriginTransportProfile, PendingChatHold,
     RequiredAxis, RiskCoverageEntry, TargetSpec, VerificationReceipt,
 };
+use crate::operator_action::{
+    OperatorActionItem, OperatorActionStatus, OperatorActionSubmission,
+};
 use crate::wire_plan::{
     DifferentialExperimentRecord, PendingMicroCritic, WirePlanExecution, WirePlanSpec,
 };
@@ -515,6 +518,39 @@ pub enum Event {
         origin: String,
         state: OriginPerimeterState,
     },
+    // --- Operator Action Inbox (`v4.6.7`) ---
+    OperatorActionUpserted {
+        item: Box<OperatorActionItem>,
+    },
+    OperatorActionSubmitted {
+        action_id: String,
+        submission: Box<OperatorActionSubmission>,
+    },
+    OperatorActionVerifyStarted {
+        action_id: String,
+        started_at_ms: u64,
+    },
+    OperatorActionVerifyResult {
+        action_id: String,
+        passed: bool,
+        summary: String,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        artifact_hashes: BTreeSet<String>,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        produced_primitive_ids: BTreeSet<String>,
+        verified_at_ms: u64,
+    },
+    OperatorActionClosed {
+        action_id: String,
+        status: OperatorActionStatus,
+        reason: String,
+        closed_at_ms: u64,
+    },
+    OperatorActionReopened {
+        action_id: String,
+        reason: String,
+        reopened_at_ms: u64,
+    },
     /// Replay-only forward-compatibility catch-all (`#83`): strictly rejected with `Error::Denied`
     /// on live `CaseState::apply`, tolerated cleanly during cold replay (`apply_replay`).
     #[serde(other)]
@@ -601,6 +637,12 @@ impl Event {
             Self::FindingChainBound { .. } => "finding_chain_bound",
             Self::OriginTransportProfileUpserted { .. } => "origin_transport_profile_upserted",
             Self::OriginPerimeterStateUpdated { .. } => "origin_perimeter_state_updated",
+            Self::OperatorActionUpserted { .. } => "operator_action_upserted",
+            Self::OperatorActionSubmitted { .. } => "operator_action_submitted",
+            Self::OperatorActionVerifyStarted { .. } => "operator_action_verify_started",
+            Self::OperatorActionVerifyResult { .. } => "operator_action_verify_result",
+            Self::OperatorActionClosed { .. } => "operator_action_closed",
+            Self::OperatorActionReopened { .. } => "operator_action_reopened",
             Self::Unknown => "unknown",
         }
     }
