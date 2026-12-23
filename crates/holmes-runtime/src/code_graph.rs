@@ -55,6 +55,8 @@ pub enum SinkClass {
     Ssrf,
     JwtVerify,
     RawEval,
+    FileUpload,
+    XssDom,
 }
 
 impl SinkClass {
@@ -68,6 +70,8 @@ impl SinkClass {
             "ssrf" | "http" | "fetch" => Some(Self::Ssrf),
             "jwt" | "jwt_verify" | "crypto" | "auth" => Some(Self::JwtVerify),
             "eval" | "raw_eval" | "code_injection" => Some(Self::RawEval),
+            "file_upload" | "upload" | "import" | "excel" | "zip" => Some(Self::FileUpload),
+            "xss_dom" | "xss" | "dom_xss" | "v_html" | "innerhtml" => Some(Self::XssDom),
             _ => None,
         }
     }
@@ -81,6 +85,8 @@ impl SinkClass {
             Self::Ssrf => "ssrf",
             Self::JwtVerify => "jwt_verify",
             Self::RawEval => "raw_eval",
+            Self::FileUpload => "file_upload",
+            Self::XssDom => "xss_dom",
         }
     }
 }
@@ -163,6 +169,7 @@ pub(crate) fn detect_language(path: &Path) -> Option<&'static str> {
         "php" => Some("php"),
         "rb" => Some("ruby"),
         "c" | "cc" | "cpp" | "h" | "hpp" => Some("c_cpp"),
+        "vue" | "svelte" => Some("vue"),
         _ => None,
     }
 }
@@ -263,7 +270,7 @@ fn fn_decl_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:fn|def|func|function)\s+([A-Za-z_][A-Za-z0-9_]{1,63})\s*[(<]"#,
+            r#"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:public|protected|private|static|final|abstract)\s+)*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:fn|def|func|function)\s+([A-Za-z_][A-Za-z0-9_]{1,63})\s*[(<]"#,
         )
         .expect("valid fn_decl_regex")
     })
@@ -328,6 +335,9 @@ fn detect_guards_in_span(lines: &[&str]) -> BTreeSet<String> {
             || lc.contains("checkaccess")
             || lc.contains("check_access")
             || lc.contains("@preauthorize")
+            || lc.contains("middleware('auth")
+            || lc.contains("middleware(\"auth")
+            || lc.contains("auth::check")
         {
             guards.insert("auth_guard".into());
         }
@@ -336,6 +346,9 @@ fn detect_guards_in_span(lines: &[&str]) -> BTreeSet<String> {
             || lc.contains("tenant_id")
             || lc.contains("tenantid")
             || lc.contains("workspace_id")
+            || lc.contains("channel_id")
+            || lc.contains("msg_channel_id")
+            || lc.contains("sa_id")
             || lc.contains("project_id") && (lc.contains("where") || lc.contains("ctx.user"))
         {
             guards.insert("tenant_org_scope".into());
@@ -346,6 +359,12 @@ fn detect_guards_in_span(lines: &[&str]) -> BTreeSet<String> {
             || lc.contains("check_permission")
             || lc.contains("haspermission")
             || lc.contains("role ==")
+            || lc.contains("use-controller")
+            || lc.contains("checkiscansuse")
+            || lc.contains("->can(")
+            || lc.contains("authorize(")
+            || lc.contains("gate::allows(")
+            || lc.contains("gate::denies(")
         {
             guards.insert("rbac_role_guard".into());
         }
@@ -362,6 +381,10 @@ fn detect_sinks_in_span(lines: &[&str], start_line_1based: u32) -> Vec<SinkOccur
     let has_path_canon = span_joined_lc.contains("canonicalize")
         || span_joined_lc.contains("starts_with(")
         || span_joined_lc.contains("o_nofollow");
+    let has_upload_guard =
+        span_joined_lc.contains("uploadguard::") || span_joined_lc.contains("finfo");
+    let has_dom_sanitize =
+        span_joined_lc.contains("dompurify") || span_joined_lc.contains("sanitizehtml");
 
     for (offset, raw_line) in lines.iter().enumerate() {
         let trimmed = raw_line.trim();
@@ -382,7 +405,26 @@ fn detect_sinks_in_span(lines: &[&str], start_line_1based: u32) -> Vec<SinkOccur
             }
         };
 
-        if (lc.contains(".query(")
+        let is_laravel_raw_sql = (lc.contains("whereraw(")
+            || lc.contains("orwhereraw(")
+            || lc.contains("selectraw(")
+            || lc.contains("orderbyraw(")
+            || lc.contains("havingraw(")
+            || lc.contains("groupbyraw(")
+            || lc.contains("db::raw(")
+            || lc.contains("db::select(")
+            || lc.contains("db::statement(")
+            || lc.contains("db::unprepared("))
+            && (lc.contains('$')
+                || lc.contains(" . ")
+                || lc.contains(".$")
+                || lc.contains(". $")
+                || lc.contains("${")
+                || lc.contains(" + "));
+        if is_laravel_raw_sql {
+            let has_placeholder_binding = lc.contains('?') && lc.contains('[');
+            push_sink(SinkClass::Sql, "laravel_raw_sql", has_placeholder_binding);
+        } else if (lc.contains(".query(")
             || lc.contains(".raw(")
             || lc.contains("execute_sql")
             || lc.contains("cursor.execute(")
@@ -420,6 +462,28 @@ fn detect_sinks_in_span(lines: &[&str], start_line_1based: u32) -> Vec<SinkOccur
         {
             push_sink(SinkClass::PathTraversal, "filesystem_read", has_path_canon);
         }
+        if lc.contains("->file(")
+            || lc.contains("->hasfile(")
+            || lc.contains("->storeas(")
+            || lc.contains("->move(")
+            || lc.contains("getclientoriginalname")
+            || lc.contains("getclientoriginalextension")
+            || lc.contains("getclientmimetype")
+            || lc.contains("excel::import")
+            || lc.contains("excel::toarray")
+            || lc.contains("excel::load")
+            || lc.contains("phpspreadsheet")
+            || lc.contains("ziparchive")
+            || lc.contains("uploadedfile")
+            || lc.contains("multer(")
+            || lc.contains("multipartfile")
+        {
+            push_sink(
+                SinkClass::FileUpload,
+                "file_upload_or_import",
+                has_upload_guard,
+            );
+        }
         if (lc.contains("reqwest::get")
             || lc.contains("axios.get(")
             || lc.contains("axios.post(")
@@ -432,6 +496,16 @@ fn detect_sinks_in_span(lines: &[&str], start_line_1based: u32) -> Vec<SinkOccur
                 || lc.contains("webhook"))
         {
             push_sink(SinkClass::Ssrf, "outbound_url_fetch", false);
+        } else if lc.contains("image::make(")
+            || lc.contains("guzzlehttp\\client")
+            || lc.contains("new client(")
+            || lc.contains("http::get(")
+            || lc.contains("http::post(")
+            || lc.contains("soapclient")
+            || lc.contains("simplexmlelement")
+            || lc.contains("loadxml(")
+        {
+            push_sink(SinkClass::Ssrf, "php_ssrf_or_xml_fetch", false);
         }
         if lc.contains("jwt.verify(")
             || lc.contains("jwt.decode(")
@@ -446,6 +520,17 @@ fn detect_sinks_in_span(lines: &[&str], start_line_1based: u32) -> Vec<SinkOccur
         }
         if lc.contains("eval(") || lc.contains("new function(") || lc.contains("vm.runin") {
             push_sink(SinkClass::RawEval, "dynamic_code_eval", false);
+        }
+        if lc.contains("v-html")
+            || lc.contains(":inner-html.prop")
+            || lc.contains("dangerouslysetinnerhtml")
+            || lc.contains(".innerhtml")
+            || lc.contains(".outerhtml")
+            || lc.contains("document.write(")
+            || lc.contains("insertadjacenthtml(")
+            || (lc.contains("swal.fire(") && span_joined_lc.contains("html:"))
+        {
+            push_sink(SinkClass::XssDom, "dom_html_sink", has_dom_sanitize);
         }
     }
     sinks
@@ -510,6 +595,17 @@ fn index_single_source_file(rel_path: &str, lang: &str, text: &str) -> Vec<CodeS
         }
     }
 
+    if lang == "vue" {
+        for (idx, line) in lines.iter().enumerate() {
+            let trimmed = line.trim_start().to_ascii_lowercase();
+            if trimmed.starts_with("<template") {
+                anchors.push((idx, "<template>".into(), None));
+            } else if trimmed.starts_with("<script") {
+                anchors.push((idx, "<script>".into(), None));
+            }
+        }
+    }
+
     anchors.sort_by_key(|a| a.0);
     anchors.dedup_by(|a, b| a.0 == b.0);
 
@@ -517,6 +613,7 @@ fn index_single_source_file(rel_path: &str, lang: &str, text: &str) -> Vec<CodeS
         anchors.push((0, "<module>".into(), None));
     }
 
+    let max_span_lines = if lang == "vue" { 400 } else { 200 };
     let mut nodes = Vec::with_capacity(anchors.len());
     for (i, (start_idx, sym_name, route_opt)) in anchors.iter().enumerate() {
         let next_start = anchors.get(i + 1).map(|a| a.0).unwrap_or(lines.len());
@@ -524,7 +621,9 @@ fn index_single_source_file(rel_path: &str, lang: &str, text: &str) -> Vec<CodeS
             .saturating_sub(1)
             .max(*start_idx)
             .min(lines.len() - 1);
-        let span_end = (end_idx + 1).min(*start_idx + 160).min(lines.len());
+        let span_end = (end_idx + 1)
+            .min(*start_idx + max_span_lines)
+            .min(lines.len());
         let span_lines = &lines[*start_idx..span_end];
 
         let mut callees = BTreeSet::new();
@@ -631,6 +730,13 @@ fn parse_external_sarif_file(path: &Path) -> Vec<ExternalSarifFlow> {
                     Some(SinkClass::PathTraversal)
                 } else if rule_lc.contains("deser") {
                     Some(SinkClass::Deserialization)
+                } else if rule_lc.contains("upload") || rule_lc.contains("zip") {
+                    Some(SinkClass::FileUpload)
+                } else if rule_lc.contains("xss")
+                    || rule_lc.contains("innerhtml")
+                    || rule_lc.contains("v-html")
+                {
+                    Some(SinkClass::XssDom)
                 } else {
                     None
                 };
@@ -805,7 +911,7 @@ impl RuntimeBroker {
         }
 
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"holmes-v4.6-code-graph-v1\0");
+        hasher.update(b"holmes-v4.6.8-code-graph-v2\0");
         hasher.update(tid.as_bytes());
         for (rel, _, len, secs, nanos) in &manifest_files {
             hasher.update(rel.as_bytes());

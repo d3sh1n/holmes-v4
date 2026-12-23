@@ -212,8 +212,9 @@ impl ToolExecutor {
             }
 
             "upsert_hypothesis" => {
-                let cur_state = store.read_arc().unwrap_or_default();
+                let mut cur_state = store.read_arc().unwrap_or_default();
                 let hyp_id = req_str(&args, "id")?;
+                let hyp_target = req_str(&args, "target")?;
                 let status = match args.get("status") {
                     Some(v) if !v.is_null() => serde_json::from_value::<HypothesisStatus>(v.clone())
                         .map_err(|e| {
@@ -228,6 +229,12 @@ impl ToolExecutor {
                     .as_deref()
                     .and_then(|iid| cur_state.intents.get(iid))
                     .is_some_and(|i| matches!(i.kind, IntentKind::DeepStrike | IntentKind::Chain));
+                let active_intent_is_repo = ctx
+                    .active_intent_id
+                    .as_deref()
+                    .and_then(|iid| cur_state.intents.get(iid))
+                    .and_then(|i| i.target.as_deref())
+                    .is_some_and(|t| t.trim().starts_with("repo:"));
                 let existing_deep = cur_state
                     .hypotheses
                     .get(&hyp_id)
@@ -240,10 +247,40 @@ impl ToolExecutor {
                     .unwrap_or(false);
                 let deep_required = explicit_deep || existing_deep || active_intent_is_deep;
 
-                let supporting_artifacts =
+                let mut supporting_artifacts =
                     resolve_artifact_hashes(&cur_state, opt_str_set(&args, "supporting_artifacts"));
-                let contrary_artifacts =
+                let mut contrary_artifacts =
                     resolve_artifact_hashes(&cur_state, opt_str_set(&args, "contrary_artifacts"));
+                let is_repo_hyp = cur_state.has_repo_target()
+                    && (hyp_target.trim().starts_with("repo:") || active_intent_is_repo);
+                if is_repo_hyp && deep_required {
+                    if status == HypothesisStatus::Supported && supporting_artifacts.is_empty()
+                        && let Ok(Some(meta)) = self.broker.materialize_recent_repo_code_slice_artifact(
+                            ctx.actor,
+                            &ctx.actor_id,
+                            Some(&hyp_target),
+                            &format!("hyp-slice:{hyp_id}"),
+                        )
+                    {
+                        supporting_artifacts.insert(meta.hash);
+                        if let Ok(refreshed) = store.read_arc() {
+                            cur_state = refreshed;
+                        }
+                    }
+                    if status == HypothesisStatus::Refuted && contrary_artifacts.is_empty()
+                        && let Ok(Some(meta)) = self.broker.materialize_recent_repo_code_slice_artifact(
+                            ctx.actor,
+                            &ctx.actor_id,
+                            Some(&hyp_target),
+                            &format!("hyp-contrary-slice:{hyp_id}"),
+                        )
+                    {
+                        contrary_artifacts.insert(meta.hash);
+                        if let Ok(refreshed) = store.read_arc() {
+                            cur_state = refreshed;
+                        }
+                    }
+                }
 
                 let attempt_id = holmes_runtime::current_active_attempt_id()
                     .or_else(|| {
@@ -312,7 +349,7 @@ impl ToolExecutor {
 
                 let hyp = Hypothesis {
                     id: hyp_id,
-                    target: req_str(&args, "target")?,
+                    target: hyp_target,
                     title: req_str(&args, "title")?,
                     mechanism: req_str(&args, "mechanism")?,
                     conditions: opt_str_vec(&args, "conditions"),
@@ -355,9 +392,34 @@ impl ToolExecutor {
             }
 
             "record_primitive" => {
-                let cur_state = store.read_arc().map_err(|e| e.to_string())?;
+                let mut cur_state = store.read_arc().map_err(|e| e.to_string())?;
                 let raw_hashes = opt_str_set(&args, "artifact_hashes");
-                let resolved_hashes = resolve_artifact_hashes(&cur_state, raw_hashes);
+                let mut resolved_hashes = resolve_artifact_hashes(&cur_state, raw_hashes);
+                let prim_id = sanitize_slug_id(&req_str(&args, "id")?, "prim");
+                let prim_target = clip_utf8_bytes(&req_str(&args, "target")?, 250);
+                let active_intent_is_repo = ctx
+                    .active_intent_id
+                    .as_deref()
+                    .and_then(|iid| cur_state.intents.get(iid))
+                    .and_then(|i| i.target.as_deref())
+                    .is_some_and(|t| t.trim().starts_with("repo:"));
+                if cur_state.has_repo_target()
+                    && (prim_target.trim().starts_with("repo:") || active_intent_is_repo)
+                    && !resolved_hashes
+                        .iter()
+                        .any(|h| cur_state.is_target_measured_artifact(h))
+                    && let Ok(Some(meta)) = self.broker.materialize_recent_repo_code_slice_artifact(
+                        ctx.actor,
+                        &ctx.actor_id,
+                        Some(&prim_target),
+                        &format!("prim-slice:{prim_id}"),
+                    )
+                {
+                    resolved_hashes.insert(meta.hash);
+                    if let Ok(refreshed) = store.read_arc() {
+                        cur_state = refreshed;
+                    }
+                }
                 // Agent-supplied `verified: true` is ONLY honored when grounded in real Case artifacts (#54.15).
                 let verified = args
                     .get("verified")
@@ -365,11 +427,10 @@ impl ToolExecutor {
                     .unwrap_or(false)
                     && !resolved_hashes.is_empty()
                     && matches!(ctx.actor, ActorRole::Operator | ActorRole::Runtime);
-                let prim_id = sanitize_slug_id(&req_str(&args, "id")?, "prim");
                 let prim = Primitive {
                     id: prim_id.clone(),
                     kind: clip_utf8_bytes(&req_str(&args, "kind")?, 120),
-                    target: clip_utf8_bytes(&req_str(&args, "target")?, 250),
+                    target: prim_target,
                     summary: clip_utf8_bytes(&req_str(&args, "summary")?, 500),
                     conditions: opt_str_vec(&args, "conditions"),
                     artifact_hashes: resolved_hashes,
@@ -383,7 +444,7 @@ impl ToolExecutor {
                         let mut normalized_bp = raw_bp.clone();
                         if raw_bp.is_string() {
                             return Err(
-                                "invalid `bypass_proof`: expected a JSON object `{\"blocked_artifact_hash\":\"<hash>\",\"bypassed_artifact_hash\":\"<hash>\",\"bypass_layer\":\"ambient_perimeter|privileged_tactical\",\"wire_ops\":[{\"op\":\"set_header\",\"name\":\"...\",\"value\":\"...\"}],\"tactical_recipe\":\"...\"}` (omit `bypass_proof` when recording a standard non-bypass primitive)"
+                                "invalid `bypass_proof`: expected a JSON object `{\"blocked_artifact_hash\":\"<hash>\",\"bypassed_artifact_hash\":\"<hash>\",\"bypass_layer\":\"ambient_perimeter|routing_and_acl|privileged_tactical\",\"wire_ops\":[{\"op_kind\":\"inject_headers\",\"headers\":{\"X-Custom\":\"val\"}}],\"tactical_recipe\":\"...\"}` (omit `bypass_proof` when recording a standard non-bypass primitive)"
                                     .into(),
                             );
                         }
@@ -401,6 +462,41 @@ impl ToolExecutor {
                                     true
                                 }
                             });
+                            for entry in ops_arr.iter_mut() {
+                                if let Some(op_obj) = entry.as_object_mut() {
+                                    if !op_obj.contains_key("op_kind")
+                                        && let Some(legacy_op) = op_obj.remove("op")
+                                    {
+                                        op_obj.insert("op_kind".into(), legacy_op);
+                                    }
+                                    let is_set_header = op_obj
+                                        .get("op_kind")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|s| {
+                                            s.eq_ignore_ascii_case("set_header")
+                                                || s.eq_ignore_ascii_case("add_header")
+                                        });
+                                    if is_set_header {
+                                        op_obj.insert(
+                                            "op_kind".into(),
+                                            Value::String("inject_headers".into()),
+                                        );
+                                        if !op_obj.contains_key("headers")
+                                            && let Some(hname) = op_obj
+                                                .remove("name")
+                                                .and_then(|v| v.as_str().map(ToOwned::to_owned))
+                                        {
+                                            let hval = op_obj
+                                                .remove("value")
+                                                .and_then(|v| v.as_str().map(ToOwned::to_owned))
+                                                .unwrap_or_default();
+                                            let mut hdrs = serde_json::Map::new();
+                                            hdrs.insert(hname, Value::String(hval));
+                                            op_obj.insert("headers".into(), Value::Object(hdrs));
+                                        }
+                                    }
+                                }
+                            }
                             if !prose_notes.is_empty()
                                 && bp_obj
                                     .get("tactical_recipe")
@@ -416,7 +512,7 @@ impl ToolExecutor {
                         let mut bp: holmes_kernel::BypassProofSpec =
                             serde_json::from_value(normalized_bp).map_err(|e| {
                                 format!(
-                                    "invalid `bypass_proof`: {e} (note: `wire_ops` entries must be tagged objects like `{{\"op\":\"set_header\",\"name\":\"...\",\"value\":\"...\"}}` or `{{\"op\":\"rewrite_path\",\"mode\":...}}`; put free-text notes in `tactical_recipe`)"
+                                    "invalid `bypass_proof`: {e} (note: `wire_ops` entries must be tagged objects like `{{\"op_kind\":\"inject_headers\",\"headers\":{{\"X-Header\":\"val\"}}}}` or `{{\"op_kind\":\"rewrite_path\",...}}`; put free-text notes in `tactical_recipe`)"
                                 )
                             })?;
                         bp.blocked_artifact_hash = resolve_artifact_hashes(

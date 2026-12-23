@@ -2217,6 +2217,12 @@ impl RuntimeBroker {
                                         " [tier1_replayed_pending_review: tier2_blind_judge error on 2nd attempt: {}]",
                                         clip_str_utf8(&err.to_string(), 240)
                                     ));
+                                    super::persisted_stage1::attach_persisted_stage1_packet(
+                                        &mut raw_report,
+                                        &spec_hash,
+                                        &stage1_summary,
+                                        &packet,
+                                    );
                                 } else {
                                     outcome = VerificationOutcome::Inconclusive;
                                     summary.push_str(&format!(
@@ -2260,6 +2266,12 @@ impl RuntimeBroker {
                                     " [tier1_replayed_pending_review: tier2_blind_judge error on 2nd attempt: {}]",
                                     clip_str_utf8(&err.to_string(), 240)
                                 ));
+                                super::persisted_stage1::attach_persisted_stage1_packet(
+                                    &mut raw_report,
+                                    &spec_hash,
+                                    &stage1_summary,
+                                    &packet,
+                                );
                             } else {
                                 outcome = VerificationOutcome::Inconclusive;
                                 summary.push_str(&format!(

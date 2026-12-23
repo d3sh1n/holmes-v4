@@ -280,6 +280,27 @@ pub struct FsReadOptions {
     pub byte_offset: Option<usize>,
     pub max_chars: Option<usize>,
     pub around_match: Option<String>,
+    /// Optional calling actor ID used to track per-actor recent repo reads for `v4.6.8`
+    /// automatic `application/vnd.holmes.code-slice+json` artifact materialization.
+    pub actor_id: Option<String>,
+}
+
+/// Cumulative micro-peek accumulator for `v4.6.8` white-box read-depth gating.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WhiteboxPartialRead {
+    pub cumulative_bytes: usize,
+    pub cumulative_lines: usize,
+    pub total_bytes: usize,
+}
+
+/// Recent authorized repository slice read by an actor (`v4.6.8`), used as fallback anchor
+/// when auto-materializing `code-slice+json` evidence artifacts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecentRepoRead {
+    pub repo_id: String,
+    pub rel_path: String,
+    pub start_line: u32,
+    pub end_line: u32,
 }
 
 /// One request's outcome inside an `http_batch`.
@@ -496,6 +517,15 @@ pub struct RuntimeBroker {
     /// `v4.6.4`: Timestamps (`unix_millis`) when a previously unread `(repo_id, rel_path)` file
     /// was first read via `fs_read`, used by `StallGuard` to measure per-attempt read progress.
     pub(crate) whitebox_new_read_ts: Arc<Mutex<Vec<u64>>>,
+    /// `v4.6.8`: Accumulates micro-peek reads (`<40 lines && <1,200 bytes` on files `>= 2,400 bytes`)
+    /// until cumulative read depth crosses threshold, preventing header-only peeks from inflating coverage.
+    pub(crate) whitebox_partial_reads: Arc<Mutex<BTreeMap<(String, String), WhiteboxPartialRead>>>,
+    /// `v4.6.8`: Ring buffer of recent authorized repo slices read per `actor_id` (and `"*"` fallback),
+    /// used to auto-materialize `application/vnd.holmes.code-slice+json` artifacts for whitebox tools.
+    pub(crate) recent_repo_reads: Arc<Mutex<HashMap<String, Vec<RecentRepoRead>>>>,
+    /// `v4.6.8`: Host sandbox runtime availability snapshot (`python3`, `node`, `php`, `ruby`, `perl`)
+    /// probed once from `PATH` at startup with zero child processes.
+    host_runtimes: Arc<BTreeMap<String, bool>>,
     /// Compile-time test seams for the `#90` strict-public transport. They do not exist in
     /// release builds, so no runtime input can open a private-address or plain-HTTP path.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -594,6 +624,9 @@ impl RuntimeBroker {
             disable_trace_rotation: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             whitebox_read_files: Arc::new(Mutex::new(persisted_wb_reads)),
             whitebox_new_read_ts: Arc::new(Mutex::new(Vec::new())),
+            whitebox_partial_reads: Arc::new(Mutex::new(BTreeMap::new())),
+            recent_repo_reads: Arc::new(Mutex::new(HashMap::new())),
+            host_runtimes: Arc::new(probe_host_runtimes()),
             #[cfg(any(test, feature = "test-hooks"))]
             web_intel_test_dns: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(any(test, feature = "test-hooks"))]
@@ -623,6 +656,67 @@ impl RuntimeBroker {
     pub fn set_wire_plan_step_timeout_secs(&self, secs: u64) {
         self.wire_plan_step_timeout_secs
             .store(secs.clamp(1, 120), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `v4.6.8`: Check whether a host CLI runtime (`python3`, `node`, `php`, `ruby`, `perl`, etc.)
+    /// is executable in the broker's `PATH`. Returns `None` if `bin` is empty/invalid.
+    pub fn is_host_runtime_available(&self, bin: &str) -> Option<bool> {
+        let clean = bin
+            .trim()
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if clean.is_empty() {
+            return None;
+        }
+        if let Some(&avail) = self.host_runtimes.get(&clean) {
+            return Some(avail);
+        }
+        Some(find_executable_in_path(&clean))
+    }
+
+    /// `v4.6.8`: Render a deterministic one-line host runtime availability summary for User Context.
+    pub fn render_host_runtimes_summary(&self) -> String {
+        let mut avail = Vec::new();
+        let mut missing = Vec::new();
+        for (name, &present) in self.host_runtimes.iter() {
+            if present {
+                avail.push(name.as_str());
+            } else {
+                missing.push(name.as_str());
+            }
+        }
+        format!(
+            "[Host Sandbox Runtimes] available=[{}] | unavailable=[{}] (NEVER specify unavailable binaries in StaticCodeProof.harness_command or shell_exec)",
+            if avail.is_empty() {
+                "none".to_string()
+            } else {
+                avail.join(", ")
+            },
+            if missing.is_empty() {
+                "none".to_string()
+            } else {
+                missing.join(", ")
+            }
+        )
+    }
+
+    /// `v4.6.8`: Return recent authorized repository slices read by `actor_id` (falling back to global `"*"`).
+    pub fn recent_repo_reads_for_actor(&self, actor_id: &str) -> Vec<RecentRepoRead> {
+        let guard = self
+            .recent_repo_reads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let key = actor_id.trim();
+        if !key.is_empty()
+            && let Some(v) = guard.get(key)
+            && !v.is_empty()
+        {
+            return v.clone();
+        }
+        guard.get("*").cloned().unwrap_or_default()
     }
 
     /// Synchronize `Set-Cookie` and ephemeral CSRF/nonce response headers (`X-CSRF-Token`, etc.)
@@ -1619,4 +1713,40 @@ impl RuntimeBroker {
         self.approvals
             .approve_all_pending(&self.store, &self.events, note)
     }
+}
+
+fn find_executable_in_path(bin: &str) -> bool {
+    if bin.is_empty() || bin.contains('/') || bin.contains('\\') || bin.contains('\0') {
+        return false;
+    }
+    let Some(path_os) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_os) {
+        let candidate = dir.join(bin);
+        if let Ok(meta) = std::fs::metadata(&candidate)
+            && meta.is_file()
+        {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o111 != 0 {
+                    return true;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn probe_host_runtimes() -> BTreeMap<String, bool> {
+    let mut map = BTreeMap::new();
+    for bin in ["python3", "node", "php", "ruby", "perl"] {
+        map.insert(bin.to_string(), find_executable_in_path(bin));
+    }
+    map
 }

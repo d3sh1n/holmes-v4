@@ -671,6 +671,43 @@ pub(crate) async fn run_curator_pass_scoped_with_mode(
 
     let pre_merged = crate::tools::auto_merge_duplicate_findings_in_ledger(&broker);
     summary.merged_count += pre_merged;
+    // Stage 1b (`v4.6.9`): Deterministic 0-token archival of substantively falsified Candidates
+    // (Tier-2 blind-judge falsified without repair_hint or >= 2 failed verifications) on full
+    // consolidation passes so zombie `Falsified` Candidates never clutter the findings list even
+    // if downstream Curator LLM calls time out.
+    if pass_mode == CuratorPassMode::FullQuiescent
+        && only_finding_ids.is_none()
+        && let Ok(st_gc) = broker.store().read_arc()
+    {
+        let to_archive: Vec<(String, String)> = st_gc
+            .findings
+            .values()
+            .filter_map(|f| {
+                crate::graph::triggers::should_auto_archive_falsified_candidate(f)
+                    .map(|reason| (f.id.clone(), reason))
+            })
+            .collect();
+        for (fid, reason) in to_archive {
+            if let Ok(cur_st) = broker.store().read_arc() {
+                let patch = holmes_kernel::FindingCurationPatch {
+                    finding_id: fid,
+                    archive_reason: Some(reason),
+                    ..Default::default()
+                };
+                if let Ok(next_st) = broker.store().curate_finding_cas(
+                    cur_st.revision,
+                    ActorRole::Curator,
+                    "curator-falsified-gc",
+                    patch,
+                ) {
+                    let _ = broker.events().send(RuntimeEvent::CaseUpdated {
+                        case_id: next_st.case_id.clone(),
+                        revision: next_st.revision,
+                    });
+                }
+            }
+        }
+    }
     job_guard.update(|st| {
         st.merged_count = summary.merged_count;
     });
@@ -700,8 +737,16 @@ pub(crate) async fn run_curator_pass_scoped_with_mode(
         return Ok(summary);
     }
 
+    // Adaptive batch sizing (`v4.6.9`): keep `CURATOR_BATCH_SIZE` (`8`) for normal cases (`<= 16`
+    // active findings), while halving to `4` on large cases (`> 16` active findings) to prevent
+    // 90s Curator LLM wall timeouts or `max_tokens` truncation on huge JSON patches.
+    let eff_batch_size = if remaining_ids.len() > CURATOR_BATCH_SIZE * 2 {
+        4
+    } else {
+        CURATOR_BATCH_SIZE
+    };
     let batches: Vec<Vec<String>> = remaining_ids
-        .chunks(CURATOR_BATCH_SIZE)
+        .chunks(eff_batch_size)
         .map(|c| c.to_vec())
         .collect();
     let batches_total = batches.len();

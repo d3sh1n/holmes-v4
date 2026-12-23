@@ -519,6 +519,46 @@ impl GraphReactor {
                     self.config.ablation.lineage_capsule,
                     now_ms(),
                 );
+                // `v4.6.8` Greybox Whitebox Worker Slot Reservation & Finite Auto-Batch Seeding:
+                // Reserve `max(1, target_worker_count / 2)` Worker slots for `repo:*` intents
+                // whenever a Greybox Case still has < 85% sink or controller coverage and no
+                // Operator `focus_targets` excludes `repo:*`.
+                if self.should_reserve_greybox_whitebox_slot(&cur_st) {
+                    let claimed_is_repo = claim
+                        .as_ref()
+                        .and_then(|(i, _)| i.target.as_deref())
+                        .is_some_and(|t| t.trim().starts_with("repo:"));
+                    if !claimed_is_repo {
+                        let existing_open_repo = cur_st
+                            .next_claimable_intents(&wid, now_ms(), 32)
+                            .into_iter()
+                            .find(|i| {
+                                i.target
+                                    .as_deref()
+                                    .is_some_and(|t| t.trim().starts_with("repo:"))
+                            })
+                            .cloned();
+                        if let Some(wb_intent) = existing_open_repo {
+                            claim = Some((wb_intent, cur_st.revision));
+                        } else if self.maybe_seed_greybox_whitebox_autobatch(&cur_st)
+                            && let Ok(refreshed) = self.broker.store().read_arc()
+                        {
+                            cur_st = refreshed;
+                            if let Some(wb_intent) = cur_st
+                                .next_claimable_intents(&wid, now_ms(), 32)
+                                .into_iter()
+                                .find(|i| {
+                                    i.target
+                                        .as_deref()
+                                        .is_some_and(|t| t.trim().starts_with("repo:"))
+                                })
+                                .cloned()
+                            {
+                                claim = Some((wb_intent, cur_st.revision));
+                            }
+                        }
+                    }
+                }
                 if claim.is_none()
                     && self.config.ablation.stall_guard
                     && matches!(
@@ -1556,6 +1596,158 @@ impl GraphReactor {
                 .is_some_and(|deadline| deadline <= tokio::time::Instant::now())
         {
             self.flush_cursors_async();
+        }
+    }
+
+    /// `v4.6.8`: Decide whether the next free Worker slot in a Greybox Case should prioritize
+    /// `repo:*` source-audit intents (`max(1, target_worker_count / 2)` slots reserved while
+    /// whitebox sink or controller coverage is `< 85%` and Operator `focus_targets` does not
+    /// exclude repositories).
+    fn should_reserve_greybox_whitebox_slot(&self, st: &holmes_kernel::CaseState) -> bool {
+        if !st.has_repo_target() || st.is_pure_whitebox() {
+            return false;
+        }
+        if !st.focus_targets.is_empty()
+            && !st
+                .focus_targets
+                .iter()
+                .any(|f| f.trim().starts_with("repo:"))
+        {
+            return false;
+        }
+        let reserved_slots = (self.target_worker_count / 2).max(1);
+        let active_wb_workers = self
+            .inflight
+            .active_worker_intents
+            .values()
+            .filter(|iid| {
+                st.intents
+                    .get(iid.as_str())
+                    .and_then(|i| i.target.as_deref())
+                    .is_some_and(|t| t.trim().starts_with("repo:"))
+            })
+            .count();
+        if active_wb_workers >= reserved_slots {
+            return false;
+        }
+        let cov = self.broker.compute_whitebox_coverage(st);
+        (cov.high_risk_sinks_total > 0 && cov.sink_coverage_ratio() < 0.85)
+            || (cov.controllers_total > 0 && cov.controller_coverage_ratio() < 0.85)
+    }
+
+    /// `v4.6.8`: Seed ONE deterministic, finite 4-file `ModuleMap` batch
+    /// (`int-wb-autobatch-<repo>-<idx>`) when a Greybox Case has ZERO `Open`/`Claimed` `repo:*`
+    /// intents yet unread high-risk sinks or controllers remain (`cap <= 32` batches per repo).
+    fn maybe_seed_greybox_whitebox_autobatch(&self, st: &holmes_kernel::CaseState) -> bool {
+        let has_active_repo_intent = st.intents.values().any(|i| {
+            matches!(i.status, IntentStatus::Open | IntentStatus::Claimed)
+                && i.target
+                    .as_deref()
+                    .is_some_and(|t| t.trim().starts_with("repo:"))
+        });
+        if has_active_repo_intent {
+            return false;
+        }
+        let cov = self.broker.compute_whitebox_coverage(st);
+        // Pick the repo with remaining unread sinks first, then remaining unread controllers.
+        let candidate = cov
+            .repos
+            .iter()
+            .filter(|r| {
+                !r.uninspected_sinks_sample.is_empty()
+                    || !r.uninspected_controllers_sample.is_empty()
+            })
+            .min_by_key(|r| {
+                let sink_gap = r
+                    .high_risk_sinks_total
+                    .saturating_sub(r.high_risk_sinks_inspected);
+                let ctrl_gap = r.controllers_total.saturating_sub(r.controllers_inspected);
+                (
+                    if sink_gap > 0 { 0usize } else { 1usize },
+                    usize::MAX.saturating_sub(sink_gap + ctrl_gap),
+                )
+            });
+        let Some(repo_cov) = candidate else {
+            return false;
+        };
+        let repo_slug: String = repo_cov
+            .repo_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .take(28)
+            .collect();
+        let prefix = format!("int-wb-autobatch-{repo_slug}-");
+        let existing_batches = st
+            .intents
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .count();
+        if existing_batches >= 32 {
+            return false;
+        }
+        let mut batch_files: Vec<String> = Vec::new();
+        for f in repo_cov
+            .uninspected_sinks_sample
+            .iter()
+            .chain(repo_cov.uninspected_controllers_sample.iter())
+        {
+            if !batch_files.contains(f) {
+                batch_files.push(f.clone());
+                if batch_files.len() >= 4 {
+                    break;
+                }
+            }
+        }
+        if batch_files.is_empty() {
+            return false;
+        }
+        let batch_idx = existing_batches + 1;
+        let intent_id = format!("{prefix}{batch_idx}");
+        if st.intents.contains_key(&intent_id) {
+            return false;
+        }
+        let intent = holmes_kernel::Intent {
+            id: intent_id,
+            title: format!(
+                "Whitebox audit batch #{batch_idx} on repo:{} ({} files)",
+                repo_cov.repo_id,
+                batch_files.len()
+            ),
+            description: format!(
+                "Deterministic greybox whitebox sweep on `repo:{}` (batch #{batch_idx}). Deeply inspect ALL {} files (read full handler bodies, NOT header peeks): [{}]. Check authz/RBAC/tenant scoping (`__construct` middleware + object ownership), SQL/ORM raw queries, file upload/import handling, SSRF/XXE, and Vue/DOM XSS sinks (`v-html`/innerHTML). Immediately file every confirmed code vulnerability via `propose_finding(verification.kind=\"static_code_proof\")` and settle via `complete_intent`.",
+                repo_cov.repo_id,
+                batch_files.len(),
+                batch_files.join(", ")
+            ),
+            kind: holmes_kernel::IntentKind::ModuleMap,
+            affinity: holmes_kernel::IntentAffinity::Stateless,
+            target: Some(format!("repo:{}", repo_cov.repo_id)),
+            priority: 125,
+            status: IntentStatus::Open,
+            ..holmes_kernel::Intent::default()
+        };
+        match self.broker.store().upsert_intent(
+            holmes_kernel::ActorRole::Runtime,
+            "greybox-wb-autobatch",
+            intent,
+        ) {
+            Ok(updated) => {
+                let _ = self
+                    .broker
+                    .events()
+                    .send(holmes_runtime::RuntimeEvent::CaseUpdated {
+                        case_id: updated.case_id.clone(),
+                        revision: updated.revision,
+                    });
+                true
+            }
+            Err(_) => false,
         }
     }
 }

@@ -1263,8 +1263,10 @@ pub fn load_worker_workspace_snapshot_scoped(
             prog_store
                 .read_shared_file(program_id, "auth_profiles.json")
                 .as_deref()
-                .and_then(|sa| serde_json::from_str::<serde_json::Value>(sa).ok())
+                .and_then(|sa| filter_shared_vault_json_for_case_scope(sa, &state_r))
+                .and_then(|filtered| serde_json::from_str::<serde_json::Value>(&filtered).ok())
                 .and_then(|v| holmes_runtime::normalize_vault_profiles_json(&v).ok())
+                .filter(|entries| !entries.is_empty())
                 .and_then(|entries| {
                     serde_json::to_string_pretty(&holmes_runtime::build_redacted_projection_array(
                         &entries,
@@ -1501,21 +1503,24 @@ pub fn sync_and_load_program_context(
 
     let local_vault = broker.read_vault_auth_profiles_raw();
     let mut shared_auth = prog_store.read_shared_file(program_id, "auth_profiles.json");
-    if shared_auth
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or("")
-        .is_empty()
-        && let Some(ref lv) = local_vault
+    if let Some(ref lv) = local_vault
         && !lv.trim().is_empty()
+        && let Some(merged_shared) = merge_local_vault_into_program_shared(shared_auth.as_deref(), lv)
+        && shared_auth.as_deref() != Some(merged_shared.as_str())
     {
-        let _ = prog_store.write_shared_file(program_id, "auth_profiles.json", lv);
-        shared_auth = Some(lv.clone());
+        let _ = prog_store.write_shared_file(program_id, "auth_profiles.json", &merged_shared);
+        shared_auth = Some(merged_shared);
     } else if let Some(ref sa) = shared_auth
         && !sa.trim().is_empty()
         && local_vault.is_none()
+        && let Some(scoped_sa) = filter_shared_vault_json_for_case_scope(sa, &state)
     {
-        let _ = broker.write_vault_auth_profiles(ActorRole::Runtime, "program-sync", sa, false);
+        let _ = broker.write_vault_auth_profiles(
+            ActorRole::Runtime,
+            "program-sync",
+            &scoped_sa,
+            false,
+        );
     }
 
     let shared_recon = include_shared_recon
@@ -1529,8 +1534,10 @@ pub fn sync_and_load_program_context(
             .or_else(|| {
                 shared_auth
                     .as_deref()
-                    .and_then(|sa| serde_json::from_str::<serde_json::Value>(sa).ok())
+                    .and_then(|sa| filter_shared_vault_json_for_case_scope(sa, &state))
+                    .and_then(|scoped| serde_json::from_str::<serde_json::Value>(&scoped).ok())
                     .and_then(|v| holmes_runtime::normalize_vault_profiles_json(&v).ok())
+                    .filter(|entries| !entries.is_empty())
                     .and_then(|entries| {
                         serde_json::to_string_pretty(
                             &holmes_runtime::build_redacted_projection_array(&entries),
@@ -1556,6 +1563,197 @@ pub fn sync_and_load_program_context(
         prompt.push_str(&estate_prior);
     }
     Some(prompt)
+}
+
+/// Filter Program-level `shared/auth_profiles.json` strictly to profiles whose `allowed_origins`
+/// or `cookie_domains` intersect the current Case's `in_scope` network targets, excluding ephemeral
+/// `browser_worker-*` scratch sessions and non-HTTP `loot` records (`v4.6.9`).
+pub(crate) fn filter_shared_vault_json_for_case_scope(
+    raw_shared_json: &str,
+    state: &CaseState,
+) -> Option<String> {
+    let val = serde_json::from_str::<serde_json::Value>(raw_shared_json).ok()?;
+    let entries = holmes_runtime::normalize_vault_profiles_json(&val).ok()?;
+    let kept: Vec<serde_json::Value> = entries
+        .into_iter()
+        .filter(|entry| {
+            let Some(obj) = entry.as_object() else {
+                return false;
+            };
+            let id_or_role = obj
+                .get("id")
+                .or_else(|| obj.get("role"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if id_or_role.is_empty() || id_or_role.starts_with("browser_worker-") {
+                return false;
+            }
+            if obj
+                .get("credential_kind")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|k| k.eq_ignore_ascii_case("loot"))
+            {
+                return false;
+            }
+            let origins: Vec<&str> = obj
+                .get("allowed_origins")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let cookie_domains: Vec<&str> = obj
+                .get("cookie_domains")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let matches_origin = origins.iter().any(|ao| {
+                if let Some(rest) = ao.strip_prefix("https://*.").or_else(|| ao.strip_prefix("http://*.")) {
+                    let dom = rest.split(':').next().unwrap_or("").trim().to_ascii_lowercase();
+                    !dom.is_empty()
+                        && state.targets.values().any(|t| {
+                            t.primary_host().is_some_and(|th| {
+                                let th_lc = th.to_ascii_lowercase();
+                                th_lc == dom || th_lc.ends_with(&format!(".{dom}"))
+                            })
+                        })
+                } else if let Ok(u) = url::Url::parse(ao)
+                    && let Some(h) = u.host_str()
+                {
+                    state.is_network_in_scope(&h.to_ascii_lowercase(), u.port_or_known_default())
+                } else {
+                    false
+                }
+            });
+            let matches_cd = cookie_domains.iter().any(|cd| {
+                let dom = cd.trim().trim_start_matches('.').to_ascii_lowercase();
+                !dom.is_empty()
+                    && state.targets.values().any(|t| {
+                        t.primary_host().is_some_and(|th| {
+                            let th_lc = th.to_ascii_lowercase();
+                            th_lc == dom || th_lc.ends_with(&format!(".{dom}"))
+                        })
+                    })
+            });
+            matches_origin || matches_cd
+        })
+        .collect();
+    if kept.is_empty() {
+        return None;
+    }
+    serde_json::to_string_pretty(&kept).ok()
+}
+
+fn primary_origin_host_for_entry(entry: &serde_json::Value) -> Option<String> {
+    entry
+        .get("allowed_origins")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(serde_json::Value::as_str)
+        .and_then(|raw| {
+            let trimmed = raw.trim();
+            if let Some(rest) = trimmed
+                .strip_prefix("https://*.")
+                .or_else(|| trimmed.strip_prefix("http://*."))
+            {
+                return Some(rest.split(':').next().unwrap_or("").to_ascii_lowercase());
+            }
+            url::Url::parse(trimmed)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        })
+}
+
+fn merge_local_vault_into_program_shared(
+    existing_shared_raw: Option<&str>,
+    local_vault_raw: &str,
+) -> Option<String> {
+    let local_val = serde_json::from_str::<serde_json::Value>(local_vault_raw).ok()?;
+    let local_entries = holmes_runtime::normalize_vault_profiles_json(&local_val).ok()?;
+    let shareable: Vec<serde_json::Value> = local_entries
+        .into_iter()
+        .filter(|e| {
+            let Some(obj) = e.as_object() else {
+                return false;
+            };
+            let role = obj
+                .get("role")
+                .or_else(|| obj.get("id"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let verified = obj
+                .get("verified")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let is_loot = obj
+                .get("credential_kind")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|k| k.eq_ignore_ascii_case("loot"));
+            !role.is_empty()
+                && !role.starts_with("browser_worker-")
+                && !is_loot
+                && verified
+                && primary_origin_host_for_entry(e).is_some()
+        })
+        .collect();
+    if shareable.is_empty() {
+        return None;
+    }
+    let mut merged: Vec<serde_json::Value> = existing_shared_raw
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        .and_then(|v| holmes_runtime::normalize_vault_profiles_json(&v).ok())
+        .unwrap_or_default();
+    for mut inc in shareable {
+        let Some(inc_host) = primary_origin_host_for_entry(&inc) else {
+            continue;
+        };
+        let inc_role = inc
+            .get("role")
+            .or_else(|| inc.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if let Some(slot) = merged.iter_mut().find(|ex| {
+            let ex_role = ex
+                .get("role")
+                .or_else(|| ex.get("id"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            ex_role.eq_ignore_ascii_case(&inc_role)
+                && primary_origin_host_for_entry(ex).as_deref() == Some(inc_host.as_str())
+        }) {
+            *slot = inc;
+        } else {
+            let role_collides_other_host = merged.iter().any(|ex| {
+                let ex_role = ex
+                    .get("role")
+                    .or_else(|| ex.get("id"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                ex_role.eq_ignore_ascii_case(&inc_role)
+                    && primary_origin_host_for_entry(ex).as_deref() != Some(inc_host.as_str())
+            });
+            if role_collides_other_host && let Some(obj) = inc.as_object_mut() {
+                let ns_role = format!("{inc_role}@{inc_host}");
+                obj.insert("id".into(), serde_json::Value::String(ns_role.clone()));
+                obj.insert("role".into(), serde_json::Value::String(ns_role.clone()));
+                obj.insert("name".into(), serde_json::Value::String(ns_role));
+            }
+            merged.push(inc);
+        }
+    }
+    serde_json::to_string_pretty(&merged).ok()
 }
 
 fn parent_domain_seed(host: &str) -> Option<String> {

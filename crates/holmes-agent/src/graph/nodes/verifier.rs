@@ -781,7 +781,7 @@ fn whitebox_blind_judge_readonly_tools() -> Vec<ToolDefinition> {
                     "direction": { "type": "string", "enum": ["callers", "callees", "both"] },
                     "max_depth": { "type": "integer", "minimum": 1, "maximum": 5 },
                     "entry_pattern": { "type": "string" },
-                    "sink_class": { "type": "string" },
+                    "sink_class": { "type": "string", "enum": ["sql", "command", "deserialization", "path_traversal", "ssrf", "jwt_verify", "raw_eval", "file_upload", "xss_dom"] },
                     "router_or_module": { "type": "string" }
                 },
                 "required": ["action"]
@@ -814,7 +814,7 @@ async fn run_whitebox_blind_judge_loop(
     outer_budget: std::time::Duration,
     outer_started: std::time::Instant,
 ) -> holmes_runtime::Result<holmes_runtime::BlindJudgeDecision> {
-    const MAX_TOOL_TURNS: usize = 5;
+    const MAX_TOOL_TURNS: usize = 3;
     const MAX_CALL_BYTES: usize = 4_096;
     const MAX_TOTAL_BYTES: usize = 24_576;
 
@@ -824,10 +824,13 @@ async fn run_whitebox_blind_judge_loop(
     }];
     let mut remaining_bytes = MAX_TOTAL_BYTES;
     let mut last_text = String::new();
+    let mut completed_tool_turns: usize = 0;
+    let mut forced_final_after_timeout = false;
     let session_id = format!("{case_id}:blind-judge");
 
-    for turn in 0..=MAX_TOOL_TURNS {
-        let is_final_forced = turn == MAX_TOOL_TURNS;
+    let mut turn: usize = 0;
+    while turn <= MAX_TOOL_TURNS {
+        let is_final_forced = turn == MAX_TOOL_TURNS || forced_final_after_timeout;
         let remaining_wall = outer_budget.saturating_sub(outer_started.elapsed());
         if remaining_wall < std::time::Duration::from_millis(50) {
             break;
@@ -839,10 +842,10 @@ async fn run_whitebox_blind_judge_loop(
                     .into(),
             });
         }
-        let req = ChatRequest {
+        let build_req = |msgs: &[LlmMessage]| ChatRequest {
             model: model.to_string(),
             system: WHITEBOX_BLIND_JUDGE_SYSTEM_PROMPT.to_string(),
-            messages: messages.clone(),
+            messages: msgs.to_vec(),
             tools: if is_final_forced {
                 Vec::new()
             } else {
@@ -860,17 +863,62 @@ async fn run_whitebox_blind_judge_loop(
                 policy.initial_max_tokens
             }),
         };
-        let resp = tokio::time::timeout(
-            turn_wall,
-            crate::provider::with_llm_session_id(session_id.clone(), provider.complete(req)),
-        )
-        .await
-        .map_err(|_| {
-            holmes_runtime::RuntimeError::Sandbox(format!(
-                "white-box blind judge turn {turn} timed out"
-            ))
-        })?
-        .map_err(|e| holmes_runtime::RuntimeError::Sandbox(e.to_string()))?;
+
+        let mut attempt_err: Option<String> = None;
+        let mut resp_opt = None;
+        for attempt in 0..2 {
+            let cur_rem = outer_budget.saturating_sub(outer_started.elapsed());
+            if attempt > 0 && cur_rem < std::time::Duration::from_secs(25) {
+                break;
+            }
+            let cur_wall = if attempt == 0 {
+                turn_wall
+            } else {
+                cur_rem.min(effective_max_wall(BLIND_JUDGE_MAX_WALL_SECS))
+            };
+            let res = tokio::time::timeout(
+                cur_wall,
+                crate::provider::with_llm_session_id(
+                    session_id.clone(),
+                    provider.complete(build_req(&messages)),
+                ),
+            )
+            .await;
+            match res {
+                Ok(Ok(r)) => {
+                    resp_opt = Some(r);
+                    break;
+                }
+                Ok(Err(e)) => {
+                    attempt_err = Some(e.to_string());
+                }
+                Err(_) => {
+                    attempt_err = Some(format!("white-box blind judge turn {turn} timed out"));
+                }
+            }
+        }
+
+        let resp = match resp_opt {
+            Some(r) => r,
+            None => {
+                // `v4.6.8`: If >= 2 read turns already succeeded and enough outer budget remains,
+                // degrade gracefully into the final no-tools JSON verdict turn instead of discarding reads.
+                if !is_final_forced
+                    && completed_tool_turns >= 2
+                    && outer_budget.saturating_sub(outer_started.elapsed())
+                        >= std::time::Duration::from_secs(15)
+                {
+                    forced_final_after_timeout = true;
+                    turn = MAX_TOOL_TURNS;
+                    continue;
+                }
+                return Err(holmes_runtime::RuntimeError::Sandbox(
+                    attempt_err.unwrap_or_else(|| {
+                        format!("white-box blind judge turn {turn} failed")
+                    }),
+                ));
+            }
+        };
 
         if let Some(tracker) = usage {
             crate::trace::record_and_emit_usage(broker, tracker, &resp.usage);
@@ -893,6 +941,7 @@ async fn run_whitebox_blind_judge_loop(
                 content: "Output ONLY the single JSON verdict object (`verdict`, `reason`, `repair_hint`, `max_severity`, `conditional`) or call a read-only tool."
                     .into(),
             });
+            turn += 1;
             continue;
         }
 
@@ -915,6 +964,8 @@ async fn run_whitebox_blind_judge_loop(
                 is_error,
             });
         }
+        completed_tool_turns += 1;
+        turn += 1;
     }
 
     parse_blind_judge_json(&last_text).ok_or_else(|| {

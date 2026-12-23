@@ -1136,11 +1136,13 @@ impl ToolExecutor {
                             }
                         }
 
+                        let mut cur_state = cur_state.clone();
+                        let mut all_valid_hashes = all_valid_hashes;
                         let summary_text = top_summary
                             .clone()
                             .filter(|s| !s.trim().is_empty())
                             .unwrap_or_else(|| format!("Settled {intent_id} ({eff_disp})"));
-                        let capped_hashes: BTreeSet<String> = all_valid_hashes
+                        let mut capped_hashes: BTreeSet<String> = all_valid_hashes
                             .iter()
                             .filter(|h| cur_state.artifacts.contains_key(*h))
                             .take(holmes_kernel::MAX_ARTIFACT_REFS)
@@ -1150,6 +1152,27 @@ impl ToolExecutor {
                             cur_intent_init.kind,
                             IntentKind::Explore | IntentKind::ModuleMap
                         );
+                        let is_whitebox_repo_intent = cur_intent_init
+                            .target
+                            .as_deref()
+                            .is_some_and(|t| t.trim().starts_with("repo:"))
+                            || cur_state.is_pure_whitebox();
+                        if is_whitebox_repo_intent
+                            && capped_hashes.is_empty()
+                            && let Ok(Some(meta)) =
+                                self.broker.materialize_recent_repo_code_slice_artifact(
+                                    ctx.actor,
+                                    &ctx.actor_id,
+                                    cur_intent_init.target.as_deref(),
+                                    &format!("settlement-slice:{intent_id}"),
+                                )
+                        {
+                            all_valid_hashes.insert(meta.hash.clone());
+                            capped_hashes.insert(meta.hash);
+                            if let Ok(refreshed) = store.read_arc() {
+                                cur_state = refreshed;
+                            }
+                        }
                         let build_fallback_verdict =
                             |st: &CaseState, blocker_override: Option<OpaqueBlockerKind>| {
                                 if is_recon_intent && !capped_hashes.is_empty() {
@@ -1280,6 +1303,20 @@ impl ToolExecutor {
                                     })
                                     .cloned()
                                     .collect();
+                                if is_whitebox_repo_intent && on_wire_hashes.is_empty() {
+                                    if is_recon_intent {
+                                        holmes_kernel::SettlementVerdict::ReconMapped {
+                                            summary: clip_utf8_bytes(&summary_text, 500),
+                                            surface_artifact_hashes: capped_hashes.clone(),
+                                        }
+                                    } else {
+                                        holmes_kernel::SettlementVerdict::Opaque {
+                                            blocker: OpaqueBlockerKind::UnknownDialect,
+                                            pivot_plan: clip_utf8_bytes(&summary_text, 500),
+                                            raw_hashes: capped_hashes.clone(),
+                                        }
+                                    }
+                                } else {
                                 if eff_disp == "business_rule_verified"
                                     && on_wire_hashes.is_empty()
                                     && !ctx.in_settlement_phase
@@ -1479,6 +1516,7 @@ impl ToolExecutor {
                                             build_fallback_verdict(&cur_state, blk)
                                         }
                                     }
+                                }
                                 }
                             }
 

@@ -369,7 +369,7 @@ impl ToolExecutor {
             .as_ref()
             .map(|(primary, _, _)| sanitize_finding_target_input(primary))
             .unwrap_or(target_input);
-        let cur_state = store.read_arc().map_err(|e| e.to_string())?;
+        let mut cur_state = store.read_arc().map_err(|e| e.to_string())?;
         let mut raw_hashes = opt_str_set(&args, "artifact_hashes");
         let resolved_wpe_id: Option<String> = opt_str(&args, "from_wire_plan_execution_id")
             .map(|s| s.trim().to_string())
@@ -393,12 +393,13 @@ impl ToolExecutor {
             }
             None => None,
         };
-        let resolved_hashes = resolve_artifact_hashes(&cur_state, raw_hashes);
+        let mut resolved_hashes = resolve_artifact_hashes(&cur_state, raw_hashes);
         let finding_id = sanitize_slug_id(&req_str(&args, "id")?, "finding");
         let finding_title = clip_utf8_bytes(&req_str(&args, "title")?, 240);
         let explicit_append_to = opt_str(&args, "append_to_finding_id")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let raw_root_cause_key_hint = opt_str(&args, "root_cause_key");
 
         let active_setup_chain: Vec<String> = ctx
             .active_intent_id
@@ -423,7 +424,19 @@ impl ToolExecutor {
         let mut was_auto_synthesized = false;
         let derived_verification: Option<VerificationSpec> = match args.get("verification").cloned()
         {
-            Some(v) if !v.is_null() => {
+            Some(mut v) if !v.is_null() => {
+                if cur_state.has_repo_target()
+                    && raw_root_cause_key_hint
+                        .as_deref()
+                        .is_some_and(|k| k.trim().starts_with("repo://"))
+                    && let Some(obj) = v.as_object_mut()
+                    && !obj.contains_key("kind")
+                    && !obj.contains_key("url")
+                    && !obj.contains_key("steps")
+                    && !obj.contains_key("command")
+                {
+                    obj.insert("kind".into(), json!("static_code_proof"));
+                }
                 let explicit_res =
                     normalize_verification_spec_json(&self.broker, &cur_state, v, &target_raw)
                         .and_then(|spec| {
@@ -489,6 +502,40 @@ impl ToolExecutor {
             }
         };
         let has_replayable_spec = derived_verification.is_some();
+        // `v4.6.8`: Auto-materialize an immutable `application/vnd.holmes.code-slice+json` CAS
+        // artifact for `StaticCodeProof` whenever `artifact_hashes` is empty or lacks a registered
+        // target-measured artifact (e.g. after `has_ingested_external_intel = true` in Greybox Cases
+        // or when consolidating onto a primary via `append_to_finding_id`).
+        if let Some(VerificationSpec::StaticCodeProof {
+            ref repo_target_id,
+            ref file_path,
+            start_line,
+            end_line,
+            ref trace_spans,
+            ..
+        }) = derived_verification
+        {
+            let has_non_intel_registered = resolved_hashes
+                .iter()
+                .any(|h| cur_state.is_target_measured_artifact(h));
+            if !has_non_intel_registered
+                && let Ok(meta) = self.broker.materialize_repo_code_slice_artifact(
+                    ctx.actor,
+                    &ctx.actor_id,
+                    repo_target_id,
+                    file_path,
+                    start_line,
+                    end_line,
+                    trace_spans,
+                    &format!("code-slice:{finding_id}"),
+                )
+            {
+                resolved_hashes.insert(meta.hash);
+                if let Ok(refreshed) = store.read_arc() {
+                    cur_state = refreshed;
+                }
+            }
+        }
         let sensitivity_rationale = opt_str(&args, "sensitivity_rationale")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -682,7 +729,18 @@ impl ToolExecutor {
             .cloned()
             .collect();
 
-        if !candidate_comp_prims.is_empty() {
+        let is_static_or_repo_chain = matches!(
+            derived_verification,
+            Some(VerificationSpec::StaticCodeProof { .. })
+        ) || (!candidate_comp_prims.is_empty()
+            && candidate_comp_prims.iter().all(|pid| {
+                cur_state
+                    .primitives
+                    .get(pid)
+                    .is_some_and(|p| p.target.trim().starts_with("repo:"))
+            }));
+
+        if !candidate_comp_prims.is_empty() && !is_static_or_repo_chain {
             match holmes_kernel::check_primitive_composition_compatibility(
                 &candidate_comp_prims,
                 &cur_state.primitives,
@@ -727,6 +785,15 @@ impl ToolExecutor {
                             "Rejected by CompositionCompatibilityChecker (v4.6.2 CS2): {conflict}"
                         ));
                     }
+                }
+            }
+        } else if is_static_or_repo_chain {
+            for pid in &candidate_comp_prims {
+                if let Some(cc) = cur_state.capability_contracts.get(pid)
+                    && let Some(src_fid) = cc.attributes.get("source_finding_id")
+                    && src_fid != &finding_id
+                {
+                    chained_from_finding_ids.insert(src_fid.clone());
                 }
             }
         }

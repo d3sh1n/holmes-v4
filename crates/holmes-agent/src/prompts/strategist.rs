@@ -79,3 +79,11 @@ This Case has repository targets only (no live HTTP/Web origins).\n\
 - Partition work into focused 3-8 file slices using categories `wb_inventory` (auth/config/schema), `wb_dep_audit` (manifests & vendored libraries), `wb_slice_audit` (specific sink clusters), `wb_logic_audit` (state machine/race/authz entry points), `wb_verify_harness` (offline reproduction), and explicit `wb_cross_repo` only when a single flow spans two repos.\n\
 - Instruct each Worker to call `propose_finding` incrementally as soon as a real defect is confirmed rather than deferring all submissions to the end.\n\
 - Use `WHITEBOX_COVERAGE` (uninspected entry points, sink files, dependencies, and already-read core files) instead of HTTP endpoint counts when prioritizing follow-up intents.";
+
+/// Static addendum appended to Strategist when `CaseState::has_repo_target() && !is_pure_whitebox()` (`v4.6.8`).
+pub const STRATEGIST_GREYBOX_ADDENDUM: &str = "\
+[GREYBOX DUAL-PLANE SOURCE + LIVE AUDIT PLANNING]\n\
+This Case has BOTH local source repositories (`repo:<repo_id>`) AND live HTTP/Web targets.\n\
+- Schedule BOTH `repo:<repo_id>[/rel_path]` source-audit slices AND live `http(s)://` dynamic verification intents; never let live QA stalls starve repository audits.\n\
+- Partition source-audit slices strictly to <= 4 controllers/views per `repo:*` intent (never pack 5+ controllers into one intent), prioritizing uninspected controllers, high-risk sinks (`sql`, `file_upload`, `xss_dom`, `ssrf`, `path_traversal`, `command`, `deserialization`), and sibling guard anomalies from `WHITEBOX_COVERAGE` and `code_graph_query`.\n\
+- Do not mark whitebox goals `completed` until matching sink files and >= 90% of relevant controllers are inspected, and instruct Workers to file code-confirmed bugs immediately via `static_code_proof` (or live `http_replay`/`http_sequence` when staging permits).";

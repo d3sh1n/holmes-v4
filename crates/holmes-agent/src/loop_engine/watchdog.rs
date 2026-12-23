@@ -1,5 +1,5 @@
 //! Four-budget monotonic streaming watchdog (`S3.1`: queue-wait `<= 600s`, backoff-sleep
-//! `<= 120s`, permit-held active execution wall `<= 300s`, and dual-stage `180s` TTFT -> `75s`
+//! `<= 120s`, permit-held active execution wall `<= 300s`, and dual-stage `180s` TTFT -> `120s`
 //! inter-chunk idle) plus VIP priority lane guards (`#101` Slice 2).
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -13,7 +13,7 @@ use crate::provider::{
 };
 use crate::trace::AbortedStreamStats;
 
-pub const IDLE_CHUNK_TIMEOUT_SECS: u64 = 75;
+pub const IDLE_CHUNK_TIMEOUT_SECS: u64 = 120;
 pub const DEFAULT_PRE_FIRST_DELTA_TTFT_SECS: u64 = 180;
 pub const QUEUE_WAIT_TOTAL_CAP_SECS: u64 = 600;
 pub const BACKOFF_SLEEP_TOTAL_CAP_SECS: u64 = 120;

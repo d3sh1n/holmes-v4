@@ -528,6 +528,8 @@ export interface WhiteboxRepoCoverage {
   inspected_files: number;
   entry_points_total: number;
   entry_points_inspected: number;
+  controllers_total?: number;
+  controllers_inspected?: number;
   high_risk_sinks_total: number;
   high_risk_sinks_inspected: number;
   sinks_by_class?: Record<string, [number, number]>;
@@ -535,6 +537,7 @@ export interface WhiteboxRepoCoverage {
   dependencies_inspected: number;
   shared_core_files_read?: string[];
   uninspected_entrypoints_sample?: string[];
+  uninspected_controllers_sample?: string[];
   uninspected_sinks_sample?: string[];
 }
 
@@ -555,6 +558,8 @@ export interface WhiteboxCaseCoverage {
   inspected_files: number;
   entry_points_total: number;
   entry_points_inspected: number;
+  controllers_total?: number;
+  controllers_inspected?: number;
   high_risk_sinks_total: number;
   high_risk_sinks_inspected: number;
   dependencies_total: number;

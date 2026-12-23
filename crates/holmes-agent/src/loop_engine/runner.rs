@@ -466,7 +466,7 @@ impl TurnRunner {
                 user_delta_cb: None,
                 trace: settle_trace,
             };
-            let (s_stop, s_turns, _) = Self::run_phase(
+            let (mut s_stop, mut s_turns, _) = Self::run_phase(
                 &cfg,
                 settle_params,
                 &frozen_tools,
@@ -475,6 +475,66 @@ impl TurnRunner {
                 hooks,
             )
             .await;
+            // `v4.6.8`: Retry Settlement phase once on transient transport/timeout/5xx error
+            // so a single SSE hiccup at turn 16 never discards a completed audit into Exhausted.
+            let lease_lost_after = cfg
+                .lease_lost
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::SeqCst));
+            if let PhaseStopReason::LlmError(ref err_s) = s_stop
+                && !*cancel_rx.borrow()
+                && !lease_lost_after
+                && {
+                    let lc = err_s.to_ascii_lowercase();
+                    lc.contains("timeout")
+                        || lc.contains("idle")
+                        || lc.contains("http")
+                        || lc.contains("stream")
+                        || lc.contains("connection")
+                        || lc.contains("reset")
+                        || lc.contains("decode")
+                        || lc.contains("eof")
+                        || lc.contains("502")
+                        || lc.contains("503")
+                        || lc.contains("504")
+                        || lc.contains("429")
+                }
+            {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    _ = cancel_rx.changed() => {}
+                }
+                if !*cancel_rx.borrow() {
+                    let retry_trace = match settle_spec.trace_phase_label {
+                        Some(lbl) => cfg.trace.clone().with_phase(lbl),
+                        None => cfg.trace.clone(),
+                    };
+                    let retry_params = InternalPhaseParams {
+                        phase: LoopPhase::Settlement,
+                        initial_turn_budget: 1,
+                        token_budget: None,
+                        temperature: settle_spec.temperature,
+                        token_policy: settle_spec.token_policy.clone(),
+                        rate_limit_retry: None,
+                        idle_timeout: settle_spec.idle_timeout,
+                        max_wall: settle_spec.max_wall,
+                        enable_sliding_compaction: false,
+                        user_delta_cb: None,
+                        trace: retry_trace,
+                    };
+                    let (r_stop, r_turns, _) = Self::run_phase(
+                        &cfg,
+                        retry_params,
+                        &frozen_tools,
+                        messages,
+                        cancel_rx,
+                        hooks,
+                    )
+                    .await;
+                    s_stop = r_stop;
+                    s_turns = s_turns.saturating_add(r_turns);
+                }
+            }
             settlement_stop = Some(s_stop);
             settlement_turns_completed = s_turns;
         }

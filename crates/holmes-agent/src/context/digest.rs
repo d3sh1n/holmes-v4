@@ -821,7 +821,51 @@ pub fn build_strategist_compact_digest(
             digest["recent_cognition_notes"] = json!(recent_cognition_notes);
         }
 
-        let settled_surface_idx = build_strategist_settled_surface_index(state);
+        let mut settled_surface_idx = build_strategist_settled_surface_index(state);
+        // Large-case context diet (`v4.6.9`): when historical settled intents exceed 60, keep
+        // the digest concise (top 16 surface groups) plus an origin-level rollup to prevent 135s
+        // Strategist timeouts on massive 60k-event Cases.
+        let total_settled_intents = state
+            .intents
+            .values()
+            .filter(|i| {
+                matches!(
+                    i.status,
+                    IntentStatus::Completed
+                        | IntentStatus::Exhausted
+                        | IntentStatus::Merged
+                        | IntentStatus::Pruned
+                )
+            })
+            .count();
+        if total_settled_intents > 60 {
+            settled_surface_idx.truncate(16);
+            let mut by_orig: std::collections::BTreeMap<String, usize> =
+                std::collections::BTreeMap::new();
+            for it in state.intents.values() {
+                if matches!(
+                    it.status,
+                    IntentStatus::Completed
+                        | IntentStatus::Exhausted
+                        | IntentStatus::Merged
+                        | IntentStatus::Pruned
+                ) {
+                    let orig = it
+                        .target
+                        .as_deref()
+                        .and_then(|t| {
+                            holmes_kernel::normalize_web_origin_url(t).or_else(|| {
+                                holmes_kernel::extract_target_web_origins(t)
+                                    .into_iter()
+                                    .next()
+                            })
+                        })
+                        .unwrap_or_else(|| "other".to_string());
+                    *by_orig.entry(orig).or_insert(0) += 1;
+                }
+            }
+            digest["settled_intents_by_origin"] = json!(by_orig);
+        }
         if !settled_surface_idx.is_empty() {
             digest["settled_surface_index"] = json!(settled_surface_idx);
         }
@@ -868,10 +912,12 @@ pub fn build_strategist_risk_briefing(state: &CaseState) -> String {
         .values()
         .filter(|d| !d.resolved)
         .collect();
+    let saturated_origins = detect_diminishing_returns_origins(state);
     if state.risk_coverage.is_empty()
         && follow_ups.is_empty()
         && unexamined.is_empty()
         && open_deferrals.is_empty()
+        && saturated_origins.is_empty()
     {
         return String::new();
     }
@@ -935,14 +981,92 @@ pub fn build_strategist_risk_briefing(state: &CaseState) -> String {
             ));
         }
     }
+    if !saturated_origins.is_empty() {
+        lines.push(
+            "[DIMINISHING-RETURNS ORIGIN SATURATION] Stop grinding repetitive Low/Info error-page or redirect probes on these saturated origins; escalate MFA/second-account blockers via `upsert_operator_action` and pivot Worker slots to unsampled in-scope origins:".into(),
+        );
+        for (orig, settled_cnt, low_cnt, inst_cnt) in saturated_origins.iter().take(6) {
+            lines.push(format!(
+                "- `{orig}` (settled_intents={settled_cnt}, low_or_info_findings={low_cnt}, instances={inst_cnt}, high_or_critical=0, never_requested=0)"
+            ));
+        }
+    }
     let mut out = String::new();
     for line in lines {
         let sep = if out.is_empty() { "" } else { "\n" };
-        if out.len() + sep.len() + line.len() > 1_500 {
+        if out.len() + sep.len() + line.len() > 1_900 {
             break;
         }
         out.push_str(sep);
         out.push_str(&line);
+    }
+    out
+}
+
+/// Detect concrete Web Origins exhibiting severe diminishing returns (`v4.6.9`):
+/// `>= 8` settled (`Completed` + `Exhausted`) intents, `0` High/Critical findings,
+/// `>= 2` Low/Info findings (or `>= 5` total instances), and `0` `never_requested` endpoints.
+pub(crate) fn detect_diminishing_returns_origins(
+    state: &CaseState,
+) -> Vec<(String, usize, usize, usize)> {
+    let mut settled_by_orig: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    for it in state.intents.values() {
+        if !matches!(it.status, IntentStatus::Completed | IntentStatus::Exhausted) {
+            continue;
+        }
+        if let Some(orig) = it.target.as_deref().and_then(|t| {
+            holmes_kernel::normalize_web_origin_url(t)
+                .or_else(|| holmes_kernel::extract_target_web_origins(t).into_iter().next())
+        }) {
+            *settled_by_orig.entry(orig).or_insert(0) += 1;
+        }
+    }
+    let mut out = Vec::new();
+    for (orig, settled_cnt) in settled_by_orig {
+        if settled_cnt < 8 {
+            continue;
+        }
+        let mut high_crit = 0usize;
+        let mut low_info = 0usize;
+        let mut inst_total = 0usize;
+        for f in state.findings.values() {
+            if f.status == FindingStatus::Rejected {
+                continue;
+            }
+            if holmes_kernel::extract_single_finding_origin(f).as_deref() != Some(orig.as_str()) {
+                continue;
+            }
+            inst_total += f.instances.len();
+            match f.severity_candidate {
+                holmes_kernel::SeverityCandidate::High
+                | holmes_kernel::SeverityCandidate::Critical => high_crit += 1,
+                holmes_kernel::SeverityCandidate::Low
+                | holmes_kernel::SeverityCandidate::Info => low_info += 1,
+                holmes_kernel::SeverityCandidate::Medium => {}
+            }
+        }
+        if high_crit > 0 || (low_info < 2 && inst_total < 5) {
+            continue;
+        }
+        let never_req = state
+            .endpoints
+            .values()
+            .filter(|n| {
+                n.origins.iter().any(|o| {
+                    holmes_kernel::normalize_web_origin_url(o)
+                        .unwrap_or_else(|| o.trim_end_matches('/').to_string())
+                        .eq_ignore_ascii_case(&orig)
+                }) && !n.methods.values().any(|mc| {
+                    mc.vectors
+                        .values()
+                        .any(|v| v.roles.values().any(|obs| obs.on_wire))
+                })
+            })
+            .count();
+        if never_req == 0 {
+            out.push((orig, settled_cnt, low_info, inst_total));
+        }
     }
     out
 }

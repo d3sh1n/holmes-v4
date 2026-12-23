@@ -336,6 +336,26 @@ impl RuntimeBroker {
             {
                 map.insert("harness".into(), h.clone());
             }
+            // `v4.6.8`: Pre-inline same-file `__construct` (up to 35 lines) for PHP classes so
+            // Blind Judge sees middleware/RBAC declarations without burning an extra `fs_read` turn.
+            if let VerificationSpec::StaticCodeProof {
+                repo_target_id,
+                file_path,
+                start_line,
+                end_line,
+                ..
+            } = target_spec
+                && file_path.to_ascii_lowercase().ends_with(".php")
+                && let Some(ctor_snippet) = self.extract_same_file_php_constructor_slice(
+                    repo_target_id,
+                    file_path,
+                    *start_line,
+                    *end_line,
+                )
+                && let Some(map) = obj.as_object_mut()
+            {
+                map.insert("enclosing_constructor".into(), ctor_snippet);
+            }
             obj
         });
 
@@ -378,6 +398,87 @@ impl RuntimeBroker {
             origin_auth_transport,
             static_code_audit,
         }
+    }
+
+    /// `v4.6.8`: Extract a bounded (`<= 35` lines), sanitized same-file PHP `__construct` block
+    /// when `primary_span` does not already cover the constructor, saving Blind Judge a round-trip.
+    fn extract_same_file_php_constructor_slice(
+        &self,
+        repo_target_id: &str,
+        file_path: &str,
+        primary_start: u32,
+        primary_end: u32,
+    ) -> Option<serde_json::Value> {
+        let state = self.store.read_arc().ok()?;
+        let clean_rid = repo_target_id.trim().trim_start_matches("repo:");
+        let repo_key = format!("repo:{clean_rid}");
+        let holmes_kernel::TargetSpec::RepoPath { path, .. } = state.targets.get(&repo_key)? else {
+            return None;
+        };
+        let canon_root = std::fs::canonicalize(path).ok()?;
+        let norm_rel = file_path
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .trim_start_matches('/')
+            .to_string();
+        if norm_rel.is_empty() || norm_rel.contains("..") {
+            return None;
+        }
+        let full = canon_root.join(&norm_rel);
+        let meta = std::fs::symlink_metadata(&full).ok()?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return None;
+        }
+        let canon_file = std::fs::canonicalize(&full).ok()?;
+        if !canon_file.starts_with(&canon_root) {
+            return None;
+        }
+        let mut f = crate::sandbox::open_nofollow_read(&canon_file).ok()?;
+        let mut buf = Vec::new();
+        use std::io::Read as _;
+        f.by_ref().take(256 * 1024).read_to_end(&mut buf).ok()?;
+        let text = String::from_utf8_lossy(&buf);
+        let lines: Vec<&str> = text.lines().collect();
+        let ctor_idx = lines.iter().position(|l| {
+            let lc = l.to_ascii_lowercase();
+            lc.contains("function __construct") && !l.trim_start().starts_with("//")
+        })?;
+        let ctor_start_1 = (ctor_idx as u32) + 1;
+        if ctor_start_1 >= primary_start && ctor_start_1 <= primary_end {
+            return None;
+        }
+        let mut depth: i32 = 0;
+        let mut saw_open = false;
+        let mut end_idx = ctor_idx;
+        for (off, line) in lines.iter().enumerate().skip(ctor_idx).take(35) {
+            end_idx = off;
+            for ch in line.chars() {
+                if ch == '{' {
+                    depth += 1;
+                    saw_open = true;
+                } else if ch == '}' {
+                    depth -= 1;
+                }
+            }
+            if saw_open && depth <= 0 {
+                break;
+            }
+        }
+        let mut excerpt = String::new();
+        for idx in ctor_idx..=end_idx {
+            excerpt.push_str(&format!("{}: {}\n", idx + 1, lines[idx]));
+        }
+        let sanitized = clip_str_utf8(
+            &crate::code_graph::sanitize_untrusted_repo_slice(&excerpt),
+            3_072,
+        );
+        Some(serde_json::json!({
+            "file_path": norm_rel,
+            "start_line": ctor_start_1,
+            "end_line": (end_idx as u32) + 1,
+            "excerpt": sanitized,
+        }))
     }
 
     pub(crate) fn compute_origin_auth_transport_audit(

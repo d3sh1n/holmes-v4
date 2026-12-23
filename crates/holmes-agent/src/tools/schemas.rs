@@ -802,10 +802,18 @@ impl ToolExecutor {
                         "header_name": { "type": "string", "description": "Primary auth header name (e.g. 'Cookie' or 'Authorization')" },
                         "header_value": { "type": "string", "description": "Primary auth header value (e.g. 'SESSION=...' or 'Bearer eyJ...')" },
                         "headers": { "type": "object", "description": "Optional additional headers required alongside the session" },
+                        "query_params": { "type": "object", "description": "Optional URL query-parameter credential carrier (e.g. {\"token\": \"...\"}), injected automatically into authorized URLs without dummy headers" },
+                        "curl_command": { "type": "string", "description": "Optional raw `curl` command (e.g. Copy-as-cURL) to parse URL, Cookie/Authorization headers, and origin automatically while guarding against third-party telemetry beacons" },
+                        "cookie_domains": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional RFC 6265 parent SSO cookie domains (e.g. ['.enterprise.test']) allowing in-scope sibling subdomains"
+                        },
+                        "credential_kind": { "type": "string", "enum": ["http_session", "loot"], "description": "Optional credential plane: 'http_session' (default web session in auth_profiles.json) or 'loot' (non-HTTP DB/MQTT/cloud secrets stored in workspace/loot_credentials.json)" },
                         "allowed_origins": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "Origin-Pinning allowlist of Web Origins permitted to receive this profile"
+                            "description": "Origin-Pinning allowlist of Web Origins (or wildcard origins like 'https://*.enterprise.test') permitted to receive this profile"
                         },
                         "origin": { "type": "string", "description": "Single Web Origin alias when `allowed_origins` is omitted" },
                         "username": { "type": "string", "description": "Optional login username/account/email" },
@@ -1394,7 +1402,10 @@ impl ToolExecutor {
         // `WS4.1` & `WS4.2`: On-demand whitebox `code_graph_query` and binary `manage_fuzz_campaign`
         // sidecar operators — mounted STRICTLY when `RepoPath` / `BinaryFile` targets exist in Scope,
         // preserving 0-byte schema overhead and exact KV-cache prefix invariance on blackbox Web Cases!
-        if matches!(role, ActorRole::Lead | ActorRole::Worker) {
+        if matches!(
+            role,
+            ActorRole::Lead | ActorRole::Worker | ActorRole::Strategist
+        ) {
             let has_repo_target = state
                 .targets
                 .values()
@@ -1406,7 +1417,10 @@ impl ToolExecutor {
             if has_repo_target {
                 defs.push(code_graph_query_tool_def());
             }
-            if has_binary_target && allow_exec {
+            if has_binary_target
+                && allow_exec
+                && matches!(role, ActorRole::Lead | ActorRole::Worker)
+            {
                 defs.push(manage_fuzz_campaign_tool_def());
             }
         }
@@ -1667,12 +1681,73 @@ pub(super) fn upsert_operator_action_tool_def() -> ToolDefinition {
                 },
                 "kind": {
                     "type": "object",
-                    "description": "Tagged enum `{kind: 'credential_delivery'|'data_or_env_prep'|'explicit_grant'|'scope_expansion'|'manual_challenge'|'context_or_file_delivery', ...}`",
+                    "description": "Tagged enum by `kind`. Required fields per variant: `credential_delivery` => {kind, role_name, target_origin, login_url?, required_privilege?, header_hint?, browser_slot_hint?}; `data_or_env_prep` => {kind, target_origin, expected_object_kind, fixture_keys?, owner_role?}; `explicit_grant` => {kind, grant_key, capability_name, target_scope_hint, cost_or_risk_note, cleanup_plan?, max_uses?}; `scope_expansion` => {kind, proposed_targets, justification, allow_greybox_online_upgrade?}; `manual_challenge` => {kind, target_origin, challenge_url?, browser_slot_hint?}; `context_or_file_delivery` => {kind, target, question_or_file_spec, target_workspace_path?}.",
+                    "properties": {
+                        "kind": {
+                            "type": "string",
+                            "enum": [
+                                "credential_delivery",
+                                "data_or_env_prep",
+                                "explicit_grant",
+                                "scope_expansion",
+                                "manual_challenge",
+                                "context_or_file_delivery"
+                            ]
+                        },
+                        "role_name": { "type": "string", "description": "Required for `credential_delivery` (e.g. 'user_a', 'user_b', 'admin')" },
+                        "target_origin": { "type": "string", "description": "Required for `credential_delivery`, `data_or_env_prep`, and `manual_challenge` (e.g. 'https://app.example.test')" },
+                        "login_url": { "type": "string" },
+                        "required_privilege": { "type": "string" },
+                        "header_hint": { "type": "string" },
+                        "browser_slot_hint": { "type": "string" },
+                        "expected_object_kind": { "type": "string", "description": "Required for `data_or_env_prep`" },
+                        "fixture_keys": { "type": "array", "items": { "type": "string" } },
+                        "owner_role": { "type": "string" },
+                        "grant_key": { "type": "string", "description": "Required for `explicit_grant`" },
+                        "capability_name": { "type": "string", "description": "Required for `explicit_grant`" },
+                        "target_scope_hint": { "type": "string", "description": "Required for `explicit_grant`" },
+                        "cost_or_risk_note": { "type": "string", "description": "Required for `explicit_grant`" },
+                        "cleanup_plan": { "type": "string" },
+                        "max_uses": { "type": "integer", "minimum": 1 },
+                        "proposed_targets": { "type": "array", "items": { "type": "object" }, "description": "Required for `scope_expansion` (1..=16 TargetSpec objects)" },
+                        "justification": { "type": "string", "description": "Required for `scope_expansion`" },
+                        "allow_greybox_online_upgrade": { "type": "boolean" },
+                        "challenge_url": { "type": "string" },
+                        "target": { "type": "string", "description": "Required for `context_or_file_delivery`" },
+                        "question_or_file_spec": { "type": "string", "description": "Required for `context_or_file_delivery`" },
+                        "target_workspace_path": { "type": "string" }
+                    },
                     "required": ["kind"]
                 },
                 "verify_spec": {
                     "type": "object",
-                    "description": "Optional tagged verification spec (`{mode: 'vault_role_active'|'http_probe'|'browser_slot_sync_and_check'|'scope_contains_targets'|'grant_immediate'|'context_accepted_immediate'|'agent_verify', ...}`); smart default synthesized from `kind` when omitted."
+                    "description": "Optional tagged verification spec by `mode` (smart default synthesized from `kind` when omitted). Required fields per mode: `vault_role_active` => {mode, role_name, target_origin, check_url?, expected_status_in?, must_not_contain?}; `http_probe` => {mode, method, url, auth_profile?, expected_status_in?, must_contain?, must_not_contain?}; `browser_slot_sync_and_check` => {mode, slot_name, role_name, target_origin, check_url?}; `scope_contains_targets` | `grant_immediate` | `context_accepted_immediate` => {mode}; `agent_verify` => {mode, instructions, max_turns?}.",
+                    "properties": {
+                        "mode": {
+                            "type": "string",
+                            "enum": [
+                                "http_probe",
+                                "vault_role_active",
+                                "browser_slot_sync_and_check",
+                                "scope_contains_targets",
+                                "grant_immediate",
+                                "context_accepted_immediate",
+                                "agent_verify"
+                            ]
+                        },
+                        "method": { "type": "string" },
+                        "url": { "type": "string" },
+                        "auth_profile": { "type": "string" },
+                        "expected_status_in": { "type": "array", "items": { "type": "integer" } },
+                        "must_contain": { "type": "string" },
+                        "must_not_contain": { "type": "string" },
+                        "role_name": { "type": "string" },
+                        "target_origin": { "type": "string" },
+                        "check_url": { "type": "string" },
+                        "slot_name": { "type": "string" },
+                        "instructions": { "type": "string" },
+                        "max_turns": { "type": "integer", "minimum": 1, "maximum": 4 }
+                    }
                 },
                 "blocked_intent_ids": { "type": "array", "items": { "type": "string" } },
                 "blocked_goal_ids": { "type": "array", "items": { "type": "string" } },
@@ -1718,7 +1793,7 @@ pub(super) fn code_graph_query_tool_def() -> ToolDefinition {
                 "entry_pattern": { "type": "string", "description": "Optional route/symbol substring filter for `source_to_sink_paths`" },
                 "sink_class": {
                     "type": "string",
-                    "enum": ["sql", "command", "deserialization", "path_traversal", "ssrf", "jwt_verify", "raw_eval"]
+                    "enum": ["sql", "command", "deserialization", "path_traversal", "ssrf", "jwt_verify", "raw_eval", "file_upload", "xss_dom"]
                 },
                 "router_or_module": { "type": "string", "description": "Optional file/route prefix filter for `sibling_guard_anomaly`" }
             },

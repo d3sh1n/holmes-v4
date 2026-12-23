@@ -1712,8 +1712,10 @@ impl BrowserSlot {
             .as_ref()
             .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
 
-        // Group in-scope cookies by concrete normalized Web Origin.
+        // Group in-scope cookies by concrete normalized Web Origin, honoring RFC 6265 parent-domain
+        // SSO cookies (leading `.` or `hostOnly == false`) across all matching in-scope subdomains.
         let mut cookies_by_origin: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut captured_cookie_domains: BTreeSet<String> = BTreeSet::new();
         let mut has_auth_signal = force_verified_session;
 
         for c in &cookies {
@@ -1731,32 +1733,39 @@ impl BrowserSlot {
             else {
                 continue;
             };
-            let raw_dom = c
-                .get("domain")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim_start_matches('.')
-                .to_ascii_lowercase();
+            let raw_dom_orig = c.get("domain").and_then(Value::as_str).unwrap_or("").trim();
+            let is_domain_cookie = raw_dom_orig.starts_with('.')
+                || c.get("hostOnly").and_then(Value::as_bool) == Some(false);
+            let raw_dom = raw_dom_orig.trim_start_matches('.').to_ascii_lowercase();
             let secure = c.get("secure").and_then(Value::as_bool).unwrap_or(false);
 
-            let resolved_origin = resolve_in_scope_origin_for_cookie_domain(
+            let resolved_origins = resolve_all_in_scope_origins_for_cookie_domain(
                 &state,
                 &raw_dom,
+                is_domain_cookie,
                 secure,
                 page_origin.as_deref(),
                 page_host.as_deref(),
             );
-            let Some(origin) = resolved_origin else {
+            if resolved_origins.is_empty() {
                 continue;
-            };
-
-            if is_auth_like_cookie(cname, cval, &page_url) {
+            }
+            let auth_like = is_auth_like_cookie(cname, cval, &page_url);
+            if auth_like {
                 has_auth_signal = true;
             }
+            if is_domain_cookie
+                && (auth_like || force_verified_session)
+                && let Some(norm_cd) = crate::vault::normalize_cookie_domain(&raw_dom)
+            {
+                captured_cookie_domains.insert(norm_cd);
+            }
             let pair = format!("{cname}={cval}");
-            let list = cookies_by_origin.entry(origin).or_default();
-            if !list.contains(&pair) {
-                list.push(pair);
+            for origin in resolved_origins {
+                let list = cookies_by_origin.entry(origin).or_default();
+                if !list.contains(&pair) {
+                    list.push(pair.clone());
+                }
             }
         }
 
@@ -1805,7 +1814,7 @@ impl BrowserSlot {
         }
 
         let pinned_role = self.active_auth_profile();
-        sync_browser_captures_to_case_vault(
+        sync_browser_captures_to_case_vault_with_domains(
             &self.store,
             &self.name,
             actor,
@@ -1817,6 +1826,7 @@ impl BrowserSlot {
             &bearer_by_origin,
             has_auth_signal,
             evidence_hashes,
+            &captured_cookie_domains,
         )
     }
 
@@ -2097,6 +2107,69 @@ fn is_cookie_domain_in_scope(state: &CaseState, clean_dom: &str) -> bool {
     false
 }
 
+fn resolve_all_in_scope_origins_for_cookie_domain(
+    state: &CaseState,
+    clean_dom: &str,
+    is_domain_cookie: bool,
+    secure: bool,
+    page_origin: Option<&str>,
+    page_host: Option<&str>,
+) -> Vec<String> {
+    if clean_dom.is_empty() {
+        return Vec::new();
+    }
+    if !is_domain_cookie {
+        return resolve_in_scope_origin_for_cookie_domain(
+            state,
+            clean_dom,
+            secure,
+            page_origin,
+            page_host,
+        )
+        .into_iter()
+        .collect();
+    }
+    let mut matched = Vec::new();
+    let suffix = format!(".{clean_dom}");
+    let mut push_if_match = |orig: &str| {
+        let Some(norm) = normalize_origin_entry(orig) else {
+            return;
+        };
+        if let Ok(parsed) = Url::parse(&norm)
+            && (!secure || parsed.scheme().eq_ignore_ascii_case("https"))
+            && let Some(h) = parsed.host_str()
+        {
+            let h_lc = h.to_ascii_lowercase();
+            if (h_lc == clean_dom || h_lc.ends_with(&suffix))
+                && state.is_network_in_scope(&h_lc, parsed.port_or_known_default())
+                && !matched.contains(&norm)
+            {
+                matched.push(norm);
+            }
+        }
+    };
+    if let (Some(orig), Some(_)) = (page_origin, page_host) {
+        push_if_match(orig);
+    }
+    for t in state.targets.values() {
+        if let holmes_kernel::TargetSpec::WebOrigin { origin, .. } = t {
+            push_if_match(origin);
+        }
+    }
+    if matched.is_empty()
+        && let Some(fallback) = resolve_in_scope_origin_for_cookie_domain(
+            state,
+            clean_dom,
+            secure,
+            page_origin,
+            page_host,
+        )
+    {
+        matched.push(fallback);
+    }
+    matched
+}
+
 fn resolve_in_scope_origin_for_cookie_domain(
     state: &CaseState,
     clean_dom: &str,
@@ -2334,14 +2407,17 @@ fn merge_cookie_header_strings(existing: Option<&str>, incoming: &str) -> String
 }
 
 fn is_default_worker_browser_slot(clean_slot: &str) -> bool {
-    !clean_slot.ends_with("-b")
-        && !clean_slot.ends_with("_b")
-        && (clean_slot == "worker"
-            || clean_slot.starts_with("worker_")
-            || clean_slot.starts_with("worker-"))
+    clean_slot == "worker"
+        || clean_slot.starts_with("worker_")
+        || clean_slot.starts_with("worker-")
 }
 
-/// Deterministic 3-layer browser-to-Vault synchronization (`D0` / `Wave 0 C2`):
+fn is_secondary_worker_browser_slot(clean_slot: &str) -> bool {
+    is_default_worker_browser_slot(clean_slot)
+        && (clean_slot.ends_with("-b") || clean_slot.ends_with("_b"))
+}
+
+/// Deterministic 3-layer browser-to-Vault synchronization (`D0` / `Wave 0 C2` / `v4.6.9`):
 /// 1. When `pinned_role` references an existing Case Vault profile, refreshes its credentials
 ///    in-place while preserving 100% of existing metadata (`id`, `role`, `role_tier`,
 ///    `tenant_hint`, `allowed_origins`, `notes`) — minting ZERO `browser_worker-*` clones and
@@ -2349,8 +2425,9 @@ fn is_default_worker_browser_slot(clean_slot: &str) -> bool {
 /// 2. When `pinned_role` is `None`, deduplicates against existing active profiles on
 ///    `primary_origin` by normalized auth material (`Authorization` / auth-significant cookies).
 /// 3. For genuinely new browser-captured sessions, unifies default `worker-*` slots into
-///    `browser_auto_<primary_origin_slug>` (`prim-browser-session-auto-<primary_origin_slug>`),
-///    while preserving explicit non-worker slot names (`browser_<slot>`).
+///    `browser_auto_<primary_origin_slug>` (and authenticated `-b` secondary slots into
+///    `browser_auto_b_<primary_origin_slug>`), skipping unauthenticated anonymous worker-slot
+///    cookie jars (`!has_auth_signal`) so pre-login tracking/CSRF tabs never pollute the Vault.
 #[allow(clippy::too_many_arguments)]
 pub fn sync_browser_captures_to_case_vault(
     store: &CaseStore,
@@ -2364,6 +2441,37 @@ pub fn sync_browser_captures_to_case_vault(
     bearer_by_origin: &BTreeMap<String, String>,
     has_auth_signal: bool,
     evidence_hashes: &BTreeSet<String>,
+) -> Result<Option<String>> {
+    sync_browser_captures_to_case_vault_with_domains(
+        store,
+        slot_name,
+        actor,
+        actor_id,
+        pinned_role,
+        page_url,
+        page_origin,
+        cookies_by_origin,
+        bearer_by_origin,
+        has_auth_signal,
+        evidence_hashes,
+        &BTreeSet::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sync_browser_captures_to_case_vault_with_domains(
+    store: &CaseStore,
+    slot_name: &str,
+    actor: ActorRole,
+    actor_id: &str,
+    pinned_role: Option<&str>,
+    page_url: &str,
+    page_origin: Option<&str>,
+    cookies_by_origin: &BTreeMap<String, Vec<String>>,
+    bearer_by_origin: &BTreeMap<String, String>,
+    has_auth_signal: bool,
+    evidence_hashes: &BTreeSet<String>,
+    captured_cookie_domains: &BTreeSet<String>,
 ) -> Result<Option<String>> {
     if cookies_by_origin.is_empty() && bearer_by_origin.is_empty() {
         return Ok(None);
@@ -2531,6 +2639,27 @@ pub fn sync_browser_captures_to_case_vault(
         if has_auth_signal {
             updated_obj.insert("verified".into(), json!(true));
         }
+        if !captured_cookie_domains.is_empty() {
+            let mut merged_domains: Vec<String> = updated_obj
+                .get("cookie_domains")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for cd in captured_cookie_domains {
+                if !merged_domains.contains(cd) {
+                    merged_domains.push(cd.clone());
+                }
+            }
+            updated_obj.insert(
+                "cookie_domains".into(),
+                Value::Array(merged_domains.into_iter().map(Value::String).collect()),
+            );
+        }
         let recomputed_ts = crate::vault_structure::describe_vault_entry_structure(&updated_obj);
         updated_obj.insert("token_structure".into(), Value::String(recomputed_ts));
 
@@ -2600,8 +2729,17 @@ pub fn sync_browser_captures_to_case_vault(
 
     // Layer 3: Genuinely new browser session -> deterministic origin-scoped naming for `worker-*` slots.
     let is_worker_slot = is_default_worker_browser_slot(&clean_slot);
+    let is_secondary_worker_slot = is_secondary_worker_browser_slot(&clean_slot);
+    // Never pollute `vault/auth_profiles.json` with unauthenticated anonymous cookies (`csrfToken` /
+    // tracking IDs) from ephemeral worker slots (including `-b` secondary slots) when no real auth
+    // signal was captured (`v4.6.9`).
+    if is_worker_slot && !has_auth_signal {
+        return Ok(None);
+    }
     let primary_origin_slug = origin_to_deterministic_slug(&primary_origin);
-    let primary_profile_id = if is_worker_slot {
+    let primary_profile_id = if is_secondary_worker_slot {
+        format!("browser_auto_b_{primary_origin_slug}")
+    } else if is_worker_slot {
         format!("browser_auto_{primary_origin_slug}")
     } else {
         format!("browser_{clean_slot}")
@@ -2616,6 +2754,12 @@ pub fn sync_browser_captures_to_case_vault(
         s
     };
 
+    let cookie_domains_vec: Vec<Value> = captured_cookie_domains
+        .iter()
+        .cloned()
+        .map(Value::String)
+        .collect();
+
     for orig in &origins_to_emit {
         let cookie_str = cookies_by_origin.get(orig).map(|v| v.join("; "));
         let bearer_raw = bearer_by_origin.get(orig).cloned();
@@ -2626,6 +2770,8 @@ pub fn sync_browser_captures_to_case_vault(
         let slug = origin_to_deterministic_slug(orig);
         let prof_id = if is_primary {
             primary_profile_id.clone()
+        } else if is_secondary_worker_slot {
+            format!("browser_auto_b_{slug}")
         } else if is_worker_slot {
             format!("browser_auto_{slug}")
         } else {
@@ -2647,7 +2793,7 @@ pub fn sync_browser_captures_to_case_vault(
             hdr_map.insert("Authorization".into(), json!(auth_val));
         }
 
-        vault_entries.push(json!({
+        let mut entry = json!({
             "id": prof_id,
             "role": prof_id,
             "allowed_origins": [orig],
@@ -2657,7 +2803,13 @@ pub fn sync_browser_captures_to_case_vault(
             "status": "active",
             "verified": has_auth_signal,
             "notes": format!("Synced from native CDP browser slot '{slot_name}'"),
-        }));
+        });
+        if !cookie_domains_vec.is_empty()
+            && let Some(m) = entry.as_object_mut()
+        {
+            m.insert("cookie_domains".into(), Value::Array(cookie_domains_vec.clone()));
+        }
+        vault_entries.push(entry);
     }
 
     if vault_entries.is_empty() {
@@ -2709,7 +2861,9 @@ pub fn sync_browser_captures_to_case_vault(
             // `prim-browser-session-auto-<primary_origin_slug>` primitive updates `auth_fp:<12hex>`
             // in place on cookie/JWT/CSRF rotation rather than minting `-fp-*` clones that would
             // falsely trigger `origin_has_multi_role_capability` on a single-account target.
-            let prim_id = if is_worker_slot {
+            let prim_id = if is_secondary_worker_slot {
+                format!("prim-browser-session-auto-b-{primary_origin_slug}")
+            } else if is_worker_slot {
                 format!("prim-browser-session-auto-{primary_origin_slug}")
             } else {
                 format!("prim-browser-session-{clean_slot}")

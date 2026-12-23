@@ -277,7 +277,12 @@ pub(super) fn normalize_verification_spec_json(
             || ((obj.contains_key("file_path")
                 || obj.contains_key("path")
                 || obj.contains_key("file"))
-                && has_repo_target) =>
+                && has_repo_target)
+            || (has_repo_target
+                && target_raw.trim().starts_with("repo:")
+                && !obj.contains_key("url")
+                && !obj.contains_key("steps")
+                && !obj.contains_key("command")) =>
         {
             "static_code_proof".to_string()
         }
@@ -548,7 +553,7 @@ pub(super) fn normalize_verification_spec_json(
             }
         }
         "static_code_proof" => {
-            normalize_static_code_proof_object(cur_state, obj, target_raw);
+            normalize_static_code_proof_object(broker, cur_state, obj, target_raw)?;
         }
         _ => {}
     }
@@ -560,11 +565,48 @@ pub(super) fn normalize_verification_spec_json(
     Ok(spec)
 }
 
+fn extract_leading_command_binary(cmd: &str) -> Option<String> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.split_whitespace();
+    while let Some(tok) = parts.next() {
+        let clean = tok.trim_matches(['"', '\'', '(', ';']);
+        if clean.is_empty() {
+            continue;
+        }
+        // Skip inline environment variable assignments like `FOO=bar python3 ...`
+        if clean.contains('=') && !clean.starts_with('/') && !clean.starts_with('.') {
+            continue;
+        }
+        // Skip `env` wrapper
+        if clean == "env" {
+            continue;
+        }
+        // If `cd <dir> && <cmd>`, advance past `&&`
+        if clean == "cd" {
+            for next in parts.by_ref() {
+                if next == "&&" || next.ends_with("&&") || next.ends_with(';') {
+                    break;
+                }
+            }
+            continue;
+        }
+        if clean == "&&" || clean == "||" || clean == ";" {
+            continue;
+        }
+        return Some(clean.to_string());
+    }
+    None
+}
+
 fn normalize_static_code_proof_object(
+    broker: &RuntimeBroker,
     cur_state: &holmes_kernel::CaseState,
     obj: &mut serde_json::Map<String, Value>,
     target_raw: &str,
-) {
+) -> std::result::Result<(), String> {
     let rename_if_missing = |map: &mut serde_json::Map<String, Value>, from: &str, to: &str| {
         if !map.contains_key(to)
             && let Some(val) = map.remove(from)
@@ -658,6 +700,39 @@ fn normalize_static_code_proof_object(
     {
         obj.insert("end_line".into(), sl);
     }
+    // `v4.6.8`: Clamp primary line span to `<= 120` lines so oversized ranges auto-fit contract limits.
+    if let (Some(sl), Some(el)) = (
+        obj.get("start_line").and_then(Value::as_u64),
+        obj.get("end_line").and_then(Value::as_u64),
+    ) && sl >= 1
+        && el > sl.saturating_add(119)
+    {
+        obj.insert("end_line".into(), json!(sl.saturating_add(119)));
+    }
+    // `v4.6.8`: Clip `preconditions` entries to `<= 160` UTF-8 bytes.
+    if let Some(Value::Array(preconds)) = obj.get_mut("preconditions") {
+        for item in preconds.iter_mut() {
+            if let Some(s) = item.as_str()
+                && s.len() > 160
+            {
+                *item = Value::String(crate::tools::clip_utf8_bytes(s, 160));
+            }
+        }
+    }
+    // `v4.6.8`: Pre-check `harness_command` leading host binary against available sandbox runtimes.
+    if let Some(hcmd) = obj
+        .get("harness_command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Some(bin) = extract_leading_command_binary(hcmd)
+        && broker.is_host_runtime_available(&bin) == Some(false)
+    {
+        return Err(format!(
+            "Rejected static_code_proof.harness_command: host binary '{bin}' is NOT available in this sandbox ({}). Rewrite `harness_command` using an installed runtime (e.g. `python3` or `node`) or omit `harness_command` for pure static verification.",
+            broker.render_host_runtimes_summary()
+        ));
+    }
     if let Some(Value::Array(spans)) = obj.get_mut("trace_spans") {
         for item in spans.iter_mut() {
             let Some(sm) = item.as_object_mut() else {
@@ -704,8 +779,17 @@ fn normalize_static_code_proof_object(
             {
                 sm.insert("end_line".into(), sl);
             }
+            if let (Some(sl), Some(el)) = (
+                sm.get("start_line").and_then(Value::as_u64),
+                sm.get("end_line").and_then(Value::as_u64),
+            ) && sl >= 1
+                && el > sl.saturating_add(119)
+            {
+                sm.insert("end_line".into(), json!(sl.saturating_add(119)));
+            }
         }
     }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -1294,6 +1378,34 @@ pub(super) fn validate_verification_target_binding(
                 )
             }))
         }
+        VerificationSpec::StaticCodeProof {
+            repo_target_id,
+            trace_spans,
+            ..
+        } => {
+            let repo_key = format!("repo:{}", repo_target_id.trim().trim_start_matches("repo:"));
+            if !state.targets.contains_key(&repo_key) {
+                return Err(format!(
+                    "static_code_proof repo_target_id '{repo_key}' is outside authorized Case Scope"
+                ));
+            }
+            for sp in trace_spans {
+                if let Some(ref sp_rid) = sp.repo_target_id {
+                    let sp_key = format!("repo:{}", sp_rid.trim().trim_start_matches("repo:"));
+                    if !state.targets.contains_key(&sp_key) {
+                        return Err(format!(
+                            "static_code_proof trace_span repo_target_id '{sp_key}' is outside authorized Case Scope"
+                        ));
+                    }
+                }
+            }
+            // `v4.6.8`: Greybox findings may set `target` to an in-scope `http(s)://` URL while
+            // proving root cause via an in-scope `StaticCodeProof`.
+            if target_raw.starts_with("http://") || target_raw.starts_with("https://") {
+                validate_verification_url_in_scope(state, target_raw)?;
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -1496,7 +1608,71 @@ pub(crate) fn validate_http_replay_truth_gate_precheck(
         return Ok(());
     };
 
-    // v4.2.3 P2.10: Non-GET/HEAD/OPTIONS negative control MUST use run-scoped random templates.
+fn is_readonly_rpc_negative_control(
+    url: &str,
+    neg_url: &str,
+    claim_kind: Option<holmes_kernel::FindingClaimKind>,
+) -> bool {
+    if claim_kind == Some(holmes_kernel::FindingClaimKind::Mutate) {
+        return false;
+    }
+    let raw = if !neg_url.trim().is_empty() {
+        neg_url
+    } else {
+        url
+    };
+    let path_lc = url::Url::parse(raw)
+        .map(|u| u.path().to_ascii_lowercase())
+        .unwrap_or_else(|_| raw.to_ascii_lowercase());
+    let segments: Vec<&str> = path_lc
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let has_mutating_verb = segments.iter().any(|seg| {
+        let words: Vec<&str> = seg
+            .split(['-', '_', '.'])
+            .filter(|w| !w.is_empty())
+            .collect();
+        [
+            "signup", "register", "create", "add", "insert", "update", "edit", "modify", "delete",
+            "remove", "drop", "reset", "upload", "import", "bind", "unbind", "approve", "reject",
+            "submit", "pay", "transfer", "send",
+        ]
+        .iter()
+        .any(|verb| {
+            *seg == *verb
+                || words.iter().any(|w| *w == *verb)
+                || seg.starts_with(verb)
+                || seg.ends_with(verb)
+        })
+    });
+    if has_mutating_verb {
+        return false;
+    }
+    if claim_kind == Some(holmes_kernel::FindingClaimKind::Read) {
+        return true;
+    }
+    let last_seg = segments.last().copied().unwrap_or("");
+    let last_words: Vec<&str> = last_seg
+        .split(['-', '_', '.'])
+        .filter(|w| !w.is_empty())
+        .collect();
+    [
+        "list", "query", "search", "get", "detail", "details", "info", "stat", "stats", "count",
+        "history", "view", "select", "page", "fetch", "lookup", "export", "profile", "status",
+    ]
+    .iter()
+    .any(|kw| {
+        last_seg == *kw
+            || last_words.iter().any(|w| *w == *kw)
+            || last_seg.starts_with(kw)
+            || last_seg.ends_with(kw)
+    })
+}
+
+    // v4.2.3 P2.10: Non-GET/HEAD/OPTIONS negative control MUST use run-scoped random templates
+    // (exempting verified read-only POST-RPC query endpoints such as `/webapi/*/list`, `v4.6.9`).
     if let Some(neg_u) = negative_control_url
         .as_deref()
         .map(str::trim)
@@ -1507,7 +1683,9 @@ pub(crate) fn validate_http_replay_truth_gate_precheck(
             .unwrap_or(method.as_str())
             .trim()
             .to_ascii_uppercase();
-        if !matches!(eff_neg_m.as_str(), "GET" | "HEAD" | "OPTIONS") {
+        if !matches!(eff_neg_m.as_str(), "GET" | "HEAD" | "OPTIONS")
+            && !is_readonly_rpc_negative_control(url, neg_u, claim_kind)
+        {
             let has_rand = neg_u.contains("{{random_slug}}")
                 || neg_u.contains("{{random_uuid}}")
                 || negative_control_body.as_deref().is_some_and(|b| {
@@ -1515,7 +1693,7 @@ pub(crate) fn validate_http_replay_truth_gate_precheck(
                 });
             if !has_rand {
                 return Err(format!(
-                    "Rejected by Truth Gate #2 (v4.2.3 P2.10): non-GET/HEAD/OPTIONS negative control (`{eff_neg_m}`) mutates state on replay and MUST include `{{{{random_slug}}}}` or `{{{{random_uuid}}}}` in `negative_control_url` or `negative_control_body` so repeated verification runs never fail on duplicate-key/409 collisions."
+                    "Rejected by Truth Gate #2 (v4.2.3 P2.10): non-GET/HEAD/OPTIONS negative control (`{eff_neg_m}`) mutates state on replay and MUST include `{{{{random_slug}}}}` or `{{{{random_uuid}}}}` in `negative_control_url` or `negative_control_body` so repeated verification runs never fail on duplicate-key/409 collisions (for read-only POST-RPC query endpoints, set `claim_kind=\"read\"`)."
                 ));
             }
         }

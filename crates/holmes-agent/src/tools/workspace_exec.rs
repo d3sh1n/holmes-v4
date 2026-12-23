@@ -406,6 +406,7 @@ impl ToolExecutor {
                         .and_then(Value::as_u64)
                         .map(|n| n as usize),
                     around_match: opt_str(&args, "around_match"),
+                    actor_id: Some(ctx.actor_id.clone()),
                 };
                 match self.broker.fs_read_with_options(&effective_path, read_opts) {
                     Ok(content) => {

@@ -19,6 +19,8 @@ pub use cognition::{
     detect_semantic_duplicate_intent, is_prohibited_captcha_solver_execution,
     is_prohibited_captcha_solver_text,
 };
+#[cfg(test)]
+pub(crate) use cognition::try_short_circuit_swarm_lead_probe;
 pub use policy_intel::{
     detect_targetless_emergency_pause_chat, enforce_hygiene_and_operator_bans_on_open_queue,
     sync_operator_ban_rules,
@@ -319,6 +321,7 @@ impl ToolExecutor {
                         | "curate_findings"
                         | "calibrate_origin_baseline"
                         | "record_risk_coverage"
+                        | "code_graph_query"
                 )
             }
             ActorRole::Strategist => matches!(
@@ -352,6 +355,7 @@ impl ToolExecutor {
                     | "close_operator_action"
                     | "search_mind_palace"
                     | "query_estate_graph"
+                    | "code_graph_query"
                     | "web_search"
                     | "web_fetch"
             ),
@@ -400,6 +404,8 @@ impl ToolExecutor {
                         | "upsert_operator_action"
                         | "search_mind_palace"
                         | "query_estate_graph"
+                        | "code_graph_query"
+                        | "manage_fuzz_campaign"
                         | "propose_finding"
                         | "web_search"
                         | "web_fetch"
@@ -415,6 +421,8 @@ impl ToolExecutor {
                     | "fs_read"
                     | "fs_list"
                     | "fs_search"
+                    | "code_graph_query"
+                    | "manage_fuzz_campaign"
                     | "run_crystallized_tool"
                     | "run_global_operator"
             ),

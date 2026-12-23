@@ -21,6 +21,8 @@ mod v4_6_2_backward_subgoals_and_composition;
 mod v4_6_3_bypass_broadcast_and_sovereignty;
 mod v4_6_4_whitebox_audit_pipeline;
 mod v4_6_7_operator_action_inbox;
+mod v4_6_8_greybox_whitebox_convergence;
+mod v4_6_9_architectural_convergence;
 mod v4_6_four_ceilings_convergence;
 mod wave3_cognitive_architecture;
 mod web_surface_browser;

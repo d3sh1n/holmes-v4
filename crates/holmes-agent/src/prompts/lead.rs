@@ -66,11 +66,9 @@ pub fn build_lead_system_prompt(
         prompt.push_str(channel);
         prompt.push('.');
     }
-    let is_pure_whitebox = broker
-        .store()
-        .read_arc()
-        .ok()
-        .is_some_and(|s| s.is_pure_whitebox());
+    let state_snap = broker.store().read_arc().ok();
+    let is_pure_whitebox = state_snap.as_ref().is_some_and(|s| s.is_pure_whitebox());
+    let has_repo_target = state_snap.as_ref().is_some_and(|s| s.has_repo_target());
     if is_pure_whitebox {
         prompt.push_str(
             "\n\n[PURE WHITE-BOX SOURCE AUDIT MODE]\n\
@@ -79,6 +77,14 @@ pub fn build_lead_system_prompt(
              - Keep intents offline: avoid live HTTP, CORS, or placeholder URL targets (`https://<host>`), and do not fall back to a different repository when a path belongs to a specific `repo_id`.\n\
              - Direct Workers to call `propose_finding` immediately using `verification.kind=\"static_code_proof\"` (with `trace_spans`, `preconditions`, and optional offline `harness_command` + `expect_harness_stdout_contains`) or offline `command_poc`, using `repo://<repo_id>[/rel_path]#<slug>` for shared root causes.\n\
              - Summarize findings by assurance tier (`DynamicReproduced`, `StaticVerified`, `StaticConditional`) and code-coverage metrics (inspected entry points, sink files, and dependencies).",
+        );
+    } else if has_repo_target {
+        prompt.push_str(
+            "\n\n[GREYBOX DUAL-PLANE SOURCE + LIVE AUDIT MODE]\n\
+             This Case contains BOTH local source repositories (`repo:<repo_id>`) AND live HTTP/Web origins.\n\
+             - Drive BOTH planes systematically: pair focused `repo:<repo_id>[/rel_path]` source-audit slices (3-4 controllers/views per intent) with targeted live `http(s)://` verification on matching endpoints.\n\
+             - Track `WHITEBOX_COVERAGE` (uninspected controllers, high-risk sink files by class, Vue/frontend views, and sibling controller guard anomalies) alongside the HTTP Endpoint Ledger so no repository is neglected when live QA lacks credentials or routes.\n\
+             - Direct Workers to file confirmed code-level defects immediately with `verification.kind=\"static_code_proof\"` (plus live `http_replay`/`http_sequence` when reproducible on staging), and keep `upsert_goal(status=\"completed\")` aligned with verified whitebox sink and controller coverage.",
         );
     }
     if let Some(extra) = appendix.filter(|s| !s.trim().is_empty()) {

@@ -220,6 +220,16 @@ impl RuntimeBroker {
         start_line: Option<usize>,
         end_line: Option<usize>,
     ) -> Result<String> {
+        self.fs_read_for_actor(None, path_spec, start_line, end_line)
+    }
+
+    pub fn fs_read_for_actor(
+        &self,
+        actor_id: Option<&str>,
+        path_spec: &str,
+        start_line: Option<usize>,
+        end_line: Option<usize>,
+    ) -> Result<String> {
         if !path_spec.starts_with("artifact:")
             && !path_spec.starts_with("artifacts/")
             && !path_spec.starts_with("repo:")
@@ -236,11 +246,7 @@ impl RuntimeBroker {
         let (path, repo_hit) = self.resolve_readable_path_with_repo(&state, path_spec)?;
         let file = open_nofollow_read(&path)?;
         let meta = file.metadata().ok();
-        if meta.as_ref().is_some_and(fs::Metadata::is_file)
-            && let Some((ref repo_id, ref rel_path)) = repo_hit
-        {
-            self.record_whitebox_repo_file_read(repo_id, rel_path);
-        }
+        let is_regular_file = meta.as_ref().is_some_and(fs::Metadata::is_file);
         let declared_len = meta.map(|m| m.len() as usize).unwrap_or(0);
         let mut bytes = Vec::with_capacity(declared_len.clamp(256, MAX_READ_BYTES + 1));
         file.take(MAX_READ_BYTES as u64 + 1)
@@ -250,6 +256,18 @@ impl RuntimeBroker {
         let slice = &bytes[..bytes.len().min(MAX_READ_BYTES)];
         let text = String::from_utf8_lossy(slice);
         if start_line.is_none() && end_line.is_none() {
+            let line_cnt = text.lines().count().max(1);
+            if is_regular_file && let Some((ref repo_id, ref rel_path)) = repo_hit {
+                self.record_whitebox_repo_file_read_window(
+                    actor_id,
+                    repo_id,
+                    rel_path,
+                    slice.len(),
+                    total_bytes,
+                    1,
+                    line_cnt,
+                );
+            }
             let mut out = text.into_owned();
             if was_truncated {
                 out.push_str(&format!(
@@ -260,14 +278,41 @@ impl RuntimeBroker {
         }
         let start = start_line.unwrap_or(1).max(1);
         let end = end_line.unwrap_or(usize::MAX);
+        let mut actual_start = usize::MAX;
+        let mut actual_end = 0usize;
+        let mut returned_bytes = 0usize;
         let mut out: Vec<String> = text
             .lines()
             .enumerate()
             .filter_map(|(i, line)| {
                 let ln = i + 1;
-                (ln >= start && ln <= end).then(|| format!("{ln}: {line}"))
+                if ln >= start && ln <= end {
+                    actual_start = actual_start.min(ln);
+                    actual_end = actual_end.max(ln);
+                    returned_bytes = returned_bytes.saturating_add(line.len() + 1);
+                    Some(format!("{ln}: {line}"))
+                } else {
+                    None
+                }
             })
             .collect();
+        if is_regular_file && let Some((ref repo_id, ref rel_path)) = repo_hit {
+            let s_ln = if actual_start == usize::MAX {
+                start
+            } else {
+                actual_start
+            };
+            let e_ln = if actual_end == 0 { s_ln } else { actual_end };
+            self.record_whitebox_repo_file_read_window(
+                actor_id,
+                repo_id,
+                rel_path,
+                returned_bytes,
+                total_bytes,
+                s_ln,
+                e_ln,
+            );
+        }
         if was_truncated {
             let loaded_lines = text.lines().count();
             if out.is_empty() || end >= loaded_lines {
@@ -284,6 +329,7 @@ impl RuntimeBroker {
     /// and automatic `<= 10,800`-char slicing when reading oversized single-line payloads so
     /// `TurnRunner` never burns turns on useless line-based pagination hints.
     pub fn fs_read_with_options(&self, path_spec: &str, opts: FsReadOptions) -> Result<String> {
+        let actor_id = opts.actor_id.as_deref();
         let has_window_opts = opts.byte_offset.is_some()
             || opts.max_chars.is_some()
             || opts
@@ -291,7 +337,8 @@ impl RuntimeBroker {
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty());
         if !has_window_opts && (opts.start_line.is_some() || opts.end_line.is_some()) {
-            let line_out = self.fs_read(path_spec, opts.start_line, opts.end_line)?;
+            let line_out =
+                self.fs_read_for_actor(actor_id, path_spec, opts.start_line, opts.end_line)?;
             if line_out.chars().count() <= DEFAULT_FS_READ_WINDOW_CHARS {
                 return Ok(line_out);
             }
@@ -321,26 +368,45 @@ impl RuntimeBroker {
         let (path, repo_hit) = self.resolve_readable_path_with_repo(&state, path_spec)?;
         let file = open_nofollow_read(&path)?;
         let meta = file.metadata().ok();
-        if meta.as_ref().is_some_and(fs::Metadata::is_file)
-            && let Some((ref repo_id, ref rel_path)) = repo_hit
-        {
-            self.record_whitebox_repo_file_read(repo_id, rel_path);
-        }
+        let is_regular_file = meta.as_ref().is_some_and(fs::Metadata::is_file);
         let declared_len = meta.map(|m| m.len() as usize).unwrap_or(0);
 
         if !has_window_opts && declared_len <= MAX_READ_BYTES {
             let mut bytes = Vec::with_capacity(declared_len.clamp(256, MAX_READ_BYTES + 1));
             file.take(MAX_READ_BYTES as u64 + 1)
                 .read_to_end(&mut bytes)?;
+            let total_bytes = declared_len.max(bytes.len());
             let slice = &bytes[..bytes.len().min(MAX_READ_BYTES)];
             let text = String::from_utf8_lossy(slice);
             let total_chars = text.chars().count();
-            let line_count = text.lines().count();
+            let line_count = text.lines().count().max(1);
             if total_chars <= DEFAULT_FS_READ_WINDOW_CHARS || line_count > 8 {
+                if is_regular_file && let Some((ref repo_id, ref rel_path)) = repo_hit {
+                    self.record_whitebox_repo_file_read_window(
+                        actor_id,
+                        repo_id,
+                        rel_path,
+                        slice.len(),
+                        total_bytes,
+                        1,
+                        line_count,
+                    );
+                }
                 return Ok(text.into_owned());
             }
             let clipped: String = text.chars().take(DEFAULT_FS_READ_WINDOW_CHARS).collect();
             let next_byte = clipped.len();
+            if is_regular_file && let Some((ref repo_id, ref rel_path)) = repo_hit {
+                self.record_whitebox_repo_file_read_window(
+                    actor_id,
+                    repo_id,
+                    rel_path,
+                    clipped.len(),
+                    total_bytes,
+                    1,
+                    clipped.lines().count().max(1),
+                );
+            }
             return Ok(format!(
                 "[WINDOW byte_offset=0..{next_byte} of {} bytes (minified/long-line auto-window)]\n{clipped}\n[NEXT WINDOW: call fs_read(path=\"{path_spec}\", byte_offset={next_byte}, max_chars=10000) or around_match=\"<keyword>\"]",
                 slice.len()
@@ -394,6 +460,19 @@ impl RuntimeBroker {
             let win_start = match_byte.saturating_sub(back_bytes);
             let win_str: String = full_text[win_start..].chars().take(max_chars).collect();
             let win_end = win_start + win_str.len();
+            if is_regular_file && let Some((ref repo_id, ref rel_path)) = repo_hit {
+                let s_ln = full_text[..win_start].bytes().filter(|&b| b == b'\n').count() + 1;
+                let e_ln = s_ln + win_str.bytes().filter(|&b| b == b'\n').count();
+                self.record_whitebox_repo_file_read_window(
+                    actor_id,
+                    repo_id,
+                    rel_path,
+                    win_str.len(),
+                    total_bytes,
+                    s_ln,
+                    e_ln,
+                );
+            }
             return Ok(format!(
                 "[MATCH \"{needle_raw}\" at byte {match_byte}; WINDOW byte_offset={win_start}..{win_end} of {total_bytes} bytes]\n{win_str}{}",
                 if win_end < full_text.len() {
@@ -409,6 +488,19 @@ impl RuntimeBroker {
 
         let win_str: String = full_text[start_byte..].chars().take(max_chars).collect();
         let end_byte = start_byte + win_str.len();
+        if is_regular_file && let Some((ref repo_id, ref rel_path)) = repo_hit {
+            let s_ln = full_text[..start_byte].bytes().filter(|&b| b == b'\n').count() + 1;
+            let e_ln = s_ln + win_str.bytes().filter(|&b| b == b'\n').count();
+            self.record_whitebox_repo_file_read_window(
+                actor_id,
+                repo_id,
+                rel_path,
+                win_str.len(),
+                total_bytes,
+                s_ln,
+                e_ln,
+            );
+        }
         let mut header = format!(
             "[WINDOW byte_offset={start_byte}..{end_byte} of {total_bytes} bytes{}]",
             if total_bytes > MAX_WINDOWED_READ_BYTES {

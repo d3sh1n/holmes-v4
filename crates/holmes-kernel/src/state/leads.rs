@@ -8,6 +8,65 @@ use crate::model::{
 };
 
 impl CaseState {
+    /// Returns `true` when `incoming` adds zero new information to `self.anomaly_leads`
+    /// (idempotent exact-ID or semantic-signature duplicate), allowing `CaseStore::record_anomaly_lead`
+    /// to avoid appending redundant `AnomalyLeadRecorded` events and inflating the ledger (`v4.6.9`).
+    pub fn anomaly_lead_is_redundant(&self, incoming: &AnomalyLead) -> bool {
+        let incoming_summary = incoming.summary.trim();
+        let incoming_surface = incoming.surface_key.trim();
+        let evidence_covered = |existing: &AnomalyLead| -> bool {
+            existing.evidence_artifact_hashes.len() >= crate::MAX_ARTIFACT_REFS
+                || incoming
+                    .evidence_artifact_hashes
+                    .is_subset(&existing.evidence_artifact_hashes)
+        };
+        if let Some(ex) = self.anomaly_leads.get(&incoming.id) {
+            let summary_unchanged =
+                incoming_summary.is_empty() || ex.summary.trim() == incoming_summary;
+            let intent_unchanged = incoming.spawned_intent_id.is_none()
+                || incoming.spawned_intent_id == ex.spawned_intent_id;
+            let setup_unchanged =
+                !ex.setup_chain.is_empty() || incoming.setup_chain.is_empty();
+            let status_unchanged =
+                ex.observed_status.is_some() || incoming.observed_status.is_none();
+            let risk_unchanged = ex.risk_area.is_some() || incoming.risk_area.is_none();
+            if ex.resolved == incoming.resolved
+                && summary_unchanged
+                && intent_unchanged
+                && setup_unchanged
+                && status_unchanged
+                && risk_unchanged
+                && evidence_covered(ex)
+            {
+                return true;
+            }
+        }
+        if incoming.spawned_intent_id.is_none() {
+            let incoming_dedup = incoming.dedup_key();
+            for ex in self.anomaly_leads.values() {
+                let semantic_match = ex.kind == incoming.kind
+                    && ex.surface_key.trim().eq_ignore_ascii_case(incoming_surface)
+                    && ex.risk_area == incoming.risk_area
+                    && ex.summary.trim() == incoming_summary
+                    && ex.resolved == incoming.resolved;
+                let dedup_key_match = !ex.resolved
+                    && !incoming.resolved
+                    && incoming_dedup.is_some()
+                    && ex.dedup_key() == incoming_dedup
+                    && (incoming_summary.is_empty() || ex.summary.trim() == incoming_summary);
+                if (semantic_match || dedup_key_match)
+                    && evidence_covered(ex)
+                    && (!ex.setup_chain.is_empty() || incoming.setup_chain.is_empty())
+                    && (ex.observed_status.is_some() || incoming.observed_status.is_none())
+                    && (ex.risk_area.is_some() || incoming.risk_area.is_none())
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Valve 2: Deduplicate `AnomalyLead` entries by `(response_skeleton_hash, root_cause_prefix)`.
     /// Returns `true` when inserted as a distinct lead, or `false` when coalesced into an existing lead.
     pub fn upsert_anomaly_lead(&mut self, mut incoming: AnomalyLead, revision: u64) -> bool {

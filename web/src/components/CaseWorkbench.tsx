@@ -1200,24 +1200,15 @@ export function CaseWorkbench({
     };
   }, [snap, tokenUsage, traceData]);
 
-  // `v4.6.4`: Pure white-box coverage state & span navigation (strictly above `if (!snap)`).
+  // `v4.6.4` / `v4.6.8`: White-box & Greybox repository coverage state & span navigation (strictly above `if (!snap)`).
   const [wbCoverage, setWbCoverage] = useState<WhiteboxCaseCoverage | null>(null);
-  const isPureWhitebox = useMemo(() => {
+  const hasRepoTargetForWb = useMemo(() => {
     const targets = Object.values(snap?.state.targets || {});
-    const hasRepo = targets.some((tgt) => tgt.kind === "repo_path");
-    const hasNet = targets.some((tgt) =>
-      tgt.kind === "organization" ||
-      tgt.kind === "domain_wildcard" ||
-      tgt.kind === "web_origin" ||
-      tgt.kind === "host_port" ||
-      tgt.kind === "cidr" ||
-      tgt.kind === "container_lab"
-    );
-    return hasRepo && !hasNet;
+    return targets.some((tgt) => tgt.kind === "repo_path");
   }, [snap?.state.targets]);
   const snapRevForWb = snap?.overview.revision ?? -1;
   useEffect(() => {
-    if (!isPureWhitebox || snapRevForWb < 0) {
+    if (!hasRepoTargetForWb || snapRevForWb < 0) {
       setWbCoverage(null);
       return;
     }
@@ -1236,7 +1227,7 @@ export function CaseWorkbench({
     return () => {
       cancelled = true;
     };
-  }, [caseId, isPureWhitebox, snapRevForWb]);
+  }, [caseId, hasRepoTargetForWb, snapRevForWb]);
   const openCodeSpanInWorkspace = useCallback(
     async (repoId: string, filePath: string) => {
       const reqCaseId = caseId;
@@ -5299,10 +5290,18 @@ export function CaseWorkbench({
                   )}
                 </div>
 
-                {isPureWhitebox && wbCoverage && (
+                {hasRepoTarget && wbCoverage && (
                   <div className="panel">
                     <h3>
-                      <span>{lang === "zh" ? "白盒代码覆盖进度" : "White-Box Code Coverage"}</span>
+                      <span>
+                        {lang === "zh"
+                          ? wbCoverage.is_pure_whitebox
+                            ? "白盒代码覆盖进度"
+                            : "灰盒仓库白盒覆盖进度"
+                          : wbCoverage.is_pure_whitebox
+                            ? "White-Box Code Coverage"
+                            : "Greybox Source Code Coverage"}
+                      </span>
                       <span className="row" style={{ gap: 6 }}>
                         <span className="badge mono b-green">
                           Dynamic {wbCoverage.total_verified_dynamic}
@@ -5325,6 +5324,10 @@ export function CaseWorkbench({
                                 100
                             )
                           : 0;
+                      const ctrlTotal = wbCoverage.controllers_total ?? 0;
+                      const ctrlInspected = wbCoverage.controllers_inspected ?? 0;
+                      const ctrlPct =
+                        ctrlTotal > 0 ? Math.round((ctrlInspected / ctrlTotal) * 100) : 0;
                       const sinkPct =
                         wbCoverage.high_risk_sinks_total > 0
                           ? Math.round(
@@ -5335,11 +5338,17 @@ export function CaseWorkbench({
                           : 0;
                       return (
                         <div className="col" style={{ gap: 8 }}>
-                          <div className="row" style={{ justifyContent: "space-between", fontSize: 12 }}>
+                          <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8, fontSize: 12 }}>
                             <span className="mono muted">
                               {lang === "zh" ? "入口文件" : "Entry points"}:{" "}
                               {wbCoverage.entry_points_inspected}/{wbCoverage.entry_points_total} ({epPct}%)
                             </span>
+                            {ctrlTotal > 0 && (
+                              <span className="mono muted">
+                                {lang === "zh" ? "控制器" : "Controllers"}:{" "}
+                                {ctrlInspected}/{ctrlTotal} ({ctrlPct}%)
+                              </span>
+                            )}
                             <span className="mono muted">
                               {lang === "zh" ? "高危 Sink" : "High-risk sinks"}:{" "}
                               {wbCoverage.high_risk_sinks_inspected}/{wbCoverage.high_risk_sinks_total} ({sinkPct}%)
@@ -5356,14 +5365,19 @@ export function CaseWorkbench({
                           <div className="endpoint-progress-track">
                             <div className="endpoint-progress-probed" style={{ width: `${epPct}%` }} />
                           </div>
-                          {wbCoverage.repos.length > 1 && (
+                          {wbCoverage.repos.length > 0 && (
                             <div className="col" style={{ gap: 4, fontSize: 11.5 }}>
                               {wbCoverage.repos.map((r) => (
-                                <div key={r.repo_id} className="row mono muted" style={{ gap: 10 }}>
+                                <div key={r.repo_id} className="row mono muted" style={{ gap: 10, flexWrap: "wrap" }}>
                                   <span>repo:{r.repo_id}</span>
                                   <span>
                                     entries {r.entry_points_inspected}/{r.entry_points_total}
                                   </span>
+                                  {(r.controllers_total ?? 0) > 0 && (
+                                    <span>
+                                      controllers {r.controllers_inspected ?? 0}/{r.controllers_total ?? 0}
+                                    </span>
+                                  )}
                                   <span>
                                     sinks {r.high_risk_sinks_inspected}/{r.high_risk_sinks_total}
                                   </span>

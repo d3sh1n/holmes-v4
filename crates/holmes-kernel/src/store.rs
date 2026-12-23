@@ -2000,6 +2000,11 @@ impl CaseStore {
         actor_id: impl Into<String>,
         lead: crate::cognition::AnomalyLead,
     ) -> Result<Arc<CaseState>> {
+        if let Ok(cur) = self.read_arc()
+            && cur.anomaly_lead_is_redundant(&lead)
+        {
+            return Ok(cur);
+        }
         self.append_latest(actor, actor_id, Event::AnomalyLeadRecorded { lead })
     }
 

@@ -349,7 +349,7 @@ pub(super) async fn refuse_proxy_request(
                 actor: ActorRole::Runtime,
                 actor_id: "egress-proxy".into(),
                 tool: tool.into(),
-                target: Some(target),
+                target: Some(target.clone()),
                 args_preview: pattern_key,
                 status: ExecutionStatus::Denied,
                 exit_code: None,
@@ -367,13 +367,65 @@ pub(super) async fn refuse_proxy_request(
         )
         .await;
     }
-    write_proxy_blocked_response(client_stream).await;
+    write_proxy_blocked_response_detailed(
+        client_stream,
+        Some(&target),
+        Some(denial_kind),
+        Some(error),
+    )
+    .await;
+}
+
+fn sanitize_proxy_header_token(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|&c| c.is_ascii_graphic() || c == ' ')
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn denial_kind_header_label(kind: DenialKind, error_hint: Option<&str>) -> &'static str {
+    let err_lc = error_hint.unwrap_or("").to_ascii_lowercase();
+    if err_lc.contains("private") || err_lc.contains("loopback") || err_lc.contains("non-public") {
+        return "private_or_loopback_ip";
+    }
+    match kind {
+        DenialKind::OutOfScope => "out_of_scope_host",
+        DenialKind::HardDenyRule | DenialKind::PendingChatHold => "operator_ban",
+        DenialKind::RiskGateDenied => "risk_gate_denied",
+        DenialKind::CaseNotRunnable => "case_not_runnable",
+    }
 }
 
 pub(super) async fn write_proxy_blocked_response(stream: &mut TcpStream) {
-    let body = "blocked by Holmes boundary policy";
+    write_proxy_blocked_response_detailed(stream, None, None, None).await;
+}
+
+pub(super) async fn write_proxy_blocked_response_detailed(
+    stream: &mut TcpStream,
+    target: Option<&str>,
+    denial_kind: Option<DenialKind>,
+    error_hint: Option<&str>,
+) {
+    let clean_target = target
+        .map(|t| sanitize_proxy_header_token(t, 160))
+        .filter(|s| !s.is_empty());
+    let kind_label = denial_kind
+        .map(|k| denial_kind_header_label(k, error_hint))
+        .unwrap_or("boundary_policy");
+    let body = match clean_target.as_deref() {
+        Some(t) => format!(
+            "blocked by Holmes boundary policy (kind={kind_label}, target={t}). Hint: if an in-scope endpoint redirected cross-origin to an out-of-scope host (e.g. SSO/CDN), disable auto-redirect (`follow_redirects=false`) to inspect the raw 302 Location."
+        ),
+        None => "blocked by Holmes boundary policy".to_string(),
+    };
+    let mut extra_headers = format!("X-Holmes-Denial-Kind: {kind_label}\r\n");
+    if let Some(ref t) = clean_target {
+        extra_headers.push_str(&format!("X-Holmes-Denied-Target: {t}\r\n"));
+    }
     let resp = format!(
-        "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nX-Holmes-Proxy-Blocked: 1\r\nX-Holmes-Proxy-Error: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nX-Holmes-Proxy-Blocked: 1\r\nX-Holmes-Proxy-Error: 1\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(resp.as_bytes()).await;

@@ -1481,13 +1481,13 @@ impl TurnHooks for WorkerTurnHooks<'_> {
         let is_whitebox_only =
             self.ctx.surface_profile == Some(holmes_kernel::SurfaceProfile::WhiteboxCode);
         let available_settle_tools = if is_whitebox_only {
-            "`propose_finding`, `record_primitive`, `record_dead_end`, `upsert_hypothesis`, `record_cognition_note`, `code_graph_query`, `fs_list`, `fs_search`, `fs_write`, `fs_read`, `complete_intent`"
+            "`propose_finding`, `record_primitive`, `record_dead_end`, `upsert_hypothesis`, `record_cognition_note`, `code_graph_query`, `fs_list`, `fs_search`, `fs_read`, `complete_intent`"
         } else if is_http_core_only {
-            "`propose_finding`, `record_anomaly_lead`, `record_primitive`, `save_auth_profile`, `upsert_product_model`, `upsert_invariant`, `calibrate_origin_baseline`, `search_traffic`, `fs_list`, `fs_search`, `fs_write`, `fs_read`, `complete_intent`"
+            "`propose_finding`, `record_anomaly_lead`, `record_primitive`, `save_auth_profile`, `upsert_product_model`, `upsert_invariant`, `calibrate_origin_baseline`, `search_traffic`, `fs_list`, `fs_search`, `fs_read`, `complete_intent`"
         } else if self.ablation.falsification_gate {
-            "`propose_finding`, `record_anomaly_lead`, `record_primitive`, `invalidate_primitive`, `discover_asset`, `record_dead_end`, `calibrate_origin_baseline`, `upsert_hypothesis`, `record_cognition_note`, `search_traffic`, `fs_list`, `fs_search`, `fs_write`, `fs_read`, `complete_intent`"
+            "`propose_finding`, `record_anomaly_lead`, `record_primitive`, `invalidate_primitive`, `discover_asset`, `record_dead_end`, `calibrate_origin_baseline`, `upsert_hypothesis`, `record_cognition_note`, `search_traffic`, `fs_list`, `fs_search`, `fs_read`, `complete_intent`"
         } else {
-            "`propose_finding`, `record_anomaly_lead`, `record_primitive`, `invalidate_primitive`, `discover_asset`, `record_dead_end`, `calibrate_origin_baseline`, `search_traffic`, `fs_list`, `fs_search`, `fs_write`, `fs_read`, `complete_intent`"
+            "`propose_finding`, `record_anomaly_lead`, `record_primitive`, `invalidate_primitive`, `discover_asset`, `record_dead_end`, `calibrate_origin_baseline`, `search_traffic`, `fs_list`, `fs_search`, `fs_read`, `complete_intent`"
         };
         let step2_tools_note = if is_http_core_only {
             "Call `record_anomaly_lead` for unresolved multi-step/encrypted/cross-module anomalies, or `record_primitive` / `upsert_product_model` / `upsert_invariant` for verified capabilities and contracts."
@@ -1573,6 +1573,11 @@ pub(crate) fn compute_worker_active_turn_budget(
 ) -> usize {
     let is_fast_oracle_verify =
         intent.kind == IntentKind::Verify && intent.id.starts_with("int-oracle-verify-");
+    let is_repo_whitebox_slice = intent
+        .target
+        .as_deref()
+        .is_some_and(|t| t.trim().starts_with("repo:"))
+        && matches!(intent.kind, IntentKind::ModuleMap | IntentKind::DeepDive);
     let base_turn_budget = if intent.fast_settlement_only {
         2
     } else if intent.id.starts_with("int-seed-recon-") {
@@ -1583,6 +1588,8 @@ pub(crate) fn compute_worker_active_turn_budget(
         } else {
             max_worker_turns_per_intent.clamp(1, 4)
         }
+    } else if is_repo_whitebox_slice {
+        max_worker_turns_per_intent.max(16)
     } else if intent.kind == IntentKind::ModuleMap {
         max_worker_turns_per_intent.clamp(1, 10)
     } else if intent.kind == IntentKind::DeepStrike {

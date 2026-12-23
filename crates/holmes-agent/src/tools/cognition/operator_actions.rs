@@ -122,6 +122,211 @@ fn worker_intent_has_blocker_execution_evidence(
         .and_then(|ex| ex.artifact_hashes.iter().next().cloned())
 }
 
+fn copy_alias_if_missing(
+    obj: &mut serde_json::Map<String, Value>,
+    canonical: &str,
+    aliases: &[&str],
+) {
+    let missing_or_empty = match obj.get(canonical) {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.trim().is_empty(),
+        _ => false,
+    };
+    if !missing_or_empty {
+        return;
+    }
+    for alias in aliases {
+        if let Some(val) = obj.get(*alias).cloned() {
+            let valid = match &val {
+                Value::Null => false,
+                Value::String(s) => !s.trim().is_empty(),
+                _ => true,
+            };
+            if valid {
+                obj.insert(canonical.to_string(), val);
+                return;
+            }
+        }
+    }
+}
+
+fn normalize_operator_action_kind_json(val: &mut Value, blocking_scope: Option<&str>) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    copy_alias_if_missing(obj, "kind", &["type", "action_kind"]);
+    let raw_slug = obj
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let kind_slug = match raw_slug.as_str() {
+        "provide_credential" | "credential" | "credentials" | "auth_credential"
+        | "login_session" => "credential_delivery".to_string(),
+        "prepare_data" | "fixture_prep" | "env_prep" | "test_data" => {
+            "data_or_env_prep".to_string()
+        }
+        "grant" | "permission_grant" | "write_grant" | "billable_grant" => {
+            "explicit_grant".to_string()
+        }
+        "expand_scope" | "add_target" | "greybox_upgrade" => "scope_expansion".to_string(),
+        "captcha" | "mfa" | "challenge" | "manual_login" => "manual_challenge".to_string(),
+        "context_or_artifact_request" | "provide_context" | "architecture_context"
+        | "file_delivery" => "context_or_file_delivery".to_string(),
+        _ => raw_slug,
+    };
+    if !kind_slug.is_empty() {
+        obj.insert("kind".into(), Value::String(kind_slug.clone()));
+    }
+    copy_alias_if_missing(obj, "role_name", &["role", "profile_name", "auth_profile"]);
+    if kind_slug != "context_or_file_delivery" {
+        copy_alias_if_missing(
+            obj,
+            "target_origin",
+            &["origin", "url", "base_url", "target_url", "target"],
+        );
+    } else {
+        copy_alias_if_missing(obj, "target", &["target_origin", "origin", "repo"]);
+    }
+    copy_alias_if_missing(
+        obj,
+        "target_scope_hint",
+        &["scope_summary", "target_scope", "scope"],
+    );
+    copy_alias_if_missing(
+        obj,
+        "question_or_file_spec",
+        &["question", "file_spec", "requested_items", "spec"],
+    );
+    copy_alias_if_missing(obj, "browser_slot_hint", &["browser_slot", "slot", "slot_name"]);
+    if let Some(scope) = blocking_scope.map(str::trim).filter(|s| !s.is_empty()) {
+        match kind_slug.as_str() {
+            "context_or_file_delivery" => {
+                if obj
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s.trim().is_empty())
+                {
+                    obj.insert("target".into(), Value::String(scope.to_string()));
+                }
+            }
+            "explicit_grant" => {
+                if obj
+                    .get("target_scope_hint")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s.trim().is_empty())
+                {
+                    obj.insert("target_scope_hint".into(), Value::String(scope.to_string()));
+                }
+            }
+            "credential_delivery" | "data_or_env_prep" | "manual_challenge" => {
+                if (scope.starts_with("http://") || scope.starts_with("https://"))
+                    && obj
+                        .get("target_origin")
+                        .and_then(Value::as_str)
+                        .is_none_or(|s| s.trim().is_empty())
+                {
+                    obj.insert("target_origin".into(), Value::String(scope.to_string()));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn normalize_operator_action_verify_spec_json(val: &mut Value, kind: &OperatorActionKind) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    copy_alias_if_missing(obj, "mode", &["kind", "verify_mode", "type"]);
+    let raw_mode = obj
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let mode_slug = match raw_mode.as_str() {
+        "vault_role_probe" | "vault_probe" | "vault_role" | "credential_active" => {
+            "vault_role_active".to_string()
+        }
+        "browser_slot_check" | "browser_slot" | "slot_sync" => {
+            "browser_slot_sync_and_check".to_string()
+        }
+        "scope_check" | "targets_in_scope" => "scope_contains_targets".to_string(),
+        "manual_confirm" => {
+            if matches!(kind, OperatorActionKind::ContextOrFileDelivery { .. }) {
+                "context_accepted_immediate".to_string()
+            } else {
+                "grant_immediate".to_string()
+            }
+        }
+        "probe" | "url_probe" => "http_probe".to_string(),
+        _ => raw_mode,
+    };
+    if !mode_slug.is_empty() {
+        obj.insert("mode".into(), Value::String(mode_slug.clone()));
+    }
+    copy_alias_if_missing(obj, "role_name", &["role", "profile_name", "auth_profile"]);
+    copy_alias_if_missing(obj, "slot_name", &["slot", "browser_slot", "browser_slot_hint"]);
+    if mode_slug == "http_probe" {
+        copy_alias_if_missing(obj, "url", &["probe_url", "check_url", "verify_url"]);
+    } else {
+        copy_alias_if_missing(obj, "check_url", &["probe_url", "verify_url"]);
+        copy_alias_if_missing(
+            obj,
+            "target_origin",
+            &["origin", "base_url", "target_url", "target"],
+        );
+    }
+    // Backfill shared identity fields from the already-validated `kind` when omitted on `verify_spec`.
+    match kind {
+        OperatorActionKind::CredentialDelivery {
+            role_name,
+            target_origin,
+            browser_slot_hint,
+            ..
+        } => {
+            if matches!(
+                mode_slug.as_str(),
+                "vault_role_active" | "browser_slot_sync_and_check"
+            ) {
+                obj.entry("role_name".to_string())
+                    .or_insert_with(|| Value::String(role_name.clone()));
+                obj.entry("target_origin".to_string())
+                    .or_insert_with(|| Value::String(target_origin.clone()));
+                if mode_slug == "browser_slot_sync_and_check" {
+                    obj.entry("slot_name".to_string()).or_insert_with(|| {
+                        Value::String(
+                            browser_slot_hint
+                                .clone()
+                                .unwrap_or_else(|| "default".to_string()),
+                        )
+                    });
+                }
+            }
+        }
+        OperatorActionKind::ManualChallenge {
+            target_origin,
+            browser_slot_hint,
+            ..
+        } => {
+            if mode_slug == "browser_slot_sync_and_check" {
+                obj.entry("target_origin".to_string())
+                    .or_insert_with(|| Value::String(target_origin.clone()));
+                obj.entry("slot_name".to_string()).or_insert_with(|| {
+                    Value::String(
+                        browser_slot_hint
+                            .clone()
+                            .unwrap_or_else(|| "default".to_string()),
+                    )
+                });
+                obj.entry("role_name".to_string())
+                    .or_insert_with(|| Value::String("browser_a".to_string()));
+            }
+        }
+        _ => {}
+    }
+}
+
 impl ToolExecutor {
     pub(super) fn execute_upsert_operator_action(
         &self,
@@ -131,17 +336,26 @@ impl ToolExecutor {
         let store = self.broker.store();
         let state = store.read_arc().map_err(|e| e.to_string())?;
 
-        let kind_val = args
+        let blocking_scope_hint = args
+            .get("blocking_scope")
+            .or_else(|| args.get("target"))
+            .and_then(Value::as_str);
+        let mut kind_val = args
             .get("kind")
             .cloned()
             .ok_or_else(|| "upsert_operator_action requires a `kind` object".to_string())?;
+        normalize_operator_action_kind_json(&mut kind_val, blocking_scope_hint);
         let kind: OperatorActionKind = serde_json::from_value(kind_val)
             .map_err(|e| format!("invalid `kind` in upsert_operator_action: {e}"))?;
         kind.validate().map_err(|e| e.to_string())?;
 
         let verify_spec: OperatorActionVerifySpec = match args.get("verify_spec") {
-            Some(v) if !v.is_null() => serde_json::from_value(v.clone())
-                .map_err(|e| format!("invalid `verify_spec` in upsert_operator_action: {e}"))?,
+            Some(v) if !v.is_null() => {
+                let mut v_norm = v.clone();
+                normalize_operator_action_verify_spec_json(&mut v_norm, &kind);
+                serde_json::from_value(v_norm)
+                    .map_err(|e| format!("invalid `verify_spec` in upsert_operator_action: {e}"))?
+            }
             _ => default_verify_spec_for_kind(&kind),
         };
         verify_spec.validate().map_err(|e| e.to_string())?;

@@ -724,13 +724,14 @@ pub(crate) fn should_retry_mid_stream_disconnect(
         return false;
     }
 
-    // Category 1: reqwest body / connect transport drop
-    let cat1_transport = matches!(err, AgentError::Http(e) if e.is_body() || e.is_connect())
-        || lc.contains("error decoding response body")
-        || lc.contains("connection reset")
-        || lc.contains("broken pipe")
-        || lc.contains("connection closed before message completed")
-        || lc.contains("sse stream connect error");
+    // Category 1: reqwest body / connect / decode / timeout transport drop
+    let cat1_transport =
+        matches!(err, AgentError::Http(e) if e.is_body() || e.is_connect() || e.is_decode() || e.is_timeout())
+            || lc.contains("error decoding response body")
+            || lc.contains("connection reset")
+            || lc.contains("broken pipe")
+            || lc.contains("connection closed before message completed")
+            || lc.contains("sse stream connect error");
 
     // Category 2: underlying TCP/TLS unexpected EOF
     let cat2_eof = lc.contains("unexpected eof") || lc.contains("early eof");
@@ -738,7 +739,11 @@ pub(crate) fn should_retry_mid_stream_disconnect(
     // Category 3: premature stream termination before protocol completion frame
     let cat3_premature = lc.contains("ended prematurely before");
 
-    cat1_transport || cat2_eof || cat3_premature
+    // Category 4: mid-stream SSE idle timeout before `[DONE]` / `finish_reason` (`v4.6.8`)
+    let cat4_idle_timeout =
+        lc.contains("sse stream idle timeout") || lc.contains("sse stream timed out");
+
+    cat1_transport || cat2_eof || cat3_premature || cat4_idle_timeout
 }
 
 pub(crate) fn estimate_chat_request_input_tokens_conservative(req: &ChatRequest) -> u64 {

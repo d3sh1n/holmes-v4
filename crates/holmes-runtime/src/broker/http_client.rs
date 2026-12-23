@@ -167,7 +167,7 @@ impl RuntimeBroker {
         req: HttpProbeRequest,
     ) -> Result<HttpProbeResponse> {
         let state = self.ensure_runnable(actor)?;
-        let parsed = Url::parse(&req.url)
+        let mut parsed = Url::parse(&req.url)
             .map_err(|e| RuntimeError::Denied(format!("invalid URL '{}': {e}", req.url)))?;
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err(RuntimeError::Denied(
@@ -303,6 +303,19 @@ impl RuntimeBroker {
                 capability_receipts: Vec::new(),
             });
             return Err(err);
+        }
+        if let Some(ref auth_role) = req.auth_role {
+            let qp = self.resolve_optional_vault_role_query_params_for_url(
+                auth_role,
+                &canonical_req_url,
+                &state,
+            );
+            if !qp.is_empty() {
+                let updated_u = crate::vault::apply_query_params_to_url(&canonical_req_url, &qp);
+                if let Ok(new_parsed) = Url::parse(&updated_u) {
+                    parsed = new_parsed;
+                }
+            }
         }
 
         let (in_scope, is_osint, is_sms_endpoint, action_class) = classify_http_action(
@@ -1678,6 +1691,19 @@ impl RuntimeBroker {
             return None;
         }
         let mut effective_parsed = parsed;
+        if let Some(ref auth_role) = req.auth_role {
+            let qp = self.resolve_optional_vault_role_query_params_for_url(
+                auth_role,
+                &canonical_url,
+                &state,
+            );
+            if !qp.is_empty() {
+                let updated_u = crate::vault::apply_query_params_to_url(&canonical_url, &qp);
+                if let Ok(new_parsed) = Url::parse(&updated_u) {
+                    effective_parsed = new_parsed;
+                }
+            }
+        }
         let mut effective_body = req.body.clone();
         let _ = self.apply_ambient_transport_and_primitive_transforms(
             &state,
@@ -2530,6 +2556,32 @@ impl RuntimeBroker {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn resolve_optional_vault_role_query_params_for_url(
+        &self,
+        role_or_profile: &str,
+        target_url: &str,
+        state: &CaseState,
+    ) -> BTreeMap<String, String> {
+        let trimmed = role_or_profile.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("unauth")
+            || trimmed.eq_ignore_ascii_case("anonymous")
+        {
+            return BTreeMap::new();
+        }
+        let Ok(entries) = self.ensure_vault_synced() else {
+            return BTreeMap::new();
+        };
+        let Some(profile) = crate::vault::find_vault_profile_by_name(&entries, trimmed) else {
+            return BTreeMap::new();
+        };
+        if crate::vault::profile_allows_target_origin(profile, target_url, state).is_err() {
+            return BTreeMap::new();
+        }
+        crate::vault::extract_profile_query_params(profile)
     }
 
     pub(crate) fn load_vault_auth_profile_headers_for_url(

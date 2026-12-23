@@ -102,14 +102,27 @@ fn intent_covers_origin_and_path_template(
     matched_origin && matched_path
 }
 
-fn try_short_circuit_swarm_lead_probe(
+pub(crate) fn try_short_circuit_swarm_lead_probe(
     state: &holmes_kernel::CaseState,
     name: &str,
     args: &Value,
 ) -> Option<Value> {
     use serde_json::json;
+    // Never short-circuit when the caller explicitly passes `force: true` (`v4.6.9`).
+    if args.get("force").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
     match name {
         "http_request" => {
+            // Never short-circuit differential probes with custom headers (e.g. `Host` injection),
+            // explicit query parameters, or explicit body payloads (`v4.6.9`).
+            if args
+                .get("headers")
+                .and_then(Value::as_object)
+                .is_some_and(|m| !m.is_empty())
+            {
+                return None;
+            }
             let method = args
                 .get("method")
                 .and_then(Value::as_str)
@@ -118,13 +131,24 @@ fn try_short_circuit_swarm_lead_probe(
                 .unwrap_or("GET")
                 .to_ascii_uppercase();
             let url = args.get("url").and_then(Value::as_str)?;
+            if url.contains('?') {
+                return None;
+            }
+            let requested_role = args
+                .get("auth_profile")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"));
             let (norm_origin, path_tmpl) = split_url_origin_and_path_template(url)?;
             for node in state.endpoints.values() {
-                let on_orig = node.origins.iter().any(|o| {
-                    holmes_kernel::normalize_web_origin_url(o)
-                        .unwrap_or_else(|| o.trim_end_matches('/').to_string())
-                        .eq_ignore_ascii_case(&norm_origin)
-                });
+                let on_orig = holmes_kernel::normalize_web_origin_url(&node.origin)
+                    .unwrap_or_else(|| node.origin.trim_end_matches('/').to_string())
+                    .eq_ignore_ascii_case(&norm_origin)
+                    || node.origins.iter().any(|o| {
+                        holmes_kernel::normalize_web_origin_url(o)
+                            .unwrap_or_else(|| o.trim_end_matches('/').to_string())
+                            .eq_ignore_ascii_case(&norm_origin)
+                    });
                 if !on_orig || !node.path_template.eq_ignore_ascii_case(&path_tmpl) {
                     continue;
                 }
@@ -139,6 +163,11 @@ fn try_short_circuit_swarm_lead_probe(
                                 .map(|(r, _)| r.clone())
                         })
                         .collect();
+                    if let Some(req_r) = requested_role
+                        && !wire_roles.iter().any(|r| r.eq_ignore_ascii_case(req_r))
+                    {
+                        return None;
+                    }
                     if !wire_roles.is_empty() {
                         return Some(json!({
                             "short_circuited_from_ledger": true,
@@ -184,11 +213,14 @@ fn try_short_circuit_swarm_lead_probe(
                         mc.vectors
                             .values()
                             .any(|v| v.roles.values().any(|o| o.on_wire))
-                    }) && n.origins.iter().any(|o| {
-                        holmes_kernel::normalize_web_origin_url(o)
-                            .unwrap_or_else(|| o.trim_end_matches('/').to_string())
-                            .eq_ignore_ascii_case(&norm_origin)
-                    })
+                    }) && (holmes_kernel::normalize_web_origin_url(&n.origin)
+                        .unwrap_or_else(|| n.origin.trim_end_matches('/').to_string())
+                        .eq_ignore_ascii_case(&norm_origin)
+                        || n.origins.iter().any(|o| {
+                            holmes_kernel::normalize_web_origin_url(o)
+                                .unwrap_or_else(|| o.trim_end_matches('/').to_string())
+                                .eq_ignore_ascii_case(&norm_origin)
+                        }))
                 })
                 .count();
             let already_ran_surface_probe = state.executions.values().any(|ex| {
@@ -199,7 +231,7 @@ fn try_short_circuit_swarm_lead_probe(
                             .is_some_and(|no| no.eq_ignore_ascii_case(&norm_origin))
                     })
             });
-            if already_ran_surface_probe || mapped_on_wire >= 3 {
+            if already_ran_surface_probe || mapped_on_wire >= 8 {
                 return Some(json!({
                     "short_circuited_from_ledger": true,
                     "reason": "origin_surface_already_mapped_on_ledger",
@@ -355,17 +387,8 @@ impl ToolExecutor {
             }
         }
         if matches!(name, "http_request" | "web_surface_probe" | "dns_lookup") {
-            let used = ctx.swarm_probe_count.fetch_add(1, Ordering::SeqCst);
-            if used >= MAX_SWARM_LEAD_DIRECT_PROBES {
-                ctx.swarm_probe_count
-                    .store(MAX_SWARM_LEAD_DIRECT_PROBES, Ordering::SeqCst);
-                return ToolExecutionOutput {
-                    content: "{\"error\":\"Swarm Supervisor `Lead` direct probe cap reached (`4/4` read-only network probes used in this wakeup). Delegate further endpoint testing to the parallel Worker pool via `upsert_intent` and reply to the Operator!\"}"
-                        .into(),
-                    is_error: true,
-                    proposed_finding_id: None,
-                };
-            }
+            // Check 0-packet local ledger short-circuit BEFORE burning Lead's `4/4` live network
+            // probe cap (`v4.6.9`).
             if matches!(name, "http_request" | "web_surface_probe")
                 && let Ok(state) = self.broker.store().read_arc()
                 && let Some(short_circuit) = try_short_circuit_swarm_lead_probe(&state, name, &args)
@@ -374,6 +397,17 @@ impl ToolExecutor {
                     content: serde_json::to_string_pretty(&short_circuit)
                         .unwrap_or_else(|_| short_circuit.to_string()),
                     is_error: false,
+                    proposed_finding_id: None,
+                };
+            }
+            let used = ctx.swarm_probe_count.fetch_add(1, Ordering::SeqCst);
+            if used >= MAX_SWARM_LEAD_DIRECT_PROBES {
+                ctx.swarm_probe_count
+                    .store(MAX_SWARM_LEAD_DIRECT_PROBES, Ordering::SeqCst);
+                return ToolExecutionOutput {
+                    content: "{\"error\":\"Swarm Supervisor `Lead` direct probe cap reached (`4/4` read-only network probes used in this wakeup). Delegate further endpoint testing to the parallel Worker pool via `upsert_intent` and reply to the Operator!\"}"
+                        .into(),
+                    is_error: true,
                     proposed_finding_id: None,
                 };
             }

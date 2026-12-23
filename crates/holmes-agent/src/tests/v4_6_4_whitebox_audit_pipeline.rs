@@ -358,7 +358,15 @@ async fn pure_whitebox_propose_normalization_intent_guards_triage_and_tier0() {
         f.root_cause_key.as_deref(),
         Some("repo://shop/api/redeem.php#raw-sql")
     );
-    assert!(f.artifact_hashes.is_empty());
+    assert!(
+        !f.artifact_hashes.is_empty()
+            && f.artifact_hashes.iter().any(|h| {
+                st.artifacts
+                    .get(h)
+                    .is_some_and(|m| m.media_type == "application/vnd.holmes.code-slice+json")
+            }),
+        "v4.6.8: StaticCodeProof must auto-materialize a code-slice+json CAS artifact"
+    );
     match &f.verification {
         VerificationSpec::StaticCodeProof {
             repo_target_id,
@@ -801,8 +809,8 @@ async fn whitebox_blind_judge_readonly_loop_and_assurance_levels() {
         assert_eq!(rec.assurance_level, Some(want_assurance), "{fid}");
     }
 
-    // Case C: 5 tool turns exhausted -> 6th forced turn uses ToolChoicePolicy::None.
-    let mut six_turns: Vec<LlmResponse> = (0..5)
+    // Case C (`v4.6.8`): 3 tool turns exhausted -> 4th forced turn uses ToolChoicePolicy::None.
+    let mut four_turns: Vec<LlmResponse> = (0..3)
         .map(|i| LlmResponse {
             text: String::new(),
             tool_calls: vec![ToolCall {
@@ -814,13 +822,13 @@ async fn whitebox_blind_judge_readonly_loop_and_assurance_levels() {
             reasoning_exhausted: false,
         })
         .collect();
-    six_turns.push(LlmResponse {
+    four_turns.push(LlmResponse {
         text: "{\"verdict\":\"needs_repair\",\"reason\":\"need more context\",\"repair_hint\":\"add trace_spans\",\"max_severity\":null,\"conditional\":false}".into(),
         tool_calls: Vec::new(),
         usage: TokenUsage::default(),
         reasoning_exhausted: false,
     });
-    let prov_cap = Arc::new(ScriptedJudgeProvider::new(six_turns));
+    let prov_cap = Arc::new(ScriptedJudgeProvider::new(four_turns));
     let judge = LlmSemanticTruthJudge::new(
         broker.clone(),
         Arc::clone(&prov_cap) as Arc<dyn LlmProvider>,
@@ -849,7 +857,7 @@ async fn whitebox_blind_judge_readonly_loop_and_assurance_levels() {
     let dec = judge.judge(&pkt).await.unwrap();
     assert_eq!(dec.verdict, holmes_runtime::BlindJudgeVerdict::NeedsRepair);
     let cap_reqs = prov_cap.seen_requests.lock().unwrap();
-    assert_eq!(cap_reqs.len(), 6);
-    assert_eq!(cap_reqs[5].tool_choice, ToolChoicePolicy::None);
-    assert!(cap_reqs[5].tools.is_empty());
+    assert_eq!(cap_reqs.len(), 4);
+    assert_eq!(cap_reqs[3].tool_choice, ToolChoicePolicy::None);
+    assert!(cap_reqs[3].tools.is_empty());
 }

@@ -31,9 +31,9 @@ impl ToolExecutor {
         match tool_name {
             "upsert_goal" => {
                 let goal_id = req_str(&args, "id")?;
-                let existing = store
-                    .read_arc()
-                    .ok()
+                let cur_state_arc = store.read_arc().ok();
+                let existing = cur_state_arc
+                    .as_ref()
                     .and_then(|s| s.goals.get(&goal_id).cloned());
                 let status = args
                     .get("status")
@@ -47,13 +47,29 @@ impl ToolExecutor {
                         "missing string argument 'title' for new goal".to_string()
                     })?,
                 };
+                let target = opt_str(&args, "target")
+                    .or_else(|| existing.as_ref().and_then(|g| g.target.clone()));
+                // `v4.6.8` Scoped Whitebox Coverage Completion Gate: prevent premature closure
+                // of repository/whitebox goals while high-risk sinks or controllers remain unread.
+                if status == GoalStatus::Completed
+                    && ctx.actor != ActorRole::Operator
+                    && let Some(ref st) = cur_state_arc
+                    && st.has_repo_target()
+                {
+                    validate_whitebox_goal_completion_gate(
+                        &self.broker,
+                        st,
+                        &goal_id,
+                        &title,
+                        target.as_deref(),
+                    )?;
+                }
                 let goal = Goal {
                     id: goal_id,
                     parent_id: opt_str(&args, "parent_id")
                         .or_else(|| existing.as_ref().and_then(|g| g.parent_id.clone())),
                     title,
-                    target: opt_str(&args, "target")
-                        .or_else(|| existing.as_ref().and_then(|g| g.target.clone())),
+                    target,
                     status,
                     assigned_to: opt_str(&args, "assigned_to")
                         .or_else(|| existing.as_ref().and_then(|g| g.assigned_to.clone())),
@@ -489,6 +505,29 @@ impl ToolExecutor {
                     .map(|d| d.trim().to_string())
                     .filter(|d| !d.is_empty());
                 if status == IntentStatus::Open {
+                    // `v4.6.8` Whitebox Slice Sizing Guard: reject packing >= 5 distinct
+                    // `*Controller` / `.vue` files into a single `repo:*` intent.
+                    if ctx.actor != ActorRole::Operator
+                        && !intent_id.starts_with("int-seed-")
+                        && resolved_target
+                            .as_deref()
+                            .is_some_and(|t| t.trim().starts_with("repo:"))
+                    {
+                        let packed = collect_explicit_whitebox_slice_files(
+                            resolved_target.as_deref().unwrap_or(""),
+                            &title,
+                            &description,
+                        );
+                        if packed.len() >= 5 {
+                            let sample: Vec<&str> =
+                                packed.iter().take(6).map(String::as_str).collect();
+                            return Err(format!(
+                                "Whitebox Slice Sizing Guard rejected '{intent_id}': packs {} distinct Controller/Vue targets ([{}]) into a single `repo:*` intent (cap is <= 4 per intent). Split into focused <= 4-file intents so Workers can audit every method deeply without turn exhaustion.",
+                                packed.len(),
+                                sample.join(", ")
+                            ));
+                        }
+                    }
                     if text_mutated
                         && super::hygiene::contains_hard_captcha_solver_library(&format!(
                             "{title} {description}"
@@ -2043,4 +2082,207 @@ pub(crate) fn detect_omnibus_exploitation_intent(title: &str, description: &str)
         );
     }
     None
+}
+
+fn validate_whitebox_goal_completion_gate(
+    broker: &holmes_runtime::RuntimeBroker,
+    state: &holmes_kernel::CaseState,
+    goal_id: &str,
+    title: &str,
+    target: Option<&str>,
+) -> std::result::Result<(), String> {
+    let target_trim = target.map(str::trim).unwrap_or("");
+    let text_lc = format!("{goal_id} {title}").to_ascii_lowercase();
+    let is_http_target = target_trim.starts_with("http://") || target_trim.starts_with("https://");
+    let mentions_whitebox_domain = target_trim.starts_with("repo:")
+        || text_lc.contains("repo:")
+        || text_lc.contains("source")
+        || text_lc.contains("whitebox")
+        || text_lc.contains("sink")
+        || text_lc.contains("controller")
+        || text_lc.contains("xss")
+        || text_lc.contains("render")
+        || text_lc.contains("injection")
+        || text_lc.contains("upload")
+        || text_lc.contains("authz")
+        || text_lc.contains("rbac")
+        || text_lc.contains("matrix")
+        || text_lc.contains(".vue")
+        || text_lc.contains(".php");
+    if is_http_target && !mentions_whitebox_domain {
+        return Ok(());
+    }
+
+    let scoped_repo_id = target_trim
+        .strip_prefix("repo:")
+        .map(|rest| rest.split('/').next().unwrap_or(rest).trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let cov = broker.compute_whitebox_coverage(state);
+    let matching_repos: Vec<&holmes_runtime::whitebox_seed::WhiteboxRepoCoverage> = cov
+        .repos
+        .iter()
+        .filter(|r| {
+            scoped_repo_id
+                .as_deref()
+                .is_none_or(|want| r.repo_id == want)
+        })
+        .collect();
+    if matching_repos.is_empty() {
+        return Ok(());
+    }
+
+    let mut sink_classes: BTreeSet<&'static str> = BTreeSet::new();
+    if text_lc.contains("xss")
+        || text_lc.contains("render")
+        || text_lc.contains("dom")
+        || text_lc.contains("v-html")
+    {
+        sink_classes.insert("xss_dom");
+    }
+    if text_lc.contains("sql") {
+        sink_classes.insert("sql");
+    }
+    if text_lc.contains("upload")
+        || text_lc.contains("import")
+        || text_lc.contains("excel")
+        || text_lc.contains("zip")
+    {
+        sink_classes.insert("file_upload");
+    }
+    if text_lc.contains("path") || text_lc.contains("lfi") || text_lc.contains("traversal") {
+        sink_classes.insert("path_traversal");
+    }
+    if text_lc.contains("ssrf") || text_lc.contains("xxe") || text_lc.contains("xml") {
+        sink_classes.insert("ssrf");
+    }
+    if text_lc.contains("cmd") || text_lc.contains("rce") || text_lc.contains("command") {
+        sink_classes.insert("command");
+    }
+    if text_lc.contains("deser") || text_lc.contains("unserialize") {
+        sink_classes.insert("deserialization");
+    }
+    if text_lc.contains("eval") {
+        sink_classes.insert("raw_eval");
+    }
+    if text_lc.contains("injection") || text_lc.contains("file") || text_lc.contains("sink") {
+        for cls in [
+            "sql",
+            "file_upload",
+            "path_traversal",
+            "ssrf",
+            "command",
+            "deserialization",
+            "raw_eval",
+        ] {
+            sink_classes.insert(cls);
+        }
+    }
+
+    if !sink_classes.is_empty() {
+        let mut total_sinks = 0usize;
+        let mut inspected_sinks = 0usize;
+        let mut unread_sample: Vec<String> = Vec::new();
+        for repo_cov in &matching_repos {
+            let mut repo_has_gap = false;
+            for &cls in &sink_classes {
+                if let Some(&(done, tot)) = repo_cov.sinks_by_class.get(cls) {
+                    total_sinks += tot;
+                    inspected_sinks += done;
+                    if done < tot {
+                        repo_has_gap = true;
+                    }
+                }
+            }
+            if repo_has_gap && unread_sample.len() < 8 {
+                if let Ok(prof) = broker.build_or_load_whitebox_profile(state, &repo_cov.repo_id) {
+                    let read_set: BTreeSet<&str> = cov
+                        .inspected_files_by_repo
+                        .get(&repo_cov.repo_id)
+                        .map(|v| v.iter().map(String::as_str).collect())
+                        .unwrap_or_default();
+                    for &cls in &sink_classes {
+                        if let Some(files) = prof.sink_files_by_class.get(cls) {
+                            for f in files {
+                                if !read_set.contains(f.as_str()) {
+                                    let item = format!("repo:{}/{} ({cls})", repo_cov.repo_id, f);
+                                    if !unread_sample.contains(&item) && unread_sample.len() < 8 {
+                                        unread_sample.push(item);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if total_sinks > 0 && inspected_sinks < total_sinks {
+            return Err(format!(
+                "Whitebox Coverage Gate rejected `upsert_goal(id=\"{goal_id}\", status=\"completed\")`: matching sink files are only {inspected_sinks}/{total_sinks} inspected (100% required). Audit unread sink files first: [{}].",
+                unread_sample.join(", ")
+            ));
+        }
+    }
+
+    let checks_controllers = scoped_repo_id.is_some()
+        || text_lc.contains("authz")
+        || text_lc.contains("rbac")
+        || text_lc.contains("controller")
+        || text_lc.contains("backend")
+        || text_lc.contains("admin")
+        || text_lc.contains("idor")
+        || text_lc.contains("bola")
+        || text_lc.contains("access")
+        || text_lc.contains("matrix")
+        || sink_classes.is_empty();
+    if checks_controllers {
+        let mut ctrl_total = 0usize;
+        let mut ctrl_inspected = 0usize;
+        let mut unread_ctrls: Vec<String> = Vec::new();
+        for repo_cov in &matching_repos {
+            ctrl_total += repo_cov.controllers_total;
+            ctrl_inspected += repo_cov.controllers_inspected;
+            for c in &repo_cov.uninspected_controllers_sample {
+                if unread_ctrls.len() < 8 {
+                    unread_ctrls.push(format!("repo:{}/{}", repo_cov.repo_id, c));
+                }
+            }
+        }
+        if ctrl_total > 0 && ctrl_inspected.saturating_mul(100) < ctrl_total.saturating_mul(90) {
+            return Err(format!(
+                "Whitebox Coverage Gate rejected `upsert_goal(id=\"{goal_id}\", status=\"completed\")`: controller coverage is {ctrl_inspected}/{ctrl_total} (< 90% required). Inspect remaining controllers first: [{}].",
+                unread_ctrls.join(", ")
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn collect_explicit_whitebox_slice_files(
+    target: &str,
+    title: &str,
+    description: &str,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let combined = format!("{target} {title} {description}");
+    for raw_tok in combined.split(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '`' | '"' | '\'' | '|')
+    }) {
+        let tok = raw_tok.trim().trim_end_matches(['.', ':']);
+        if tok.is_empty() {
+            continue;
+        }
+        let base = tok.rsplit('/').next().unwrap_or(tok);
+        let base_lc = base.to_ascii_lowercase();
+        let is_ctrl = base_lc.ends_with("controller.php")
+            || base_lc.ends_with("controller.ts")
+            || base_lc.ends_with("controller.js")
+            || (base_lc.ends_with("controller") && base.len() > "controller".len());
+        let is_vue = base_lc.ends_with(".vue");
+        if is_ctrl || is_vue {
+            out.insert(base.to_string());
+        }
+    }
+    out
 }

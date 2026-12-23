@@ -920,7 +920,7 @@ fn evaluate(
                 ) && in_window(cov.updated_at_revision)
             })
             .count();
-        let whitebox_progress = if state.is_pure_whitebox() {
+        let whitebox_progress = if state.has_repo_target() {
             let notes_in_window = state
                 .notes
                 .values()

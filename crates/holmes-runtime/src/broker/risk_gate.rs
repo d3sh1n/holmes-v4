@@ -1061,11 +1061,17 @@ pub(crate) async fn resolve_and_validate_target_addrs_with_proxy(
                         normalize_ip(ip),
                         IpAddr::V4(v4) if v4.octets()[0] == 198 && matches!(v4.octets()[1], 18 | 19)
                     );
-                    if (allow_proxy_only_dns || (has_upstream_proxy && is_fake_ip_v4))
-                        && !is_hard_loopback_or_cloud_metadata_ip(ip)
-                    {
-                        has_fake_or_split_private = true;
-                        continue;
+                    if !is_hard_loopback_or_cloud_metadata_ip(ip) {
+                        if allow_proxy_only_dns || (has_upstream_proxy && is_fake_ip_v4) {
+                            has_fake_or_split_private = true;
+                            continue;
+                        }
+                        if is_fake_ip_v4 {
+                            // Transparent Layer-3 TUN proxy Fake-IP (`198.18.0.0/15`, e.g. macOS/Linux
+                            // Clash/Surge/sing-box TUN without an explicit HTTP upstream proxy): allow
+                            // direct TCP connection to the OS-resolved TUN Fake-IP for in-scope domains.
+                            continue;
+                        }
                     }
                     return Err(RuntimeError::Denied(format!(
                         "DNS SSRF guard: '{clean_host}' resolved to private/loopback/metadata IP {ip}, which is not explicitly authorized in Case Scope"

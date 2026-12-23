@@ -480,7 +480,12 @@ impl GraphReactor {
         let init_op_action_rev = init_state.last_operator_action_revision;
         let init_target_count = init_state.targets.len();
         let init_cred_epoch = init_state.credential_epoch;
-        let cursors = load_or_init_graph_cursors(&logs_dir, &init_state, recon_len);
+        let mut cursors = load_or_init_graph_cursors(&logs_dir, &init_state, recon_len);
+        // `v4.6.8`: Startup orphan-verifier reconciliation. `active_verifiers` is empty at
+        // process startup, so any persisted `dispatched_verifier_specs` entry whose finding or
+        // child instance never received a matching receipt (e.g. process killed mid-verification)
+        // must be cleared so E3 immediately re-dispatches it instead of deadlocking at `ver=0:none`.
+        let pruned_orphan_verifiers = prune_unfulfilled_dispatched_verifiers(&mut cursors, &init_state);
         let init_completion_op_cursor = cursors.strategist_seen_op_msgs;
         let init_estate_checked_rev = cursors.last_estate_projected_rev;
         if let Ok(mut g) = init.auto_repair_counts.lock() {
@@ -580,9 +585,10 @@ impl GraphReactor {
             estate_debounce_deadline: None,
             sqlite_sync_busy: false,
             cached_recon_len: Some((init_rev, recon_len)),
-            cursors_dirty: false,
+            cursors_dirty: pruned_orphan_verifiers,
             curator_watermark_dirty: false,
-            cursors_flush_deadline: None,
+            cursors_flush_deadline: pruned_orphan_verifiers
+                .then(|| tokio::time::Instant::now() + Duration::from_millis(500)),
             cursor_flush_seq: 0,
             cursor_flush_gate: Arc::new(Mutex::new(0)),
             #[cfg(test)]
@@ -1423,4 +1429,111 @@ impl GraphReactor {
         }
         earliest
     }
+}
+
+/// `v4.6.8`: Check whether a persisted `dispatched_verifier_specs` token for `key` (`fid` or
+/// `fid#iid`) has actually been fulfilled by a committed `VerificationReceipt` in `state`.
+/// Returns `false` when the finding/instance is still waiting with 0 receipts or still needs
+/// verification for the exact same token (e.g. crashed/aborted mid-verification).
+pub(crate) fn verifier_dispatch_token_fulfilled(
+    state: &holmes_kernel::CaseState,
+    key: &str,
+    dispatched_token: &str,
+) -> bool {
+    if let Some((fid, iid)) = key.split_once('#') {
+        let Some(f) = state.findings.get(fid) else {
+            return true;
+        };
+        let Some(inst) = f.instances.iter().find(|i| i.id == iid) else {
+            return true;
+        };
+        if inst.status != holmes_kernel::InstanceVerificationStatus::Unverified {
+            return true;
+        }
+        if inst.verifications.is_empty() {
+            return false;
+        }
+        if let Some((_, sh)) = f
+            .instances_needing_verification()
+            .into_iter()
+            .find(|(id, _)| id == iid)
+        {
+            if crate::graph::triggers::consecutive_transport_inconclusive_count_for_spec(
+                &inst.verifications,
+                &sh,
+            ) >= crate::graph::triggers::VERIFIER_TRANSPORT_CIRCUIT_BREAKER_THRESHOLD
+            {
+                return true;
+            }
+            let inc_cnt = crate::graph::triggers::inconclusive_receipt_count_for_spec(
+                &inst.verifications,
+                &sh,
+            );
+            let cur_tok = crate::graph::triggers::verifier_dispatch_token(&sh, inc_cnt);
+            return cur_tok != dispatched_token;
+        }
+        if let Some(ref ispec) = inst.verification {
+            let sh = ispec.canonical_hash();
+            if let Some(pr_cnt) = crate::graph::triggers::pending_review_recoverable_for_spec(
+                ispec,
+                &inst.verifications,
+                &sh,
+            ) {
+                let cur_tok = format!("{sh}#pending_retry:{pr_cnt}");
+                return cur_tok != dispatched_token;
+            }
+        }
+        true
+    } else {
+        let Some(f) = state.findings.get(key) else {
+            return true;
+        };
+        if f.status != holmes_kernel::FindingStatus::Candidate {
+            return true;
+        }
+        if f.verifications.is_empty() {
+            return false;
+        }
+        if let Some(sh) = f.needs_verification_for_current_spec() {
+            if !state
+                .capability_unlocked_reverify_findings
+                .contains_key(&f.id)
+                && crate::graph::triggers::consecutive_transport_inconclusive_count_for_spec(
+                    &f.verifications,
+                    &sh,
+                ) >= crate::graph::triggers::VERIFIER_TRANSPORT_CIRCUIT_BREAKER_THRESHOLD
+            {
+                return true;
+            }
+            let inc_cnt = crate::graph::triggers::inconclusive_receipt_count_for_spec(
+                &f.verifications,
+                &sh,
+            );
+            let cur_tok = crate::graph::triggers::verifier_dispatch_token(&sh, inc_cnt);
+            return cur_tok != dispatched_token;
+        }
+        let sh = f.verification.canonical_hash();
+        if let Some(pr_cnt) = crate::graph::triggers::pending_review_recoverable_for_spec(
+            &f.verification,
+            &f.verifications,
+            &sh,
+        ) {
+            let cur_tok = format!("{sh}#pending_retry:{pr_cnt}");
+            return cur_tok != dispatched_token;
+        }
+        true
+    }
+}
+
+/// `v4.6.8`: Reconcile persisted `dispatched_verifier_specs` at `GraphReactor` startup when no
+/// verifier tasks are in flight, pruning crash-orphaned tokens so E3 immediately re-dispatches.
+pub(crate) fn prune_unfulfilled_dispatched_verifiers(
+    cursors: &mut GraphCursors,
+    state: &holmes_kernel::CaseState,
+) -> bool {
+    let before = cursors.dispatched_verifier_specs.len();
+    cursors
+        .dispatched_verifier_specs
+        .retain(|key, tok| verifier_dispatch_token_fulfilled(state, key, tok));
+    cursors.dispatched_verifier_specs.len() != before
 }

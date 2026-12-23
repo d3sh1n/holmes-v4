@@ -2415,9 +2415,25 @@ pub async fn run_local_discovery_pipeline(
     }
 
     // Stage 6d: Optional native SPA Webpack/Vite lazy JS chunk static harvester (ARTEX api-recon).
-    if req.policy.enable_spa_js_harvest && req.policy.allow_http_probe && !alive_origins.is_empty()
+    // Also auto-activates as a smooth fallback whenever `enable_katana` was requested but the
+    // external `katana` binary is missing or crashed (`v4.6.9`).
+    let katana_fallback_spa = req.policy.enable_katana && katana_bin.is_none();
+    if (req.policy.enable_spa_js_harvest || katana_fallback_spa)
+        && req.policy.allow_http_probe
+        && !alive_origins.is_empty()
     {
         tools_used.insert("builtin:spa_js_harvester".into());
+        if katana_fallback_spa {
+            push_and_persist_stage(
+                &req,
+                &mut stages,
+                "katana_fallback",
+                "builtin:spa_js_harvester",
+                "completed",
+                0,
+                "External `katana` unavailable/crashed; automatically falling back to built-in SPA JS harvester",
+            );
+        }
         let harvested = harvest_spa_static_endpoints(
             &alive_origins,
             req.policy.http_probe_timeout_ms,

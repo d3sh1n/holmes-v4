@@ -20,12 +20,12 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use holmes_kernel::{
-    CaseState, FindingStatus, SeverityCandidate, TargetSpec, VerificationAssurance,
-    VerificationOutcome, VerificationSpec,
+    ActorRole, ArtifactMeta, CaseState, CodeProofSpan, FindingStatus, SeverityCandidate,
+    TargetSpec, VerificationAssurance, VerificationOutcome, VerificationSpec,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::broker::RuntimeBroker;
+use crate::broker::{RecentRepoRead, RuntimeBroker};
 use crate::code_graph::{
     CachedCodeGraph, CodeSymbolNode, MAX_CODE_GRAPH_FILES, SinkClass, detect_language,
     sanitize_untrusted_repo_slice,
@@ -33,18 +33,25 @@ use crate::code_graph::{
 use crate::sandbox::open_nofollow_read;
 use crate::{Result, RuntimeError};
 
+pub const WHITEBOX_PROFILE_SCHEMA_VERSION: u32 = 2;
+
 const MAX_WALK_FILES: usize = MAX_CODE_GRAPH_FILES;
 const MAX_ENTRYPOINTS_STORED: usize = 500;
+const MAX_CONTROLLERS_STORED: usize = 500;
 const MAX_BIZ_ENTRYPOINTS_STORED: usize = 100;
 const MAX_CONFIG_FILES_STORED: usize = 120;
 const MAX_DEPENDENCIES_STORED: usize = 200;
 const MAX_VENDORED_DIRS_STORED: usize = 64;
 const MAX_SINK_CLUSTERS_STORED: usize = 32;
-const MAX_GUARD_ANOMALIES_STORED: usize = 20;
+const MAX_GUARD_ANOMALIES_STORED: usize = 24;
 const MAX_HIGH_RISK_SINK_FILES_STORED: usize = 300;
 const MAX_PHP_SNIFF_BYTES: u64 = 16 * 1024;
 const MAX_MANIFEST_PARSE_BYTES: u64 = 256 * 1024;
 const MAX_CACHE_READ_BYTES: u64 = 8 * 1024 * 1024;
+const MICRO_PEEK_FILE_MIN_BYTES: usize = 2_400;
+const MICRO_PEEK_MIN_READ_BYTES: usize = 1_200;
+const MICRO_PEEK_MIN_READ_LINES: usize = 40;
+const MAX_RECENT_REPO_READS_PER_ACTOR: usize = 16;
 
 const IGNORED_DIRS: &[&str] = &[
     ".git",
@@ -133,6 +140,8 @@ pub struct WhiteboxGuardAnomaly {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WhiteboxRepoProfile {
+    #[serde(default)]
+    pub schema_version: u32,
     pub repo_target_id: String,
     pub repo_id: String,
     pub manifest_digest: String,
@@ -144,6 +153,10 @@ pub struct WhiteboxRepoProfile {
     pub entry_points_total: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entry_points: Vec<String>,
+    #[serde(default)]
+    pub controllers_total: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controllers: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub business_logic_entry_points: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -169,6 +182,10 @@ pub struct WhiteboxRepoCoverage {
     pub inspected_files: usize,
     pub entry_points_total: usize,
     pub entry_points_inspected: usize,
+    #[serde(default)]
+    pub controllers_total: usize,
+    #[serde(default)]
+    pub controllers_inspected: usize,
     pub high_risk_sinks_total: usize,
     pub high_risk_sinks_inspected: usize,
     /// `sink_class -> (inspected_files, total_files)`.
@@ -180,6 +197,8 @@ pub struct WhiteboxRepoCoverage {
     pub shared_core_files_read: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uninspected_entrypoints_sample: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uninspected_controllers_sample: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uninspected_sinks_sample: Vec<String>,
 }
@@ -203,6 +222,10 @@ pub struct WhiteboxCaseCoverage {
     pub inspected_files: usize,
     pub entry_points_total: usize,
     pub entry_points_inspected: usize,
+    #[serde(default)]
+    pub controllers_total: usize,
+    #[serde(default)]
+    pub controllers_inspected: usize,
     pub high_risk_sinks_total: usize,
     pub high_risk_sinks_inspected: usize,
     pub dependencies_total: usize,
@@ -243,9 +266,10 @@ impl WhiteboxRepoProfile {
             self.repo_id, self.indexed_files, langs, fws
         ));
         out.push_str(&format!(
-            "- Access prefix: `repo:{}/<rel_path>` | entry_points={} | biz_entries={} | sink_files={} | deps={} | vendored_dirs={}\n",
+            "- Access prefix: `repo:{}/<rel_path>` | entry_points={} | controllers={} | biz_entries={} | sink_files={} | deps={} | vendored_dirs={}\n",
             self.repo_id,
             self.entry_points_total,
+            self.controllers_total,
             self.business_logic_entry_points.len(),
             self.high_risk_sink_files.len(),
             self.dependencies.len(),
@@ -318,7 +342,7 @@ impl WhiteboxRepoProfile {
             let sample = self
                 .guard_anomalies
                 .iter()
-                .take(4)
+                .take(6)
                 .map(|a| {
                     format!(
                         "{} missing `{}` ({})",
@@ -350,15 +374,25 @@ impl WhiteboxCaseCoverage {
         }
     }
 
-    /// Render a compact dynamic coverage delta block (`<= 1.2 KiB`) for `ContextCompiler` Block 2.
+    pub fn controller_coverage_ratio(&self) -> f64 {
+        if self.controllers_total == 0 {
+            1.0
+        } else {
+            self.controllers_inspected as f64 / self.controllers_total as f64
+        }
+    }
+
+    /// Render a compact dynamic coverage delta block (`<= 1.6 KiB`) for `ContextCompiler` Block 2.
     pub fn render_compact_delta(&self, repo_filter: Option<&str>, max_bytes: usize) -> String {
         let mut out = format!(
-            "WHITEBOX_COVERAGE (rev={}): files={}/{}, entry_points={}/{}, high_risk_sinks={}/{}, deps={}/{} | verified(dyn={}, static={}, cond={}), candidate={}\n",
+            "WHITEBOX_COVERAGE (rev={}): files={}/{}, entry_points={}/{}, controllers={}/{}, high_risk_sinks={}/{}, deps={}/{} | verified(dyn={}, static={}, cond={}), candidate={}\n",
             self.revision,
             self.inspected_files,
             self.indexed_files,
             self.entry_points_inspected,
             self.entry_points_total,
+            self.controllers_inspected,
+            self.controllers_total,
             self.high_risk_sinks_inspected,
             self.high_risk_sinks_total,
             self.dependencies_inspected,
@@ -376,16 +410,41 @@ impl WhiteboxCaseCoverage {
             {
                 continue;
             }
+            let sink_cls_summary = if r.sinks_by_class.is_empty() {
+                String::new()
+            } else {
+                let parts = r
+                    .sinks_by_class
+                    .iter()
+                    .map(|(k, (done, tot))| format!("{k}:{done}/{tot}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(" [{parts}]")
+            };
             out.push_str(&format!(
-                "- repo:{}: files={}/{}, entries={}/{}, sinks={}/{}\n",
+                "- repo:{}: files={}/{}, entries={}/{}, controllers={}/{}, sinks={}/{}{}\n",
                 r.repo_id,
                 r.inspected_files,
                 r.indexed_files,
                 r.entry_points_inspected,
                 r.entry_points_total,
+                r.controllers_inspected,
+                r.controllers_total,
                 r.high_risk_sinks_inspected,
                 r.high_risk_sinks_total,
+                sink_cls_summary,
             ));
+            if !r.uninspected_controllers_sample.is_empty() {
+                out.push_str(&format!(
+                    "  uninspected_controllers: {}\n",
+                    r.uninspected_controllers_sample
+                        .iter()
+                        .take(8)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
             if !r.uninspected_entrypoints_sample.is_empty() {
                 out.push_str(&format!(
                     "  uninspected_entries: {}\n",
@@ -465,11 +524,102 @@ pub(crate) fn load_persisted_read_files(case_dir: &Path) -> BTreeMap<String, BTr
 impl RuntimeBroker {
     /// Record a deduplicated `fs_read` hit inside an authorized repository (in-memory only).
     pub fn record_whitebox_repo_file_read(&self, repo_id: &str, rel_path: &str) {
+        self.record_whitebox_repo_file_read_window(
+            None,
+            repo_id,
+            rel_path,
+            MICRO_PEEK_MIN_READ_BYTES,
+            MICRO_PEEK_MIN_READ_BYTES,
+            1,
+            MICRO_PEEK_MIN_READ_LINES,
+        );
+    }
+
+    /// `v4.6.8`: Window-aware repository read accounting. Always updates `recent_repo_reads`
+    /// for automatic code-slice materialization, while gating `whitebox_read_files` promotion so
+    /// header-only micro-peeks (`<40 lines && <1,200 bytes` on files `>= 2,400 bytes`) stay in
+    /// `whitebox_partial_reads` until cumulative reads cross threshold.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_whitebox_repo_file_read_window(
+        &self,
+        actor_id: Option<&str>,
+        repo_id: &str,
+        rel_path: &str,
+        returned_bytes: usize,
+        total_bytes: usize,
+        start_line: usize,
+        end_line: usize,
+    ) {
         let rid = repo_id.trim().trim_start_matches("repo:");
         let norm = normalize_rel(rel_path);
         if rid.is_empty() || norm.is_empty() {
             return;
         }
+        let s_u32 = start_line.max(1).min(u32::MAX as usize) as u32;
+        let e_u32 = end_line.max(start_line.max(1)).min(u32::MAX as usize) as u32;
+        let rec = RecentRepoRead {
+            repo_id: rid.to_string(),
+            rel_path: norm.clone(),
+            start_line: s_u32,
+            end_line: e_u32,
+        };
+        {
+            let mut recent = self
+                .recent_repo_reads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut push_ring = |key: &str, item: RecentRepoRead| {
+                let list = recent.entry(key.to_string()).or_default();
+                list.retain(|x| !(x.repo_id == item.repo_id && x.rel_path == item.rel_path));
+                list.push(item);
+                if list.len() > MAX_RECENT_REPO_READS_PER_ACTOR {
+                    let excess = list.len() - MAX_RECENT_REPO_READS_PER_ACTOR;
+                    list.drain(0..excess);
+                }
+            };
+            if let Some(aid) = actor_id.map(str::trim).filter(|s| !s.is_empty()) {
+                push_ring(aid, rec.clone());
+            }
+            push_ring("*", rec);
+        }
+
+        let returned_lines = if returned_bytes == 0 {
+            0
+        } else {
+            end_line.saturating_sub(start_line).saturating_add(1)
+        };
+        let mut promote = total_bytes < MICRO_PEEK_FILE_MIN_BYTES
+            || returned_bytes >= MICRO_PEEK_MIN_READ_BYTES
+            || returned_lines >= MICRO_PEEK_MIN_READ_LINES;
+
+        let partial_key = (rid.to_string(), norm.clone());
+        if !promote {
+            let mut partials = self
+                .whitebox_partial_reads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let slot = partials.entry(partial_key.clone()).or_default();
+            slot.cumulative_bytes = slot.cumulative_bytes.saturating_add(returned_bytes);
+            slot.cumulative_lines = slot.cumulative_lines.saturating_add(returned_lines);
+            slot.total_bytes = slot.total_bytes.max(total_bytes);
+            if slot.cumulative_bytes >= MICRO_PEEK_MIN_READ_BYTES
+                || slot.cumulative_lines >= MICRO_PEEK_MIN_READ_LINES
+            {
+                partials.remove(&partial_key);
+                promote = true;
+            }
+        } else {
+            let mut partials = self
+                .whitebox_partial_reads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            partials.remove(&partial_key);
+        }
+
+        if !promote {
+            return;
+        }
+
         let mut guard = self
             .whitebox_read_files
             .lock()
@@ -485,6 +635,205 @@ impl RuntimeBroker {
                 ts.push(crate::now_ms());
             }
         }
+    }
+
+    /// `v4.6.8`: Deterministically extract bounded, sanitized repository source lines from disk
+    /// (anti-symlink, fail-closed) and persist them into CAS as `application/vnd.holmes.code-slice+json`.
+    /// Satisfies `CaseState::ensure_target_measured_evidence` even after external web intelligence
+    /// flips `has_ingested_external_intel = true` in Greybox Cases.
+    #[allow(clippy::too_many_arguments)]
+    pub fn materialize_repo_code_slice_artifact(
+        &self,
+        actor: ActorRole,
+        actor_id: &str,
+        repo_target_id: &str,
+        file_path: &str,
+        start_line: u32,
+        end_line: u32,
+        trace_spans: &[CodeProofSpan],
+        label: &str,
+    ) -> Result<ArtifactMeta> {
+        let state = self.store().read_arc()?;
+        let clean_repo = repo_target_id.trim().trim_start_matches("repo:");
+        let read_bounded_span = |rid: &str,
+                                 rel: &str,
+                                 s_ln: u32,
+                                 e_ln: u32,
+                                 role: &str,
+                                 note: Option<&str>|
+         -> Result<serde_json::Value> {
+            let target_key = format!("repo:{}", rid.trim().trim_start_matches("repo:"));
+            let Some(TargetSpec::RepoPath { path, .. }) = state.targets.get(&target_key) else {
+                return Err(RuntimeError::Denied(format!(
+                    "repo target '{target_key}' is not registered in Case"
+                )));
+            };
+            let canon_root = fs::canonicalize(path).map_err(|e| {
+                RuntimeError::Denied(format!("repo root '{target_key}' unreadable: {e}"))
+            })?;
+            let norm_rel = normalize_rel(rel);
+            if norm_rel.is_empty() || norm_rel.contains("..") {
+                return Err(RuntimeError::Denied(format!(
+                    "invalid repo file_path '{rel}'"
+                )));
+            }
+            let joined = canon_root.join(&norm_rel);
+            let meta = fs::symlink_metadata(&joined).map_err(|e| {
+                RuntimeError::Denied(format!("file '{target_key}/{norm_rel}' not found: {e}"))
+            })?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(RuntimeError::Denied(format!(
+                    "'{target_key}/{norm_rel}' must be a regular non-symlink file"
+                )));
+            }
+            let canon_file = fs::canonicalize(&joined).map_err(|e| {
+                RuntimeError::Denied(format!("failed to canonicalize '{norm_rel}': {e}"))
+            })?;
+            if !canon_file.starts_with(&canon_root) {
+                return Err(RuntimeError::Denied(format!(
+                    "path '{norm_rel}' escapes repo root '{target_key}'"
+                )));
+            }
+            let mut f = open_nofollow_read(&canon_file)?;
+            let mut buf = Vec::new();
+            f.by_ref().take(512 * 1024).read_to_end(&mut buf)?;
+            let text = String::from_utf8_lossy(&buf);
+            let lines: Vec<&str> = text.lines().collect();
+            let total_lines = lines.len().max(1) as u32;
+            let eff_start = s_ln.max(1).min(total_lines);
+            let eff_end = e_ln
+                .max(eff_start)
+                .min(eff_start.saturating_add(119))
+                .min(total_lines);
+            let mut excerpt = String::new();
+            for ln in eff_start..=eff_end {
+                if let Some(line_txt) = lines.get((ln - 1) as usize) {
+                    excerpt.push_str(&format!("{ln}: {line_txt}\n"));
+                }
+            }
+            let sanitized = clip_utf8(&sanitize_untrusted_repo_slice(&excerpt), 16 * 1024);
+            Ok(serde_json::json!({
+                "role": role,
+                "repo_target_id": rid.trim().trim_start_matches("repo:"),
+                "file_path": norm_rel,
+                "start_line": eff_start,
+                "end_line": eff_end,
+                "excerpt_bytes": sanitized.len(),
+                "note": note,
+                "excerpt": sanitized,
+            }))
+        };
+
+        let primary_span = read_bounded_span(
+            clean_repo,
+            file_path,
+            start_line,
+            end_line,
+            "primary",
+            None,
+        )?;
+        let mut resolved_spans = Vec::new();
+        for sp in trace_spans
+            .iter()
+            .take(holmes_kernel::MAX_STATIC_CODE_PROOF_SPANS)
+        {
+            let sp_rid = sp
+                .repo_target_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(clean_repo);
+            let role_str = serde_json::to_value(sp.role)
+                .ok()
+                .and_then(|v| v.as_str().map(ToOwned::to_owned))
+                .unwrap_or_else(|| "propagator".to_string());
+            if let Ok(v) = read_bounded_span(
+                sp_rid,
+                &sp.file_path,
+                sp.start_line,
+                sp.end_line,
+                &role_str,
+                sp.note.as_deref(),
+            ) {
+                resolved_spans.push(v);
+            }
+        }
+        let bundle = serde_json::json!({
+            "schema": "holmes.code_slice.v1",
+            "repo_target_id": clean_repo,
+            "primary_span": primary_span,
+            "trace_spans": resolved_spans,
+            "materialized_by": "v4.6.8_auto_slice",
+        });
+        let bytes = serde_json::to_vec(&bundle)?;
+        let meta = self.store().store_artifact(
+            actor,
+            actor_id,
+            "application/vnd.holmes.code-slice+json",
+            label.to_string(),
+            &bytes,
+        )?;
+        Ok(meta)
+    }
+
+    /// `v4.6.8`: Auto-materialize a `code-slice+json` artifact from the actor's most recent
+    /// authorized `fs_read` on a repository target (or from `preferred_repo_target` if it already
+    /// points to `repo:<id>/<rel_path>`).
+    pub fn materialize_recent_repo_code_slice_artifact(
+        &self,
+        actor: ActorRole,
+        actor_id: &str,
+        preferred_repo_target: Option<&str>,
+        label: &str,
+    ) -> Result<Option<ArtifactMeta>> {
+        if let Some(pref) = preferred_repo_target.map(str::trim)
+            && let Some(rest) = pref.strip_prefix("repo:")
+            && let Some((rid, rel)) = rest.split_once('/')
+        {
+            let clean_rel = rel.split(':').next().unwrap_or(rel).trim();
+            if !rid.trim().is_empty() && !clean_rel.is_empty() {
+                if let Ok(meta) = self.materialize_repo_code_slice_artifact(
+                    actor,
+                    actor_id,
+                    rid.trim(),
+                    clean_rel,
+                    1,
+                    80,
+                    &[],
+                    label,
+                ) {
+                    return Ok(Some(meta));
+                }
+            }
+        }
+        let pref_repo_id = preferred_repo_target
+            .and_then(|s| s.trim().strip_prefix("repo:"))
+            .map(|rest| rest.split('/').next().unwrap_or(rest).trim().to_string())
+            .filter(|s| !s.is_empty());
+        let recent = self.recent_repo_reads_for_actor(actor_id);
+        let chosen = recent
+            .iter()
+            .rev()
+            .find(|r| {
+                pref_repo_id
+                    .as_deref()
+                    .is_none_or(|want| r.repo_id.eq_ignore_ascii_case(want))
+            })
+            .or_else(|| recent.last());
+        let Some(hit) = chosen else {
+            return Ok(None);
+        };
+        let meta = self.materialize_repo_code_slice_artifact(
+            actor,
+            actor_id,
+            &hit.repo_id,
+            &hit.rel_path,
+            hit.start_line,
+            hit.end_line,
+            &[],
+            label,
+        )?;
+        Ok(Some(meta))
     }
 
     /// Snapshot of `unix_millis` timestamps when distinct new repository files were first read.
@@ -520,6 +869,7 @@ impl RuntimeBroker {
         );
         let cache_path = index_dir.join(cache_name);
         if let Some(cached) = read_cached_json::<WhiteboxRepoProfile>(&cache_path)
+            && cached.schema_version == WHITEBOX_PROFILE_SCHEMA_VERSION
             && cached.manifest_digest == graph.manifest_digest
             && cached.repo_id == clean_id
         {
@@ -586,6 +936,15 @@ impl RuntimeBroker {
                 }
             }
         }
+        // `v4.6.8`: Also count `dead_ends` explicitly anchored to `repo:<repo_id>/<rel_path>`
+        // as inspected/dispositioned files.
+        for de in state.dead_ends.values() {
+            for candidate in [&de.target, &de.fingerprint] {
+                if let Some((rid, rel)) = extract_repo_rel_from_ref(candidate) {
+                    reads.entry(rid).or_default().insert(rel);
+                }
+            }
+        }
 
         let profiles = self.build_or_load_all_whitebox_profiles(state);
         let mut cov = WhiteboxCaseCoverage {
@@ -603,6 +962,7 @@ impl RuntimeBroker {
                 .map(|s| s.iter().filter(|r| !is_excluded_vendor_path(r)).count())
                 .unwrap_or(0);
             let entry_points_inspected = p.entry_points.iter().filter(|e| is_read(e)).count();
+            let controllers_inspected = p.controllers.iter().filter(|c| is_read(c)).count();
             let high_risk_sinks_inspected =
                 p.high_risk_sink_files.iter().filter(|e| is_read(e)).count();
             let mut sinks_by_class = BTreeMap::new();
@@ -633,6 +993,13 @@ impl RuntimeBroker {
                     }
                     acc
                 });
+            let uninspected_controllers_sample: Vec<String> = p
+                .controllers
+                .iter()
+                .filter(|c| !is_read(c))
+                .take(10)
+                .cloned()
+                .collect();
             let uninspected_sinks_sample: Vec<String> = p
                 .high_risk_sink_files
                 .iter()
@@ -645,6 +1012,8 @@ impl RuntimeBroker {
             cov.inspected_files += inspected_files;
             cov.entry_points_total += p.entry_points_total;
             cov.entry_points_inspected += entry_points_inspected;
+            cov.controllers_total += p.controllers_total;
+            cov.controllers_inspected += controllers_inspected;
             cov.high_risk_sinks_total += p.high_risk_sink_files.len();
             cov.high_risk_sinks_inspected += high_risk_sinks_inspected;
             cov.dependencies_total += dependencies_total;
@@ -656,6 +1025,8 @@ impl RuntimeBroker {
                 inspected_files,
                 entry_points_total: p.entry_points_total,
                 entry_points_inspected,
+                controllers_total: p.controllers_total,
+                controllers_inspected,
                 high_risk_sinks_total: p.high_risk_sink_files.len(),
                 high_risk_sinks_inspected,
                 sinks_by_class,
@@ -663,6 +1034,7 @@ impl RuntimeBroker {
                 dependencies_inspected,
                 shared_core_files_read,
                 uninspected_entrypoints_sample,
+                uninspected_controllers_sample,
                 uninspected_sinks_sample,
             });
         }
@@ -828,6 +1200,7 @@ fn build_profile_from_disk_and_graph(
     let mut lang_counts: BTreeMap<String, (usize, u64)> = BTreeMap::new();
     let mut frameworks: BTreeSet<String> = BTreeSet::new();
     let mut entry_points: BTreeSet<String> = BTreeSet::new();
+    let mut controllers: BTreeSet<String> = BTreeSet::new();
     let mut biz_entries: BTreeSet<String> = BTreeSet::new();
     let mut config_files: BTreeSet<String> = BTreeSet::new();
     let mut dependencies: Vec<WhiteboxDependency> = Vec::new();
@@ -840,6 +1213,7 @@ fn build_profile_from_disk_and_graph(
         lang_counts: &'a mut BTreeMap<String, (usize, u64)>,
         frameworks: &'a mut BTreeSet<String>,
         entry_points: &'a mut BTreeSet<String>,
+        controllers: &'a mut BTreeSet<String>,
         biz_entries: &'a mut BTreeSet<String>,
         config_files: &'a mut BTreeSet<String>,
         dependencies: &'a mut Vec<WhiteboxDependency>,
@@ -1069,6 +1443,64 @@ fn build_profile_from_disk_and_graph(
                 if name_lc == "codeigniter.php" {
                     ctx.frameworks.insert("CodeIgniter".to_string());
                 }
+                let looks_controller = (name_lc.ends_with("controller.php")
+                    || rel_lc.contains("/controllers/"))
+                    && name_lc != "controller.php"
+                    && name_lc != "basecontroller.php"
+                    && !name_lc.contains("apidoc");
+                if looks_controller
+                    && let Some(txt) = read_small_text(&full, MAX_MANIFEST_PARSE_BYTES)
+                    && php_file_has_handler_method(&txt)
+                {
+                    ctx.controllers.insert(rel.clone());
+                    ctx.entry_points.insert(rel.clone());
+                }
+            } else if name_lc.ends_with(".vue") || name_lc.ends_with(".svelte") {
+                if name_lc.ends_with(".vue") {
+                    ctx.frameworks.insert("Vue".to_string());
+                } else {
+                    ctx.frameworks.insert("Svelte".to_string());
+                }
+                let vue_view_entry = name_lc == "app.vue"
+                    || rel_lc.contains("/views/")
+                    || rel_lc.starts_with("src/views/")
+                    || rel_lc.contains("/pages/")
+                    || rel_lc.starts_with("src/pages/")
+                    || rel_lc.contains("/router/");
+                let has_dom_sink = if vue_view_entry {
+                    true
+                } else {
+                    read_small_text(&full, MAX_PHP_SNIFF_BYTES).is_some_and(|txt| {
+                        let tlc = txt.to_ascii_lowercase();
+                        tlc.contains("v-html")
+                            || tlc.contains(":inner-html.prop")
+                            || tlc.contains("innerhtml")
+                            || tlc.contains("document.write(")
+                            || tlc.contains("dangerouslysetinnerhtml")
+                    })
+                };
+                if has_dom_sink {
+                    ctx.entry_points.insert(rel.clone());
+                    if is_biz_logic_path(&rel_lc)
+                        && ctx.biz_entries.len() < MAX_BIZ_ENTRYPOINTS_STORED
+                    {
+                        ctx.biz_entries.insert(rel.clone());
+                    }
+                }
+            } else if (name_lc.ends_with(".js")
+                || name_lc.ends_with(".ts")
+                || name_lc.ends_with(".tsx")
+                || name_lc.ends_with(".jsx"))
+                && (rel_lc.contains("/router/")
+                    || rel_lc.starts_with("src/router/")
+                    || name_lc == "router.js"
+                    || name_lc == "router.ts"
+                    || rel_lc.contains("/controllers/"))
+            {
+                ctx.entry_points.insert(rel.clone());
+                if rel_lc.contains("/controllers/") {
+                    ctx.controllers.insert(rel.clone());
+                }
             }
         }
     }
@@ -1077,6 +1509,7 @@ fn build_profile_from_disk_and_graph(
         lang_counts: &mut lang_counts,
         frameworks: &mut frameworks,
         entry_points: &mut entry_points,
+        controllers: &mut controllers,
         biz_entries: &mut biz_entries,
         config_files: &mut config_files,
         dependencies: &mut dependencies,
@@ -1119,6 +1552,11 @@ fn build_profile_from_disk_and_graph(
         }
         let top_dir = top_level_dir(&rel);
         for sink in &sym.sinks {
+            if rel.to_ascii_lowercase().ends_with(".vue")
+                || rel.to_ascii_lowercase().ends_with(".svelte")
+            {
+                entry_points.insert(rel.clone());
+            }
             let key = (sink.class, top_dir.clone());
             let slot = cluster_map.entry(key).or_insert((0, 0, Vec::new()));
             slot.0 += 1;
@@ -1182,6 +1620,11 @@ fn build_profile_from_disk_and_graph(
         .into_iter()
         .take(MAX_ENTRYPOINTS_STORED)
         .collect();
+    let controllers_total = controllers.len();
+    let controllers_vec: Vec<String> = controllers
+        .into_iter()
+        .take(MAX_CONTROLLERS_STORED)
+        .collect();
     let sink_files_by_class = sink_files_by_class_set
         .into_iter()
         .map(|(k, v)| {
@@ -1195,6 +1638,7 @@ fn build_profile_from_disk_and_graph(
         .collect();
 
     Ok(WhiteboxRepoProfile {
+        schema_version: WHITEBOX_PROFILE_SCHEMA_VERSION,
         repo_target_id: format!("repo:{repo_id}"),
         repo_id: repo_id.to_string(),
         manifest_digest: graph.manifest_digest.clone(),
@@ -1203,6 +1647,8 @@ fn build_profile_from_disk_and_graph(
         frameworks: frameworks.into_iter().collect(),
         entry_points_total,
         entry_points: entry_points_vec,
+        controllers_total,
+        controllers: controllers_vec,
         business_logic_entry_points: biz_entries.into_iter().collect(),
         config_and_schema_files: config_files.into_iter().collect(),
         dependencies,
@@ -1216,13 +1662,47 @@ fn build_profile_from_disk_and_graph(
 
 fn extract_guard_anomalies(graph: &CachedCodeGraph) -> Vec<WhiteboxGuardAnomaly> {
     let mut by_family: BTreeMap<String, Vec<&CodeSymbolNode>> = BTreeMap::new();
+    let mut controller_dirs: BTreeMap<String, BTreeMap<String, (u32, BTreeSet<String>)>> =
+        BTreeMap::new();
+    let mut file_guards_all: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
     for node in &graph.symbols {
-        let Some(ref rpath) = node.route_path else {
-            continue;
-        };
         if is_excluded_vendor_path(&node.file_path) {
             continue;
         }
+        file_guards_all
+            .entry(node.file_path.clone())
+            .or_default()
+            .extend(node.guards.iter().cloned());
+
+        let file_lc = node.file_path.to_ascii_lowercase();
+        let is_controller_file = (file_lc.contains("/controllers/")
+            || file_lc.ends_with("controller.php"))
+            && !file_lc.ends_with("/controller.php")
+            && !file_lc.ends_with("/basecontroller.php")
+            && !file_lc.contains("apidoc");
+        if is_controller_file
+            && (file_lc.contains("/backend/")
+                || file_lc.contains("/admin/")
+                || file_lc.contains("/controllers/"))
+        {
+            let dir_key = node
+                .file_path
+                .rsplit_once('/')
+                .map(|(d, _)| d.to_string())
+                .unwrap_or_else(|| ".".to_string());
+            let entry = controller_dirs
+                .entry(dir_key)
+                .or_default()
+                .entry(node.file_path.clone())
+                .or_insert((node.start_line, BTreeSet::new()));
+            entry.0 = entry.0.min(node.start_line);
+            entry.1.extend(node.guards.iter().cloned());
+        }
+
+        let Some(ref rpath) = node.route_path else {
+            continue;
+        };
         let prefix = rpath
             .split('/')
             .filter(|s| !s.is_empty())
@@ -1234,7 +1714,10 @@ fn extract_guard_anomalies(graph: &CachedCodeGraph) -> Vec<WhiteboxGuardAnomaly>
             .or_default()
             .push(node);
     }
+
     let mut out = Vec::new();
+    let mut seen_outliers: BTreeSet<(String, String)> = BTreeSet::new();
+
     for (family, handlers) in by_family {
         if handlers.len() < 2 {
             continue;
@@ -1251,16 +1734,97 @@ fn extract_guard_anomalies(graph: &CachedCodeGraph) -> Vec<WhiteboxGuardAnomaly>
                     if out.len() >= MAX_GUARD_ANOMALIES_STORED {
                         return out;
                     }
-                    out.push(WhiteboxGuardAnomaly {
-                        route_family: family.clone(),
-                        missing_guard: guard.to_string(),
-                        outlier_location: format!("{}:{}", outlier.file_path, outlier.start_line),
-                        peer_enforced_ratio: format!("{count}/{}", handlers.len()),
-                    });
+                    let loc = format!("{}:{}", outlier.file_path, outlier.start_line);
+                    if seen_outliers.insert((loc.clone(), guard.to_string())) {
+                        out.push(WhiteboxGuardAnomaly {
+                            route_family: family.clone(),
+                            missing_guard: guard.to_string(),
+                            outlier_location: loc,
+                            peer_enforced_ratio: format!("{count}/{}", handlers.len()),
+                        });
+                    }
                 }
             }
         }
     }
+
+    // `v4.6.8`: Sibling Backend/Admin controller guard parity (>= 30% peer enforcement).
+    for (dir_key, files) in controller_dirs {
+        if files.len() < 3 {
+            continue;
+        }
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for (_, guards) in files.values() {
+            for g in guards {
+                if g == "rbac_role_guard" || g == "auth_guard" {
+                    *counts.entry(g.as_str()).or_insert(0) += 1;
+                }
+            }
+        }
+        for (guard, count) in counts {
+            if count >= 2 && count < files.len() && count * 10 >= files.len() * 3 {
+                for (fpath, (start_ln, guards)) in &files {
+                    if guards.contains(guard) {
+                        continue;
+                    }
+                    if out.len() >= MAX_GUARD_ANOMALIES_STORED {
+                        return out;
+                    }
+                    let loc = format!("{fpath}:{start_ln}");
+                    if seen_outliers.insert((loc.clone(), guard.to_string())) {
+                        out.push(WhiteboxGuardAnomaly {
+                            route_family: format!("{dir_key}/*"),
+                            missing_guard: guard.to_string(),
+                            outlier_location: loc,
+                            peer_enforced_ratio: format!("{count}/{}", files.len()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // `v4.6.8`: Unscoped ORM write heuristic (`find` + `update`/`delete`/`save` without tenant/RBAC guard).
+    let mut unscoped_added = 0usize;
+    for node in &graph.symbols {
+        if out.len() >= MAX_GUARD_ANOMALIES_STORED || unscoped_added >= 6 {
+            break;
+        }
+        let file_lc = node.file_path.to_ascii_lowercase();
+        if !(file_lc.contains("/controllers/") || file_lc.ends_with("controller.php"))
+            || is_excluded_vendor_path(&node.file_path)
+        {
+            continue;
+        }
+        let has_lookup = node.callees.contains("find")
+            || node.callees.contains("findOrFail")
+            || node.callees.contains("first");
+        let has_mutation = node.callees.contains("update")
+            || node.callees.contains("delete")
+            || node.callees.contains("destroy")
+            || node.callees.contains("save");
+        if !has_lookup || !has_mutation {
+            continue;
+        }
+        let fg = file_guards_all.get(&node.file_path);
+        let has_tenant = node.guards.contains("tenant_org_scope")
+            || fg.is_some_and(|s| s.contains("tenant_org_scope"));
+        let has_rbac = node.guards.contains("rbac_role_guard")
+            || fg.is_some_and(|s| s.contains("rbac_role_guard"));
+        if !has_tenant && !has_rbac {
+            let loc = format!("{}:{}", node.file_path, node.start_line);
+            if seen_outliers.insert((loc.clone(), "unscoped_orm_write".to_string())) {
+                out.push(WhiteboxGuardAnomaly {
+                    route_family: format!("{}::{}", node.file_path, node.name),
+                    missing_guard: "tenant_org_scope/rbac_role_guard (unscoped ORM write)".into(),
+                    outlier_location: loc,
+                    peer_enforced_ratio: "heuristic".into(),
+                });
+                unscoped_added += 1;
+            }
+        }
+    }
+
     out
 }
 
@@ -1329,6 +1893,18 @@ fn parse_package_json(
                     }
                     "fastify" => {
                         frameworks.insert("Fastify".into());
+                    }
+                    "vue" | "@vue/cli-service" => {
+                        frameworks.insert("Vue".into());
+                    }
+                    "nuxt" => {
+                        frameworks.insert("Nuxt".into());
+                    }
+                    "react" => {
+                        frameworks.insert("React".into());
+                    }
+                    "svelte" => {
+                        frameworks.insert("Svelte".into());
                     }
                     _ => {}
                 }
@@ -1515,6 +2091,43 @@ fn top_level_dir(rel: &str) -> String {
     rel.split_once('/')
         .map(|(head, _)| head.to_string())
         .unwrap_or_else(|| ".".to_string())
+}
+
+fn php_file_has_handler_method(txt: &str) -> bool {
+    for raw_line in txt.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with('*') {
+            continue;
+        }
+        let lc = trimmed.to_ascii_lowercase();
+        if let Some(after) = lc.strip_prefix("public function ")
+            && !after.trim_start().starts_with("__construct")
+        {
+            return true;
+        }
+        if let Some(after) = lc.strip_prefix("public static function ")
+            && !after.trim_start().starts_with("__construct")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_repo_rel_from_ref(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    let idx = trimmed.find("repo:")?;
+    let after = &trimmed[idx + 5..];
+    let token = after.split_whitespace().next()?;
+    let (rid, rest) = token.split_once('/')?;
+    let rel_raw = rest.split(':').next().unwrap_or(rest);
+    let rid = rid.trim();
+    let rel = normalize_rel(rel_raw.trim_end_matches([',', ';', ')', ']']));
+    if rid.is_empty() || rel.is_empty() {
+        None
+    } else {
+        Some((rid.to_string(), rel))
+    }
 }
 
 fn normalize_rel(raw: &str) -> String {

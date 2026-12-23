@@ -276,9 +276,25 @@ pub fn read_merged_case_trace_lines(case_dir: &Path) -> Vec<String> {
     out
 }
 
-/// Atomically append one JSON trace line + trailing `\n` in a single `write()` syscall on an
-/// `O_APPEND` file descriptor (`0600` + `O_NOFOLLOW` on Unix) so concurrent Swarm Worker threads
-/// never interleave `}{` payloads (`#100` Item 6).
+fn trace_dir_lock(logs_dir: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    static TRACE_DIR_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let canonical = std::fs::canonicalize(logs_dir).unwrap_or_else(|_| logs_dir.to_path_buf());
+    let map = TRACE_DIR_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(canonical)
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
+/// Atomically append one JSON trace line + trailing `\n` under a per-directory process mutex
+/// (`O_APPEND` file descriptor, `0600` + `O_NOFOLLOW` on Unix) so concurrent Swarm Worker threads
+/// never interleave `}{` payloads or race across `trace.jsonl -> trace.1.jsonl` rotation (`#100`, `v4.6.9`).
 pub fn append_case_trace_to_dir(
     case_dir: &Path,
     entry: &serde_json::Value,
@@ -288,6 +304,8 @@ pub fn append_case_trace_to_dir(
     if std::fs::create_dir_all(&logs_dir).is_err() {
         return;
     }
+    let dir_lock = trace_dir_lock(&logs_dir);
+    let _io_guard = dir_lock.lock().unwrap_or_else(|e| e.into_inner());
     let path = logs_dir.join("trace.jsonl");
     if !disable_rotation
         && let Ok(meta) = std::fs::metadata(&path)
@@ -302,6 +320,7 @@ pub fn append_case_trace_to_dir(
     line.push('\n');
     if let Ok(mut file) = holmes_kernel::open_private_append_file(&path) {
         let _ = file.write_all(line.as_bytes());
+        let _ = file.flush();
     }
 }
 

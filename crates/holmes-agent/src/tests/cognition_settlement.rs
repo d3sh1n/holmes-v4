@@ -3324,23 +3324,34 @@ async fn wave3_v41_two_mode_settlement_captcha_gate_lead_probes_profiles_and_con
         blocked_lead_mut_post.content
     );
 
-    // 4 allowed read-only / canary probes:
-    for (idx, (tool, args_v)) in [
+    // 3 live read-only / canary network probes + 1 ledger-short-circuited `web_surface_probe`
+    // (`int-map-settle` is actively Claimed on `origin`, so v4.6.9 local short-circuit consumes 0
+    // of Lead's 4/4 live network probe budget) + 4th live network probe:
+    for (idx, (tool, args_v, expect_short_circuit)) in [
         (
             "http_request",
             json!({ "method": "GET", "url": format!("{origin}/api/health") }),
+            false,
         ),
         (
             "http_request",
             json!({ "method": "HEAD", "url": format!("{origin}/api/profile") }),
+            false,
         ),
         (
             "http_request",
             json!({ "method": "POST", "url": format!("{origin}/api/__holmes_404_canary") }),
+            false,
         ),
         (
             "web_surface_probe",
             json!({ "origin": &origin, "max_scripts": 1, "max_dynamic_chunks": 0 }),
+            true,
+        ),
+        (
+            "http_request",
+            json!({ "method": "GET", "url": format!("{origin}/api/extra") }),
+            false,
         ),
     ]
     .into_iter()
@@ -3355,18 +3366,25 @@ async fn wave3_v41_two_mode_settlement_captcha_gate_lead_probes_profiles_and_con
             idx + 1,
             out.content
         );
+        if expect_short_circuit {
+            assert!(
+                out.content.contains("\"short_circuited_from_ledger\": true"),
+                "Claimed-origin web_surface_probe must short-circuit locally without burning live probe cap: {}",
+                out.content
+            );
+        }
     }
-    // 5th network probe must be rejected!
+    // 5th live network probe must be rejected!
     let fifth_probe = exec
         .execute_swarm_supervisor_only(
             &swarm_lead_ctx,
             "http_request",
-            json!({ "method": "GET", "url": format!("{origin}/api/extra") }),
+            json!({ "method": "GET", "url": format!("{origin}/api/extra2") }),
         )
         .await;
     assert!(
         fifth_probe.is_error && fifth_probe.content.contains("4/4"),
-        "5th Swarm Lead probe must hit 4/4 cap: {}",
+        "5th Swarm Lead live probe must hit 4/4 cap: {}",
         fifth_probe.content
     );
 

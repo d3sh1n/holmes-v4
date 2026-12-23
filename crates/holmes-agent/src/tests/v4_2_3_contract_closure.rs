@@ -1165,8 +1165,8 @@ async fn v423_p18_p29_p210_p212_p213_spa_loopback_projection_delete_sentinel_cap
  {
     assert_eq!(
         crate::loop_engine::effective_stream_idle_timeout().as_secs(),
-        75,
-        "P1.8: stream idle timeout single source of truth must be 75s"
+        120,
+        "v4.6.8: stream idle timeout single source of truth must be 120s"
     );
 
     // 1. Backend API server on `127.0.0.1:PORT_API`:

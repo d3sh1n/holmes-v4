@@ -594,14 +594,13 @@ impl GraphReactor {
         intent_id: &str,
         _intent_kind: holmes_kernel::IntentKind,
     ) {
-        if self
-            .broker
-            .store()
-            .read_arc()
-            .is_ok_and(|st| st.is_pure_whitebox())
-        {
-            self.broker.flush_whitebox_coverage();
-            return;
+        if let Ok(st) = self.broker.store().read_arc() {
+            if st.has_repo_target() {
+                self.broker.flush_whitebox_coverage();
+            }
+            if st.is_pure_whitebox() {
+                return;
+            }
         }
         let _ = self.broker.apply_session_wire_footprint(
             holmes_kernel::ActorRole::Runtime,
@@ -637,14 +636,13 @@ impl GraphReactor {
             self.run_post_worker_zero_token_triage(intent_id, intent_kind);
             return;
         }
-        if self
-            .broker
-            .store()
-            .read_arc()
-            .is_ok_and(|st| st.is_pure_whitebox())
-        {
-            self.broker.flush_whitebox_coverage();
-            return;
+        if let Ok(st) = self.broker.store().read_arc() {
+            if st.has_repo_target() {
+                self.broker.flush_whitebox_coverage();
+            }
+            if st.is_pure_whitebox() {
+                return;
+            }
         }
         let _ = self.broker.apply_session_wire_footprint(
             ActorRole::Runtime,
@@ -856,6 +854,7 @@ impl GraphReactor {
                     } else {
                         self.run_post_worker_zero_token_triage(&out.intent_id, out.intent_kind);
                     }
+                    self.maybe_spawn_whitebox_exhausted_continuation(&out.intent_id);
                 }
             }
             GraphTaskOutcome::Strategist(out) => {
@@ -933,37 +932,82 @@ impl GraphReactor {
             GraphTaskOutcome::Verifier { key } => {
                 self.inflight.active_verifiers.remove(&key);
                 if let Ok(st) = self.broker.store().read_arc() {
-                    let should_schedule_retry = if let Some((fid, iid)) = key.split_once('#') {
-                        st.findings.get(fid).is_some_and(|f| {
-                            f.instances_needing_verification()
+                    // `v4.6.8`: Clear unfulfilled `dispatched_verifier_specs` token if this verifier
+                    // task exited without recording a receipt matching the dispatched token (e.g.
+                    // aborted/early-returned), preventing permanent `ver=0:none` starvation.
+                    if let Some(dispatched_tok) = self.cursors.dispatched_verifier_specs.get(&key) {
+                        let receipt_committed =
+                            crate::graph::reactor::verifier_dispatch_token_fulfilled(
+                                &st,
+                                &key,
+                                dispatched_tok,
+                            );
+                        if !receipt_committed {
+                            self.cursors.dispatched_verifier_specs.remove(&key);
+                            self.mark_cursors_dirty();
+                        }
+                    }
+                    let retry_backoff_ms: Option<u64> = if let Some((fid, iid)) = key.split_once('#')
+                    {
+                        st.findings.get(fid).and_then(|f| {
+                            let inst = f.instances.iter().find(|inst| inst.id == iid)?;
+                            if let Some((_, sh)) = f
+                                .instances_needing_verification()
                                 .into_iter()
                                 .find(|(id, _)| id == iid)
-                                .is_some_and(|(_, sh)| {
-                                    f.instances
-                                        .iter()
-                                        .find(|inst| inst.id == iid)
-                                        .is_some_and(|inst| {
-                                            crate::graph::triggers::inconclusive_receipt_count_for_spec(
-                                                &inst.verifications,
-                                                &sh,
-                                            ) == 1
-                                        })
-                                })
+                                && crate::graph::triggers::inconclusive_receipt_count_for_spec(
+                                    &inst.verifications,
+                                    &sh,
+                                ) == 1
+                            {
+                                return Some(
+                                    crate::graph::triggers::VERIFIER_INCONCLUSIVE_RETRY_BACKOFF_MS,
+                                );
+                            }
+                            if inst.status == holmes_kernel::InstanceVerificationStatus::Unverified
+                                && let Some(ref ispec) = inst.verification
+                                && crate::graph::triggers::pending_review_recoverable_for_spec(
+                                    ispec,
+                                    &inst.verifications,
+                                    &ispec.canonical_hash(),
+                                )
+                                .is_some()
+                            {
+                                return Some(
+                                    crate::graph::triggers::VERIFIER_PENDING_REVIEW_RECOVERY_BACKOFF_MS,
+                                );
+                            }
+                            None
                         })
                     } else {
-                        st.findings.get(&key).is_some_and(|f| {
-                            f.needs_verification_for_current_spec().is_some_and(|sh| {
-                                crate::graph::triggers::inconclusive_receipt_count_for_spec(
+                        st.findings.get(&key).and_then(|f| {
+                            if let Some(sh) = f.needs_verification_for_current_spec()
+                                && crate::graph::triggers::inconclusive_receipt_count_for_spec(
                                     &f.verifications,
                                     &sh,
                                 ) == 1
-                            })
+                            {
+                                return Some(
+                                    crate::graph::triggers::VERIFIER_INCONCLUSIVE_RETRY_BACKOFF_MS,
+                                );
+                            }
+                            if f.status == holmes_kernel::FindingStatus::Candidate
+                                && crate::graph::triggers::pending_review_recoverable_for_spec(
+                                    &f.verification,
+                                    &f.verifications,
+                                    &f.verification.canonical_hash(),
+                                )
+                                .is_some()
+                            {
+                                return Some(
+                                    crate::graph::triggers::VERIFIER_PENDING_REVIEW_RECOVERY_BACKOFF_MS,
+                                );
+                            }
+                            None
                         })
                     };
-                    if should_schedule_retry {
-                        let due_ms = crate::graph::nodes::now_ms().saturating_add(
-                            crate::graph::triggers::VERIFIER_INCONCLUSIVE_RETRY_BACKOFF_MS,
-                        );
+                    if let Some(backoff_ms) = retry_backoff_ms {
+                        let due_ms = crate::graph::nodes::now_ms().saturating_add(backoff_ms);
                         self.cursors
                             .verifier_retry_not_before_ms
                             .insert(key.clone(), due_ms);
@@ -973,10 +1017,7 @@ impl GraphReactor {
                         let case_id = st.case_id.clone();
                         let rev = st.revision;
                         tokio::spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(
-                                crate::graph::triggers::VERIFIER_INCONCLUSIVE_RETRY_BACKOFF_MS,
-                            ))
-                            .await;
+                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                             if !*cancel_wake.borrow() {
                                 let _ = broker_wake.events().send(
                                     holmes_runtime::RuntimeEvent::CaseUpdated {
@@ -986,6 +1027,152 @@ impl GraphReactor {
                                 );
                             }
                         });
+                    }
+                    // `v4.6.9`: Post-verifier deterministic lifecycle closure on top-level findings:
+                    // 1. Auto-archive substantively falsified Candidates (`[tier2_blind_judge=falsified]`
+                    //    without repair_hint, or >= 2 failed verifications) to `Rejected`.
+                    // 2. Escalate transport circuit-broken findings (2 consecutive transport failures)
+                    //    and exhausted `Tier1ReplayedPendingReview` findings to Operator Action Inbox.
+                    if !key.contains('#')
+                        && let Some(f) = st.findings.get(&key)
+                    {
+                        if let Some(reason) =
+                            crate::graph::triggers::should_auto_archive_falsified_candidate(f)
+                        {
+                            let patch = holmes_kernel::FindingCurationPatch {
+                                finding_id: f.id.clone(),
+                                archive_reason: Some(reason),
+                                ..Default::default()
+                            };
+                            if let Ok(next_st) = self.broker.store().curate_finding_cas(
+                                st.revision,
+                                ActorRole::Curator,
+                                "reactor-falsified-gc",
+                                patch,
+                            ) {
+                                let _ = self.broker.events().send(
+                                    holmes_runtime::RuntimeEvent::CaseUpdated {
+                                        case_id: next_st.case_id.clone(),
+                                        revision: next_st.revision,
+                                    },
+                                );
+                            }
+                        } else if f.status == holmes_kernel::FindingStatus::Candidate {
+                            let sh = f.verification.canonical_hash();
+                            let transport_cnt =
+                                crate::graph::triggers::consecutive_transport_inconclusive_count_for_spec(
+                                    &f.verifications,
+                                    &sh,
+                                );
+                            let pr_cnt =
+                                crate::graph::triggers::pending_review_judge_error_count_for_spec(
+                                    &f.verifications,
+                                    &sh,
+                                );
+                            if transport_cnt
+                                == crate::graph::triggers::VERIFIER_TRANSPORT_CIRCUIT_BREAKER_THRESHOLD
+                            {
+                                let orig = holmes_kernel::extract_single_finding_origin(f)
+                                    .unwrap_or_else(|| f.target.clone());
+                                let h12 = blake3::hash(orig.as_bytes()).to_hex()[..12].to_string();
+                                let item = holmes_kernel::OperatorActionItem {
+                                    id: format!("opact-egress-{h12}"),
+                                    dedup_key: format!("verifier-egress-{h12}"),
+                                    kind: holmes_kernel::OperatorActionKind::ContextOrFileDelivery {
+                                        target: orig.clone(),
+                                        question_or_file_spec: format!(
+                                            "Verifier replay to `{orig}` failed {transport_cnt} times with transport errors (VPN/proxy/target unreachable). Restore connectivity and confirm to resume verification for `{}`.",
+                                            f.id
+                                        ),
+                                        target_workspace_path: None,
+                                    },
+                                    priority: holmes_kernel::OperatorActionPriority::High,
+                                    title: format!("恢复验证目标网络连通性：{orig}"),
+                                    why_blocked: format!(
+                                        "独立 Verifier 重放 `{}` 时连续 {transport_cnt} 次遭遇传输层连接失败，已熔断自动重试。",
+                                        f.id
+                                    ),
+                                    expected_unlock_value: format!(
+                                        "恢复连通性或调整全局上游代理后，立即复验 `{}` 等挂起候选漏洞。",
+                                        f.id
+                                    ),
+                                    instructions: vec![
+                                        format!("确认本机 VPN / 上游代理可访问 `{orig}`"),
+                                        "点击确认后重新触发独立复现验证".into(),
+                                    ],
+                                    blocked_intent_ids: std::collections::BTreeSet::new(),
+                                    blocked_goal_ids: std::collections::BTreeSet::new(),
+                                    blocked_gap_ids: std::collections::BTreeSet::new(),
+                                    evidence_artifact_hashes: std::collections::BTreeSet::new(),
+                                    verify_spec:
+                                        holmes_kernel::OperatorActionVerifySpec::ContextAcceptedImmediate,
+                                    status: holmes_kernel::OperatorActionStatus::Open,
+                                    submission: None,
+                                    verification_history: Vec::new(),
+                                    granted_primitive_ids: std::collections::BTreeSet::new(),
+                                    unparked_intent_ids: std::collections::BTreeSet::new(),
+                                    close_or_expiry_reason: None,
+                                    created_by: "reactor-verifier-breaker".into(),
+                                    created_at_revision: 0,
+                                    updated_at_revision: 0,
+                                };
+                                let _ = self.broker.store().upsert_operator_action(
+                                    ActorRole::Runtime,
+                                    "reactor-verifier-breaker",
+                                    item,
+                                );
+                            } else if pr_cnt
+                                > crate::graph::triggers::MAX_PENDING_REVIEW_RECOVERY_RETRIES
+                            {
+                                let h12 = blake3::hash(f.id.as_bytes()).to_hex()[..12].to_string();
+                                let item = holmes_kernel::OperatorActionItem {
+                                    id: format!("opact-judge-{h12}"),
+                                    dedup_key: format!("judge-review-{h12}"),
+                                    kind: holmes_kernel::OperatorActionKind::ContextOrFileDelivery {
+                                        target: holmes_kernel::clip_unicode_chars(&f.target, 200),
+                                        question_or_file_spec: format!(
+                                            "Finding `{}` passed Tier-1 replay/slice verification but Tier-2 Blind Judge errored/timed out {pr_cnt} times. Please manually review and Sign or Reject.",
+                                            f.id
+                                        ),
+                                        target_workspace_path: None,
+                                    },
+                                    priority: holmes_kernel::OperatorActionPriority::Medium,
+                                    title: format!("人工复核盲审超时候选漏洞：{}", f.id),
+                                    why_blocked: format!(
+                                        "候选漏洞 `{}` 已通过 Tier-1 切片/重放校验，但 Tier-2 盲审连续 {pr_cnt} 次超时/异常，已停止自动重试。",
+                                        f.id
+                                    ),
+                                    expected_unlock_value: format!(
+                                        "人工审阅证据后直接签收或驳回 `{}`，完成案件收口。",
+                                        f.id
+                                    ),
+                                    instructions: vec![
+                                        format!("在漏洞面板查看 `{}` 的 Tier-1 证据切片与上下文", f.id),
+                                        "确认有效请直接签收，误报请驳回".into(),
+                                    ],
+                                    blocked_intent_ids: std::collections::BTreeSet::new(),
+                                    blocked_goal_ids: std::collections::BTreeSet::new(),
+                                    blocked_gap_ids: std::collections::BTreeSet::new(),
+                                    evidence_artifact_hashes: std::collections::BTreeSet::new(),
+                                    verify_spec:
+                                        holmes_kernel::OperatorActionVerifySpec::ContextAcceptedImmediate,
+                                    status: holmes_kernel::OperatorActionStatus::Open,
+                                    submission: None,
+                                    verification_history: Vec::new(),
+                                    granted_primitive_ids: std::collections::BTreeSet::new(),
+                                    unparked_intent_ids: std::collections::BTreeSet::new(),
+                                    close_or_expiry_reason: None,
+                                    created_by: "reactor-judge-escalation".into(),
+                                    created_at_revision: 0,
+                                    updated_at_revision: 0,
+                                };
+                                let _ = self.broker.store().upsert_operator_action(
+                                    ActorRole::Runtime,
+                                    "reactor-judge-escalation",
+                                    item,
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -1603,6 +1790,139 @@ impl GraphReactor {
                         + crate::graph::triggers::ESTATE_PROJECTION_DEBOUNCE,
                 );
             }
+        }
+    }
+
+    /// `v4.6.8`: When a `repo:*` `ModuleMap` or `DeepDive` whitebox intent finishes `Exhausted`
+    /// with unread target files, automatically spawn at most ONE bounded `<id>-cont` continuation
+    /// intent carrying the persisted `LineageCapsule` and up to 4 remaining unread files.
+    pub(super) fn maybe_spawn_whitebox_exhausted_continuation(&self, intent_id: &str) {
+        if intent_id.ends_with("-cont") {
+            return;
+        }
+        let Ok(st) = self.broker.store().read_arc() else {
+            return;
+        };
+        if !st.has_repo_target() {
+            return;
+        }
+        let Some(intent) = st.intents.get(intent_id) else {
+            return;
+        };
+        if intent.status != IntentStatus::Exhausted
+            || !matches!(
+                intent.kind,
+                holmes_kernel::IntentKind::ModuleMap | holmes_kernel::IntentKind::DeepDive
+            )
+        {
+            return;
+        }
+        let Some(target_raw) = intent.target.as_deref().map(str::trim) else {
+            return;
+        };
+        if !target_raw.starts_with("repo:") {
+            return;
+        }
+        let cont_id = format!("{intent_id}-cont");
+        if st.intents.contains_key(&cont_id) {
+            return;
+        }
+        let repo_id = target_raw
+            .strip_prefix("repo:")
+            .unwrap_or("")
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if repo_id.is_empty() {
+            return;
+        }
+        let cov = self.broker.compute_whitebox_coverage(&st);
+        let read_set: std::collections::BTreeSet<&str> = cov
+            .inspected_files_by_repo
+            .get(repo_id)
+            .map(|v| v.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        let Some(repo_cov) = cov.repos.iter().find(|r| r.repo_id == repo_id) else {
+            return;
+        };
+
+        let mut remaining: Vec<String> = Vec::new();
+        // First collect any explicit files named in the original intent that remain unread.
+        let combined = format!("{target_raw} {} {}", intent.title, intent.description);
+        for tok in combined.split(|c: char| {
+            c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '`' | '"' | '\'')
+        }) {
+            let clean = tok
+                .trim()
+                .trim_start_matches(&format!("repo:{repo_id}/"))
+                .trim_start_matches("./")
+                .trim_end_matches(['.', ':']);
+            if (clean.ends_with(".php")
+                || clean.ends_with(".vue")
+                || clean.ends_with(".ts")
+                || clean.ends_with(".js")
+                || clean.ends_with(".py")
+                || clean.ends_with(".go")
+                || clean.ends_with(".java"))
+                && !read_set.contains(clean)
+                && !remaining.contains(&clean.to_string())
+            {
+                remaining.push(clean.to_string());
+                if remaining.len() >= 4 {
+                    break;
+                }
+            }
+        }
+        if remaining.is_empty() {
+            for f in repo_cov
+                .uninspected_sinks_sample
+                .iter()
+                .chain(repo_cov.uninspected_controllers_sample.iter())
+            {
+                if !read_set.contains(f.as_str()) && !remaining.contains(f) {
+                    remaining.push(f.clone());
+                    if remaining.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+        }
+        if remaining.is_empty() {
+            return;
+        }
+        let cont_intent = holmes_kernel::Intent {
+            id: cont_id,
+            title: format!("Continue whitebox slice: {}", intent.title),
+            description: format!(
+                "Continuation of exhausted whitebox intent `{}` (prior files already logged in LineageCapsule — do NOT re-read them). Audit the remaining unread files in `repo:{repo_id}`: [{}]. File every confirmed code defect via `propose_finding(verification.kind=\"static_code_proof\")` and settle via `complete_intent`.",
+                intent.id,
+                remaining.join(", ")
+            ),
+            kind: intent.kind,
+            affinity: intent.affinity.clone(),
+            target: Some(format!("repo:{repo_id}")),
+            priority: intent.priority,
+            status: IntentStatus::Open,
+            parent_intent_id: Some(intent.id.clone()),
+            lineage_capsule_hash: intent.lineage_capsule_hash.clone(),
+            domain_cell: intent.domain_cell.clone(),
+            risk_area: intent.risk_area.clone(),
+            surface_profile: intent.surface_profile,
+            ..holmes_kernel::Intent::default()
+        };
+        if let Ok(updated) = self.broker.store().upsert_intent(
+            ActorRole::Runtime,
+            "whitebox-cont",
+            cont_intent,
+        ) {
+            let _ = self
+                .broker
+                .events()
+                .send(holmes_runtime::RuntimeEvent::CaseUpdated {
+                    case_id: updated.case_id.clone(),
+                    revision: updated.revision,
+                });
         }
     }
 }

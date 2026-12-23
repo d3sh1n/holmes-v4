@@ -32,13 +32,17 @@ pub use seed_lead::{
     evaluate_e0_origin_baseline_seed_with_options, evaluate_e1_lead_checkpoint_wakeup,
 };
 pub use verify_curate::{
-    ACTIVE_VERIFIED_MERGE_COOLDOWN_MS, MAX_SPEC_REPAIR_BATCH_TARGETS,
-    MAX_SPEC_REPAIR_CONSECUTIVE_ERRORS, SPEC_REPAIR_ERROR_BACKOFF_MS, UrgentCuratorTargets,
-    collect_urgent_micro_curator_targets, collect_urgent_spec_repair_targets,
+    ACTIVE_VERIFIED_MERGE_COOLDOWN_MS, MAX_PENDING_REVIEW_RECOVERY_RETRIES,
+    MAX_SPEC_REPAIR_BATCH_TARGETS, MAX_SPEC_REPAIR_CONSECUTIVE_ERRORS,
+    SPEC_REPAIR_ERROR_BACKOFF_MS, UrgentCuratorTargets, VERIFIER_PENDING_REVIEW_RECOVERY_BACKOFF_MS,
+    VERIFIER_TRANSPORT_CIRCUIT_BREAKER_THRESHOLD, collect_urgent_micro_curator_targets,
+    collect_urgent_spec_repair_targets, consecutive_transport_inconclusive_count_for_spec,
     evaluate_e3_pending_verification, evaluate_e4_urgent_micro_curator,
     evaluate_e6_active_verified_merge_curator, evaluate_e6_drain_auto_curator,
     finding_has_urgent_needs_repair_with_hint, inconclusive_receipt_count_for_spec,
-    max_case_finding_or_instance_rev, should_trigger_auto_curator,
+    is_transport_inconclusive_summary, max_case_finding_or_instance_rev,
+    pending_review_judge_error_count_for_spec, pending_review_recoverable_for_spec,
+    should_auto_archive_falsified_candidate, should_trigger_auto_curator,
     total_finding_verification_receipts, verifier_dispatch_token,
 };
 pub use worker_claim::{

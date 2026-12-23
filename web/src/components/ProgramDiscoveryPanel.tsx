@@ -388,6 +388,31 @@ export function ProgramDiscoveryPanel({
 
   // Local toolchain readiness
   const [localTools, setLocalTools] = useState<LocalToolchainStatus | null>(null);
+  const [busyToolRepair, setBusyToolRepair] = useState(false);
+
+  const handleRepairCrashedTools = async (toolNames: string[]) => {
+    if (!toolNames.length || busyToolRepair) return;
+    setBusyToolRepair(true);
+    setError(null);
+    try {
+      await api.installLocalTools({ tools: toolNames });
+      setNotice(
+        zh
+          ? `已触发托管版修复安装：${toolNames.join(", ")}，安装完成后将自动刷新工具链状态。`
+          : `Triggered managed install for: ${toolNames.join(", ")}. Refreshing toolchain status...`
+      );
+      window.setTimeout(() => {
+        api
+          .getLocalToolsStatus()
+          .then((res) => setLocalTools(res))
+          .catch(() => {});
+      }, 2500);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusyToolRepair(false);
+    }
+  };
 
   // Manual asset add drawer
   const [manualKind, setManualKind] = useState<"domain" | "subdomain" | "url" | "ip">("subdomain");
@@ -1708,9 +1733,42 @@ export function ProgramDiscoveryPanel({
                 {zh ? "工具链" : "Tools"} {toolchainDigest.coreReady}/{toolchainDigest.coreTotal}
               </span>
               {toolchainDigest.crashed.length > 0 && (
-                <span>
-                  · {toolchainDigest.crashed.map((c) => c.name).join(",")} ({zh ? "崩溃" : "crashed"})
-                </span>
+                <>
+                  <span>
+                    · {toolchainDigest.crashed.map((c) => c.name).join(",")} ({zh ? "崩溃" : "crashed"})
+                  </span>
+                  <button
+                    type="button"
+                    disabled={busyToolRepair}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleRepairCrashedTools(toolchainDigest.crashed.map((c) => c.name));
+                    }}
+                    style={{
+                      marginLeft: 6,
+                      padding: "1px 6px",
+                      fontSize: 11,
+                      borderRadius: 4,
+                      border: "1px solid rgba(251,191,36,0.5)",
+                      background: "rgba(251,191,36,0.14)",
+                      color: "inherit",
+                      cursor: busyToolRepair ? "wait" : "pointer",
+                    }}
+                    title={
+                      zh
+                        ? "自动下载并安装托管版二进制替换崩溃的系统版本"
+                        : "Install managed binary to replace crashed system binary"
+                    }
+                  >
+                    {busyToolRepair
+                      ? zh
+                        ? "修复中…"
+                        : "Installing…"
+                      : zh
+                        ? "一键安装托管版"
+                        : "Install Managed"}
+                  </button>
+                </>
               )}
             </span>
           )}

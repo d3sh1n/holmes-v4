@@ -62,7 +62,8 @@ pub use broker::{
     MAX_CONCURRENCY_COHORT_STREAMS, MAX_EPHEMERAL_POC_BYTES, MAX_HTTP_BATCH_ITEMS,
     MAX_SHADOW_RECON_HARVEST_BYTES, MAX_WINDOWED_READ_BYTES, MAX_WORKER_MUTATING_COHORT_STREAMS,
     MINIMAL_VALID_1X1_PNG_BASE64, RAW_WIRE_BYTES_B64_PREFIX, RECON_ARCHIVE_MAX_SHARDS,
-    RECON_ARCHIVE_SHARD_MAX_BYTES, RuntimeBroker, SCRIPT_RECEIPT_MEDIA_TYPE, SCRIPT_RECEIPTS_ENV,
+    RECON_ARCHIVE_SHARD_MAX_BYTES, RecentRepoRead, RuntimeBroker, SCRIPT_RECEIPT_MEDIA_TYPE,
+    SCRIPT_RECEIPTS_ENV,
     SemanticTruthJudge, SharedGlobalProxy, ShellExecRequest, ShellExecResponse, WirePlanRunOutcome,
     classify_http_action, classify_non_operator_command, current_active_attempt_id,
     detect_unkeyed_or_empty_secret_jwt, encode_multipart_form_data_raw, endpoint_role,
@@ -170,11 +171,12 @@ pub use traffic::{
     TrafficSearchHit, TrafficSearchQuery, TrafficSearchResult,
 };
 pub use vault::{
-    build_redacted_projection_array, collect_known_vault_roles,
+    apply_query_params_to_url, build_redacted_projection_array, collect_known_vault_roles,
     compute_vault_entry_secret_fingerprint, delete_case_vault_role, ensure_case_vault_synced,
-    extract_profile_headers, extract_vault_secret_literals, find_vault_profile_by_name,
-    infer_role_tier, is_masked_secret_placeholder, json_contains_unmasked_auth_secrets,
-    merge_vault_profiles, normalize_origin_entry, normalize_vault_profiles_json,
+    extract_profile_headers, extract_profile_query_params, extract_vault_secret_literals,
+    find_vault_profile_by_name, infer_role_tier, is_masked_secret_placeholder,
+    json_contains_unmasked_auth_secrets, merge_vault_profiles, normalize_cookie_domain,
+    normalize_origin_entry, normalize_origin_or_wildcard_entry, normalize_vault_profiles_json,
     persist_case_vault_and_projection, profile_allows_target_origin, read_vault_file_raw,
     vault_contains_session_secret, write_vault_file_atomic,
 };

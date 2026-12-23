@@ -13,7 +13,9 @@ pub use curator::{CURATOR_SYSTEM_PROMPT, CURATOR_WHITEBOX_ADDENDUM, build_curato
 pub use lead::{
     LEAD_WEB_INTEL_RULE, build_lead_system_prompt, render_deferred_directions_sitrep_section,
 };
-pub use strategist::{STRATEGIST_WHITEBOX_ADDENDUM, build_strategist_system_prompt};
+pub use strategist::{
+    STRATEGIST_GREYBOX_ADDENDUM, STRATEGIST_WHITEBOX_ADDENDUM, build_strategist_system_prompt,
+};
 pub use worker::{
     WORKER_EXEC_GATE_NOTE, WORKER_SOP_PROBING_BASELINE, WORKER_SOP_PROBING_HTTP_BATCH,
     WORKER_WEB_INTEL_BASE, WORKER_WEB_INTEL_DISCIPLINE, WORKER_WEB_INTEL_EXEC_GATE_NOTE,

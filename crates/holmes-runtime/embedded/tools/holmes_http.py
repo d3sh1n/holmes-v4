@@ -42,8 +42,30 @@ _DEFAULT_BROWSER_UA = (
 )
 
 
-def _build_proxy_aware_opener():
-    handlers = []
+def _origin_tuple(url):
+    sp = urllib.parse.urlsplit(url)
+    scheme = (sp.scheme or "http").lower()
+    host = (sp.hostname or "").lower()
+    port = sp.port or (443 if scheme == "https" else 80)
+    return (scheme, host, port)
+
+
+class _ScopedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, follow_redirects=False, allow_cross_origin=False):
+        self._follow_redirects = bool(follow_redirects)
+        self._allow_cross_origin = bool(allow_cross_origin)
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not self._follow_redirects:
+            return None
+        if not self._allow_cross_origin:
+            if _origin_tuple(req.full_url) != _origin_tuple(newurl):
+                return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _build_proxy_aware_opener(follow_redirects=False, allow_cross_origin=False):
+    handlers = [_ScopedRedirectHandler(follow_redirects, allow_cross_origin)]
     if os.environ.get("PYTHONHTTPSVERIFY") == "0":
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
@@ -106,12 +128,23 @@ class Response(object):
         return "<holmes_http.Response %s>" % self.status_code
 
 
-def request(method, url, headers=None, body=None, role="none", timeout=15):
+def request(
+    method,
+    url,
+    headers=None,
+    body=None,
+    role="none",
+    timeout=15,
+    follow_redirects=False,
+    allow_cross_origin_redirects=False,
+):
     """Send one HTTP request and return a :class:`Response`.
 
     ``role`` is the credential-vault identity the request runs as (for example
     ``"user_a"``); it is a label for the endpoint ledger, credentials themselves go in
-    ``headers``. ``body`` may be a ``str`` or ``bytes``.
+    ``headers``. ``body`` may be a ``str`` or ``bytes``. By default redirects are NOT
+    auto-followed (preventing cross-origin SSO redirects from tripping EgressProxy 403);
+    pass ``follow_redirects=True`` for same-origin redirects.
     """
     method = str(method).upper()
     if method not in _METHODS:
@@ -138,7 +171,11 @@ def request(method, url, headers=None, body=None, role="none", timeout=15):
         })
 
     try:
-        with _build_proxy_aware_opener().open(req, timeout=timeout) as resp:
+        opener = _build_proxy_aware_opener(
+            follow_redirects=follow_redirects,
+            allow_cross_origin=allow_cross_origin_redirects,
+        )
+        with opener.open(req, timeout=timeout) as resp:
             raw = resp.read()
             text = raw.decode("utf-8", "replace")
             emit(resp.status, raw, resp.headers)
@@ -160,9 +197,24 @@ def request(method, url, headers=None, body=None, role="none", timeout=15):
     # as far as this script can tell nothing reached the target.
 
 
-def holmes_get(url, role="none", headers=None, timeout=15):
-    return request("GET", url, headers=headers, role=role, timeout=timeout)
+def holmes_get(url, role="none", headers=None, timeout=15, follow_redirects=False):
+    return request(
+        "GET",
+        url,
+        headers=headers,
+        role=role,
+        timeout=timeout,
+        follow_redirects=follow_redirects,
+    )
 
 
-def holmes_post(url, body=None, role="none", headers=None, timeout=15):
-    return request("POST", url, headers=headers, body=body, role=role, timeout=timeout)
+def holmes_post(url, body=None, role="none", headers=None, timeout=15, follow_redirects=False):
+    return request(
+        "POST",
+        url,
+        headers=headers,
+        body=body,
+        role=role,
+        timeout=timeout,
+        follow_redirects=follow_redirects,
+    )

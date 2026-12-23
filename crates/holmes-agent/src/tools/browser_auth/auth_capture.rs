@@ -7,6 +7,213 @@ use holmes_runtime::RuntimeBroker;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Default)]
+struct ParsedCurlAuth {
+    url: Option<String>,
+    origin_hint: Option<String>,
+    headers: BTreeMap<String, String>,
+    cookies: Option<String>,
+}
+
+fn split_posix_curl_tokens(raw: &str) -> Vec<String> {
+    let cleaned = raw.replace("\\\r\n", " ").replace("\\\n", " ");
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = cleaned.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                cur.push(c);
+            }
+        } else if in_double {
+            if c == '"' {
+                in_double = false;
+            } else if c == '\\' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else {
+                cur.push(c);
+            }
+        } else {
+            match c {
+                '\'' => in_single = true,
+                '"' => in_double = true,
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                }
+                ch if ch.is_whitespace() => {
+                    if !cur.is_empty() {
+                        tokens.push(std::mem::take(&mut cur));
+                    }
+                }
+                ch => cur.push(ch),
+            }
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn parse_curl_auth_material(curl_cmd: &str) -> ParsedCurlAuth {
+    let mut out = ParsedCurlAuth::default();
+    let tokens = split_posix_curl_tokens(curl_cmd);
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if tok.eq_ignore_ascii_case("curl") && i == 0 {
+            i += 1;
+            continue;
+        }
+        if matches!(tok, "--url") {
+            if let Some(u) = tokens.get(i + 1) {
+                out.url = Some(u.clone());
+                i += 2;
+                continue;
+            }
+        } else if let Some(rest) = tok.strip_prefix("--url=") {
+            out.url = Some(rest.to_string());
+            i += 1;
+            continue;
+        } else if matches!(tok, "-H" | "--header") {
+            if let Some(h) = tokens.get(i + 1)
+                && let Some((k, v)) = h.split_once(':')
+            {
+                let key = k.trim();
+                let val = v.trim();
+                if key.eq_ignore_ascii_case("cookie") {
+                    out.cookies = Some(val.to_string());
+                } else if key.eq_ignore_ascii_case("origin")
+                    || (key.eq_ignore_ascii_case("referer") && out.origin_hint.is_none())
+                {
+                    out.origin_hint = holmes_runtime::normalize_origin_entry(val);
+                } else if !key.is_empty() && !val.is_empty() {
+                    let kl = key.to_ascii_lowercase();
+                    if kl == "authorization"
+                        || kl.contains("token")
+                        || kl.contains("auth")
+                        || kl.contains("csrf")
+                        || kl.contains("xsrf")
+                        || kl.contains("session")
+                        || kl.contains("api-key")
+                        || kl.contains("apikey")
+                    {
+                        out.headers.insert(key.to_string(), val.to_string());
+                    }
+                }
+            }
+            i += 2;
+            continue;
+        } else if matches!(tok, "-b" | "--cookie") {
+            if let Some(c) = tokens.get(i + 1) {
+                out.cookies = Some(c.trim().to_string());
+            }
+            i += 2;
+            continue;
+        } else if !tok.starts_with('-')
+            && out.url.is_none()
+            && (tok.starts_with("http://") || tok.starts_with("https://"))
+        {
+            out.url = Some(tok.to_string());
+        }
+        i += 1;
+    }
+    out
+}
+
+fn is_third_party_telemetry_host(host: &str) -> bool {
+    let lc = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let known_collectors = [
+        "google-analytics.com",
+        "doubleclick.net",
+        "googletagmanager.com",
+        "sensorsdata.cn",
+        "umeng.com",
+        "clarity.ms",
+        "hm.baidu.com",
+        "sentry.io",
+        "segment.io",
+        "mixpanel.com",
+        "amplitude.com",
+    ];
+    if known_collectors
+        .iter()
+        .any(|d| lc == *d || lc.ends_with(&format!(".{d}")))
+    {
+        return true;
+    }
+    let first_label = lc.split('.').next().unwrap_or("");
+    matches!(
+        first_label,
+        "mcs" | "telemetry" | "beacon" | "analytics" | "metrics" | "tracking" | "collect"
+    )
+}
+
+fn cookie_string_has_auth_material(cookie_str: &str) -> bool {
+    for part in cookie_str.split(';') {
+        let Some((k, v)) = part.trim().split_once('=') else {
+            continue;
+        };
+        let kl = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        if val.is_empty() || holmes_runtime::is_masked_secret_placeholder(val) {
+            continue;
+        }
+        if val.starts_with("eyJ") && val.split('.').count() == 3 {
+            return true;
+        }
+        if matches!(
+            kl.as_str(),
+            "csrf" | "csrftoken" | "xsrf-token" | "_csrf" | "_ga" | "_gid" | "_fbp"
+        ) || kl.starts_with("utm_")
+            || kl.starts_with("monitor_")
+            || kl.contains("uuid")
+            || kl == "hasuserbehavior"
+        {
+            continue;
+        }
+        if [
+            "sess", "sid", "token", "jwt", "sso", "auth", "ticket", "digest", "userinfo",
+            "credential", "remember",
+        ]
+        .iter()
+        .any(|kw| kl.contains(kw))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn looks_like_non_http_loot_dsn(raw: &str) -> bool {
+    let lc = raw.trim().to_ascii_lowercase();
+    [
+        "mysql://",
+        "postgres://",
+        "postgresql://",
+        "mongodb://",
+        "mongodb+srv://",
+        "redis://",
+        "rediss://",
+        "mqtt://",
+        "mqtts://",
+        "amqp://",
+        "amqps://",
+        "jdbc:",
+        "ssh://",
+    ]
+    .iter()
+    .any(|pfx| lc.starts_with(pfx))
+}
+
 impl ToolExecutor {
     pub(super) fn execute_save_auth_profile(
         &self,
@@ -39,6 +246,9 @@ impl ToolExecutor {
         let login_url_opt = opt_str(&args, "login_url");
         let role_tier_opt = opt_str(&args, "role_tier");
         let source_opt = opt_str(&args, "source");
+        let curl_cmd_opt = opt_str(&args, "curl_command");
+        let explicit_cred_kind = opt_str(&args, "credential_kind")
+            .map(|s| s.trim().to_ascii_lowercase());
 
         let mut hdr_map = serde_json::Map::new();
         if !header_name.is_empty() && !header_value.is_empty() {
@@ -51,22 +261,223 @@ impl ToolExecutor {
                 }
             }
         }
-        if hdr_map.is_empty() && secret_opt.as_deref().is_none_or(|s| s.trim().is_empty()) {
-            return Err(
-                        "`save_auth_profile` requires either (`header_name` + `header_value`), `headers`, or `secret`"
-                            .into(),
-                    );
+
+        let mut query_params_map = serde_json::Map::new();
+        if let Some(qp_obj) = args.get("query_params").and_then(Value::as_object) {
+            for (k, v) in qp_obj {
+                let ck = k.trim();
+                if !ck.is_empty()
+                    && let Some(s) = v.as_str()
+                    && !holmes_runtime::is_masked_secret_placeholder(s)
+                {
+                    query_params_map.insert(ck.to_string(), Value::String(s.trim().to_string()));
+                }
+            }
+        }
+        if let (Some(qn), Some(qv)) = (
+            opt_str(&args, "query_param_name"),
+            opt_str(&args, "query_param_value"),
+        ) && !qn.trim().is_empty()
+            && !holmes_runtime::is_masked_secret_placeholder(&qv)
+        {
+            query_params_map
+                .entry(qn.trim().to_string())
+                .or_insert_with(|| Value::String(qv.trim().to_string()));
         }
 
         let cur_state = store.read_arc().map_err(|e| e.to_string())?;
         let mut allowed_origins: Vec<String> = Vec::new();
+        let mut cookie_domains: Vec<String> = Vec::new();
+        let mut curl_warning_note: Option<String> = None;
+
         let push_ao = |allowed_origins: &mut Vec<String>, raw: &str| {
-            if let Some(norm) = holmes_runtime::normalize_origin_entry(raw)
+            if let Some(norm) = holmes_runtime::normalize_origin_or_wildcard_entry(raw)
                 && !allowed_origins.contains(&norm)
             {
                 allowed_origins.push(norm);
             }
         };
+        let push_cd = |cookie_domains: &mut Vec<String>, raw: &str| {
+            if let Some(norm) = holmes_runtime::normalize_cookie_domain(raw)
+                && !cookie_domains.contains(&norm)
+            {
+                cookie_domains.push(norm);
+            }
+        };
+
+        if let Some(ref curl_raw) = curl_cmd_opt {
+            let parsed_curl = parse_curl_auth_material(curl_raw);
+            if let Some(ref c_cookie) = parsed_curl.cookies
+                && !c_cookie.trim().is_empty()
+            {
+                if header_name.is_empty() && header_value.is_empty() {
+                    header_name = "Cookie".into();
+                    header_value = c_cookie.clone();
+                }
+                hdr_map
+                    .entry("Cookie".to_string())
+                    .or_insert_with(|| Value::String(c_cookie.clone()));
+            }
+            for (hk, hv) in &parsed_curl.headers {
+                if header_name.is_empty() && header_value.is_empty() {
+                    header_name = hk.clone();
+                    header_value = hv.clone();
+                }
+                hdr_map
+                    .entry(hk.clone())
+                    .or_insert_with(|| Value::String(hv.clone()));
+            }
+            if let Some(ref u) = parsed_curl.url
+                && let Ok(parsed_u) = url::Url::parse(u)
+                && let Some(h) = parsed_u.host_str()
+            {
+                let h_lc = h.to_ascii_lowercase();
+                let in_scope = cur_state.is_network_in_scope(&h_lc, parsed_u.port_or_known_default());
+                let is_telemetry = is_third_party_telemetry_host(&h_lc);
+                let has_auth = parsed_curl.headers.keys().any(|k| {
+                    k.eq_ignore_ascii_case("authorization")
+                        || k.to_ascii_lowercase().contains("token")
+                }) || parsed_curl
+                    .cookies
+                    .as_deref()
+                    .is_some_and(cookie_string_has_auth_material);
+                if is_telemetry || !in_scope {
+                    let rescued = parsed_curl.origin_hint.as_deref().filter(|orig| {
+                        url::Url::parse(orig)
+                            .ok()
+                            .and_then(|ou| {
+                                ou.host_str().map(|oh| {
+                                    cur_state.is_network_in_scope(
+                                        &oh.to_ascii_lowercase(),
+                                        ou.port_or_known_default(),
+                                    )
+                                })
+                            })
+                            .unwrap_or(false)
+                    });
+                    if let Some(orig) = rescued
+                        && has_auth
+                    {
+                        push_ao(&mut allowed_origins, orig);
+                        curl_warning_note = Some(format!(
+                            "Rescued in-scope Origin '{orig}' from cURL targeting third-party/out-of-scope host '{h_lc}'."
+                        ));
+                    } else {
+                        return Err(format!(
+                            "Rejected cURL credential capture: URL host '{h_lc}' is a third-party telemetry/out-of-scope endpoint and lacks valid login session material for an in-scope target. Copy a cURL request to an authenticated in-scope API/page instead."
+                        ));
+                    }
+                } else {
+                    push_ao(&mut allowed_origins, u);
+                }
+            }
+        }
+
+        let is_loot = explicit_cred_kind.as_deref() == Some("loot")
+            || looks_like_non_http_loot_dsn(&header_value)
+            || secret_opt
+                .as_deref()
+                .is_some_and(looks_like_non_http_loot_dsn);
+
+        if is_loot {
+            let loot_secret = if !header_value.trim().is_empty() {
+                header_value.clone()
+            } else {
+                secret_opt.clone().unwrap_or_default()
+            };
+            if loot_secret.trim().is_empty()
+                || holmes_runtime::is_masked_secret_placeholder(&loot_secret)
+            {
+                return Err(
+                    "loot credential requires a non-empty unmasked `secret` or `header_value`"
+                        .into(),
+                );
+            }
+            let loot_notes = opt_str(&args, "notes").unwrap_or_default();
+            let mut loot_list: Vec<Value> = self
+                .broker
+                .fs_read("loot_credentials.json", None, None)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
+                .unwrap_or_default();
+            let fp = blake3::hash(loot_secret.as_bytes()).to_hex()[..8].to_string();
+            let loot_rec = json!({
+                "id": role,
+                "credential_kind": "loot",
+                "username": username_opt,
+                "secret_fingerprint": fp,
+                "notes": holmes_kernel::redact_inline_credentials_in_text(&loot_notes),
+                "source": source_opt.unwrap_or_else(|| ctx.actor_id.clone()),
+            });
+            if let Some(slot) = loot_list
+                .iter_mut()
+                .find(|e| e.get("id").and_then(Value::as_str) == Some(role.as_str()))
+            {
+                *slot = loot_rec;
+            } else {
+                loot_list.push(loot_rec);
+            }
+            let loot_json =
+                serde_json::to_string_pretty(&loot_list).unwrap_or_else(|_| "[]".into());
+            let _ = self.broker.fs_write(
+                ctx.actor,
+                &ctx.actor_id,
+                "loot_credentials.json",
+                loot_json.as_bytes(),
+            );
+            let meta = store
+                .store_artifact(
+                    ctx.actor,
+                    &ctx.actor_id,
+                    "application/json",
+                    format!("loot_credential:{role}"),
+                    loot_json.as_bytes(),
+                )
+                .map_err(|e| e.to_string())?;
+            let prim = Primitive {
+                id: format!("prim-loot-{role}"),
+                kind: "loot_credential".into(),
+                target: opt_str(&args, "origin").unwrap_or_else(|| "*".into()),
+                summary: format!(
+                    "Non-HTTP loot credential `{role}` (fingerprint={fp}) recorded in workspace/loot_credentials.json (isolated from HTTP auth_profiles.json)"
+                ),
+                conditions: Vec::new(),
+                artifact_hashes: [meta.hash.clone()].into_iter().collect(),
+                reusable_tool_id: None,
+                verified: false,
+                recorded_at_revision: 0,
+                ..Primitive::default()
+            };
+            let _ = store.record_primitive(ctx.actor, &ctx.actor_id, prim);
+            return Ok((
+                json!({
+                    "saved_role": role,
+                    "credential_kind": "loot",
+                    "saved_to": "workspace/loot_credentials.json",
+                    "secret_fingerprint": fp,
+                    "artifact_hash": meta.hash,
+                    "note": "Stored non-HTTP secret in isolated workspace/loot_credentials.json without polluting HTTP auth_profiles.json."
+                }),
+                None,
+            ));
+        }
+
+        // Reject empty or masked ghost HTTP profiles (`secret_fingerprint == ""`).
+        let has_real_hdr = hdr_map.values().any(|v| {
+            v.as_str()
+                .is_some_and(|s| !holmes_runtime::is_masked_secret_placeholder(s))
+        });
+        let has_real_qp = !query_params_map.is_empty();
+        let has_real_sec = secret_opt
+            .as_deref()
+            .is_some_and(|s| !holmes_runtime::is_masked_secret_placeholder(s));
+        if !has_real_hdr && !has_real_qp && !has_real_sec {
+            return Err(
+                "`save_auth_profile` requires real unmasked credential material via (`header_name` + `header_value`), `headers`, `query_params`, `curl_command`, or `secret` (empty or `<redacted>` placeholders are rejected)"
+                    .into(),
+            );
+        }
+
         for raw_ao in opt_str_vec(&args, "allowed_origins") {
             push_ao(&mut allowed_origins, &raw_ao);
         }
@@ -74,6 +485,17 @@ impl ToolExecutor {
             for tok in s.split([',', ';', ' ']) {
                 push_ao(&mut allowed_origins, tok);
             }
+        }
+        for raw_cd in opt_str_vec(&args, "cookie_domains") {
+            push_cd(&mut cookie_domains, &raw_cd);
+        }
+        if let Some(s) = opt_str(&args, "cookie_domains") {
+            for tok in s.split([',', ';', ' ']) {
+                push_cd(&mut cookie_domains, tok);
+            }
+        }
+        if let Some(s) = opt_str(&args, "cookie_domain") {
+            push_cd(&mut cookie_domains, &s);
         }
         for alias_key in ["origin", "target_origin"] {
             if let Some(s) = opt_str(&args, alias_key) {
@@ -192,7 +614,13 @@ impl ToolExecutor {
             "*".to_string()
         };
 
-        let notes = opt_str(&args, "notes").unwrap_or_default();
+        let mut notes = opt_str(&args, "notes").unwrap_or_default();
+        if let Some(warn) = curl_warning_note {
+            if !notes.is_empty() {
+                notes.push(' ');
+            }
+            notes.push_str(&warn);
+        }
         let mut entry_obj = serde_json::Map::new();
         entry_obj.insert("id".into(), Value::String(role.clone()));
         entry_obj.insert("role".into(), Value::String(role.clone()));
@@ -205,10 +633,19 @@ impl ToolExecutor {
         if !hdr_map.is_empty() {
             entry_obj.insert("headers".into(), Value::Object(hdr_map));
         }
+        if !query_params_map.is_empty() {
+            entry_obj.insert("query_params".into(), Value::Object(query_params_map));
+        }
         if !allowed_origins.is_empty() {
             entry_obj.insert(
                 "allowed_origins".into(),
                 Value::Array(allowed_origins.iter().cloned().map(Value::String).collect()),
+            );
+        }
+        if !cookie_domains.is_empty() {
+            entry_obj.insert(
+                "cookie_domains".into(),
+                Value::Array(cookie_domains.iter().cloned().map(Value::String).collect()),
             );
         }
         if let Some(u) = username_opt {

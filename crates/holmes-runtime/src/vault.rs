@@ -164,6 +164,138 @@ pub fn normalize_origin_entry(raw: &str) -> Option<String> {
     None
 }
 
+pub fn normalize_cookie_domain(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('.').trim_end_matches('.');
+    if trimmed.is_empty()
+        || trimmed.contains('*')
+        || trimmed.contains('/')
+        || trimmed.contains(':')
+        || trimmed.contains(' ')
+        || trimmed.parse::<IpAddr>().is_ok()
+    {
+        return None;
+    }
+    let lc = trimmed.to_ascii_lowercase();
+    let labels: Vec<&str> = lc.split('.').filter(|s| !s.is_empty()).collect();
+    if labels.len() < 2 {
+        return None;
+    }
+    if labels.len() == 2 && SECOND_LEVEL_PUBLIC_LABELS.contains(&labels[0]) && labels[1].len() == 2
+    {
+        return None;
+    }
+    Some(format!(".{lc}"))
+}
+
+pub fn normalize_origin_or_wildcard_entry(raw: &str) -> Option<String> {
+    if let Some(exact) = normalize_origin_entry(raw) {
+        return Some(exact);
+    }
+    let trimmed = raw.trim();
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://*.") {
+        ("https", r)
+    } else if let Some(r) = trimmed.strip_prefix("http://*.") {
+        ("http", r)
+    } else {
+        return None;
+    };
+    let host_part = rest.split('/').next().unwrap_or("").trim();
+    let (dom_raw, port_opt) = match host_part.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (host_part, None),
+    };
+    let norm_dom = normalize_cookie_domain(dom_raw)?;
+    let dom = norm_dom.trim_start_matches('.');
+    if let Some(p) = port_opt {
+        let port_num: u16 = p.parse().ok()?;
+        Some(format!("{scheme}://*.{dom}:{port_num}"))
+    } else {
+        Some(format!("{scheme}://*.{dom}"))
+    }
+}
+
+fn extract_cookie_domains_from_obj(obj: &Map<String, Value>) -> Vec<String> {
+    let mut domains = Vec::new();
+    let mut push_dom = |s: &str| {
+        if let Some(norm) = normalize_cookie_domain(s)
+            && !domains.contains(&norm)
+        {
+            domains.push(norm);
+        }
+    };
+    if let Some(arr) = obj.get("cookie_domains").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                push_dom(s);
+            }
+        }
+    } else if let Some(s) = obj.get("cookie_domains").and_then(Value::as_str) {
+        for tok in s.split([',', ';', ' ']) {
+            push_dom(tok);
+        }
+    }
+    if let Some(s) = obj.get("cookie_domain").and_then(Value::as_str) {
+        push_dom(s);
+    }
+    domains
+}
+
+fn extract_wildcard_allowed_origins_from_obj(
+    obj: &Map<String, Value>,
+) -> Vec<(String, String, Option<u16>)> {
+    let mut out = Vec::new();
+    let mut push_wc = |s: &str| {
+        if let Some(norm) = normalize_origin_or_wildcard_entry(s)
+            && norm.contains("://*.")
+            && let Some((scheme, rest)) = norm.split_once("://*.")
+        {
+            let (dom, port_opt) = match rest.split_once(':') {
+                Some((d, p)) => (d.to_string(), p.parse::<u16>().ok()),
+                None => (rest.to_string(), None),
+            };
+            let key = (scheme.to_string(), dom, port_opt);
+            if !out.contains(&key) {
+                out.push(key);
+            }
+        }
+    };
+    if let Some(arr) = obj.get("allowed_origins").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                push_wc(s);
+            }
+        }
+    } else if let Some(s) = obj.get("allowed_origins").and_then(Value::as_str) {
+        for tok in s.split([',', ';', ' ']) {
+            push_wc(tok);
+        }
+    }
+    out
+}
+
+fn extract_allowed_origins_with_wildcards_from_obj(obj: &Map<String, Value>) -> Vec<String> {
+    let mut origins = extract_allowed_origins_from_obj(obj);
+    let mut push_wc = |s: &str| {
+        if let Some(norm) = normalize_origin_or_wildcard_entry(s)
+            && !origins.contains(&norm)
+        {
+            origins.push(norm);
+        }
+    };
+    if let Some(arr) = obj.get("allowed_origins").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                push_wc(s);
+            }
+        }
+    } else if let Some(s) = obj.get("allowed_origins").and_then(Value::as_str) {
+        for tok in s.split([',', ';', ' ']) {
+            push_wc(tok);
+        }
+    }
+    origins
+}
+
 fn extract_allowed_origins_from_obj(obj: &Map<String, Value>) -> Vec<String> {
     let mut origins = Vec::new();
     let push_orig = |origins: &mut Vec<String>, s: &str| {
@@ -245,11 +377,21 @@ pub fn json_contains_unmasked_auth_secrets(val: &Value) -> bool {
                 "password",
                 "token",
                 "access_token",
+                "query_param_value",
             ] {
                 if let Some(s) = obj.get(sk).and_then(Value::as_str)
                     && !is_masked_secret_placeholder(s)
                 {
                     return true;
+                }
+            }
+            if let Some(qmap) = obj.get("query_params").and_then(Value::as_object) {
+                for qv in qmap.values() {
+                    if let Some(s) = qv.as_str()
+                        && !is_masked_secret_placeholder(s)
+                    {
+                        return true;
+                    }
                 }
             }
             if let Some(hmap) = obj.get("headers").and_then(Value::as_object) {
@@ -406,6 +548,13 @@ pub fn normalize_vault_profiles_json(val: &Value) -> std::result::Result<Vec<Val
                         | "access_token"
                         | "cookies"
                         | "cookie"
+                        | "cookie_domains"
+                        | "cookie_domain"
+                        | "query_params"
+                        | "query_param_name"
+                        | "query_param_value"
+                        | "query_param_names"
+                        | "credential_kind"
                         | "notes"
                 )
             {
@@ -433,7 +582,35 @@ pub fn normalize_vault_profiles_json(val: &Value) -> std::result::Result<Vec<Val
             hv = fs.to_string();
         }
 
-        let allowed_origins = extract_allowed_origins_from_obj(obj);
+        let allowed_origins = extract_allowed_origins_with_wildcards_from_obj(obj);
+        let cookie_domains = extract_cookie_domains_from_obj(obj);
+        let mut query_params = Map::new();
+        if let Some(qp_obj) = obj.get("query_params").and_then(Value::as_object) {
+            for (qk, qv) in qp_obj {
+                let clean_k = qk.trim();
+                if !clean_k.is_empty()
+                    && let Some(sv) = qv.as_str()
+                    && !is_masked_secret_placeholder(sv)
+                {
+                    query_params.insert(clean_k.to_string(), Value::String(sv.trim().to_string()));
+                }
+            }
+        }
+        if let (Some(qn), Some(qv)) = (
+            obj.get("query_param_name").and_then(Value::as_str),
+            obj.get("query_param_value").and_then(Value::as_str),
+        ) && !qn.trim().is_empty()
+            && !is_masked_secret_placeholder(qv)
+        {
+            query_params
+                .entry(qn.trim().to_string())
+                .or_insert_with(|| Value::String(qv.trim().to_string()));
+        }
+        let credential_kind = obj
+            .get("credential_kind")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| matches!(s.as_str(), "http_session" | "loot"));
         let role_tier = infer_role_tier(&role, obj.get("role_tier").and_then(Value::as_str));
         let username = obj
             .get("username")
@@ -490,6 +667,18 @@ pub fn normalize_vault_profiles_json(val: &Value) -> std::result::Result<Vec<Val
             "allowed_origins".into(),
             Value::Array(allowed_origins.into_iter().map(Value::String).collect()),
         );
+        if !cookie_domains.is_empty() {
+            out.insert(
+                "cookie_domains".into(),
+                Value::Array(cookie_domains.into_iter().map(Value::String).collect()),
+            );
+        }
+        if !query_params.is_empty() {
+            out.insert("query_params".into(), Value::Object(query_params));
+        }
+        if let Some(ck) = credential_kind {
+            out.insert("credential_kind".into(), Value::String(ck));
+        }
         if !hn.is_empty() {
             out.insert("header_name".into(), Value::String(hn));
         }
@@ -619,8 +808,11 @@ pub fn normalize_vault_profiles_json(val: &Value) -> std::result::Result<Vec<Val
                     || map.contains_key("headers")
                     || map.contains_key("bearer")
                     || map.contains_key("cookies")
+                    || map.contains_key("query_params")
+                    || map.contains_key("query_param_value")
                     || map.contains_key("secret")
                     || map.contains_key("allowed_origins")
+                    || map.contains_key("cookie_domains")
                     || map.contains_key("secret_fingerprint"))
             {
                 return Ok(normalize_single_obj(None, map).into_iter().collect());
@@ -676,11 +868,26 @@ pub fn normalize_vault_profiles_json(val: &Value) -> std::result::Result<Vec<Val
 }
 
 fn entry_has_real_secret(obj: &Map<String, Value>) -> bool {
-    for k in ["header_value", "bearer", "cookies", "secret"] {
+    for k in [
+        "header_value",
+        "bearer",
+        "cookies",
+        "secret",
+        "query_param_value",
+    ] {
         if let Some(s) = obj.get(k).and_then(Value::as_str)
             && !is_masked_secret_placeholder(s)
         {
             return true;
+        }
+    }
+    if let Some(qmap) = obj.get("query_params").and_then(Value::as_object) {
+        for qv in qmap.values() {
+            if let Some(s) = qv.as_str()
+                && !is_masked_secret_placeholder(s)
+            {
+                return true;
+            }
         }
     }
     if let Some(hmap) = obj.get("headers").and_then(Value::as_object) {
@@ -793,7 +1000,30 @@ pub fn merge_vault_profiles(
         {
             merged.insert("allowed_origins".into(), Value::Array(ao.clone()));
         }
+        if let Some(cd) = next.get("cookie_domains").and_then(Value::as_array)
+            && !cd.is_empty()
+        {
+            let mut combined: Vec<Value> = merged
+                .get("cookie_domains")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for item in cd {
+                if !combined.contains(item) {
+                    combined.push(item.clone());
+                }
+            }
+            merged.insert("cookie_domains".into(), Value::Array(combined));
+        }
+        if let Some(ck) = next.get("credential_kind") {
+            merged.insert("credential_kind".into(), ck.clone());
+        }
         if entry_has_real_secret(next) {
+            if let Some(next_qp) = next.get("query_params").and_then(Value::as_object)
+                && !next_qp.is_empty()
+            {
+                merged.insert("query_params".into(), Value::Object(next_qp.clone()));
+            }
             for sec_k in ["header_name", "header_value", "bearer", "cookies", "secret"] {
                 if let Some(v) = next.get(sec_k) {
                     merged.insert(sec_k.to_string(), v.clone());
@@ -962,6 +1192,29 @@ fn infer_auth_kind_and_fingerprint(obj: &Map<String, Value>) -> (String, String)
             }
         }
     }
+    if let Some(qmap) = obj.get("query_params").and_then(Value::as_object) {
+        for (qk, qv) in qmap {
+            if let Some(s) = qv.as_str()
+                && !is_masked_secret_placeholder(s)
+            {
+                secret_parts.push(format!("query:{qk}={s}"));
+                if kind.is_empty() {
+                    kind = "query_param".into();
+                }
+            }
+        }
+    }
+    if let (Some(qn), Some(qv)) = (
+        obj.get("query_param_name").and_then(Value::as_str),
+        obj.get("query_param_value").and_then(Value::as_str),
+    ) && !qn.trim().is_empty()
+        && !is_masked_secret_placeholder(qv)
+    {
+        secret_parts.push(format!("query:{}={}", qn.trim(), qv.trim()));
+        if kind.is_empty() {
+            kind = "query_param".into();
+        }
+    }
     if let Some(sec) = obj
         .get("secret")
         .and_then(Value::as_str)
@@ -1009,7 +1262,12 @@ pub fn build_redacted_projection_array(vault_entries: &[Value]) -> Value {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&role);
         let role_tier = infer_role_tier(&role, obj.get("role_tier").and_then(Value::as_str));
-        let allowed_origins = extract_allowed_origins_from_obj(obj);
+        let allowed_origins = extract_allowed_origins_with_wildcards_from_obj(obj);
+        let cookie_domains = extract_cookie_domains_from_obj(obj);
+        let query_param_names: Vec<String> =
+            extract_profile_query_params(&Value::Object(obj.clone()))
+                .into_keys()
+                .collect();
         let username_hint = obj
             .get("username")
             .and_then(Value::as_str)
@@ -1102,6 +1360,21 @@ pub fn build_redacted_projection_array(vault_entries: &[Value]) -> Value {
             "allowed_origins".into(),
             Value::Array(allowed_origins.into_iter().map(Value::String).collect()),
         );
+        if !cookie_domains.is_empty() {
+            entry.insert(
+                "cookie_domains".into(),
+                Value::Array(cookie_domains.into_iter().map(Value::String).collect()),
+            );
+        }
+        if !query_param_names.is_empty() {
+            entry.insert(
+                "query_param_names".into(),
+                Value::Array(query_param_names.into_iter().map(Value::String).collect()),
+            );
+        }
+        if let Some(ck) = obj.get("credential_kind").and_then(Value::as_str) {
+            entry.insert("credential_kind".into(), Value::String(ck.to_string()));
+        }
         entry.insert(
             "username_hint".into(),
             match username_hint {
@@ -1475,15 +1748,52 @@ pub fn profile_allows_target_origin(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(&role);
+    if obj
+        .get("credential_kind")
+        .and_then(Value::as_str)
+        .is_some_and(|k| k.eq_ignore_ascii_case("loot"))
+    {
+        return Err(format!(
+            "Origin-Pinning denied: non-HTTP loot credential '{role}' cannot be injected into HTTP requests"
+        ));
+    }
     let Some(target_origin) = normalize_origin_entry(target_url) else {
         return Err(format!(
             "Origin-Pinning denied: target URL '{target_url}' does not have a valid HTTP(S) Web Origin"
         ));
     };
     let allowed_origins = extract_allowed_origins_from_obj(obj);
-    if !allowed_origins.is_empty() {
+    let wildcard_origins = extract_wildcard_allowed_origins_from_obj(obj);
+    let cookie_domains = extract_cookie_domains_from_obj(obj);
+    if !allowed_origins.is_empty() || !wildcard_origins.is_empty() || !cookie_domains.is_empty() {
         if allowed_origins.iter().any(|ao| ao == &target_origin) {
             return Ok(());
+        }
+        if let Ok(parsed) = Url::parse(target_url.trim())
+            && let Some(host_raw) = parsed.host_str()
+        {
+            let clean_host = host_raw
+                .trim_matches(['[', ']'])
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            let port = parsed.port_or_known_default();
+            if state.is_network_in_scope(&clean_host, port)
+                && !state.is_target_str_out_of_focus(&target_origin)
+            {
+                let scheme = parsed.scheme().to_ascii_lowercase();
+                let matches_wc = wildcard_origins.iter().any(|(ws, dom, wp)| {
+                    ws == &scheme
+                        && (clean_host == *dom || clean_host.ends_with(&format!(".{dom}")))
+                        && wp.is_none_or(|p| port == Some(p))
+                });
+                let matches_cookie_dom = cookie_domains.iter().any(|cd| {
+                    let dom = cd.trim_start_matches('.');
+                    clean_host == dom || clean_host.ends_with(&format!(".{dom}"))
+                });
+                if matches_wc || matches_cookie_dom {
+                    return Ok(());
+                }
+            }
         }
         if profile_id.starts_with("browser_auto_")
             && allowed_origins
@@ -1493,8 +1803,8 @@ pub fn profile_allows_target_origin(
             return Ok(());
         }
         return Err(format!(
-            "Origin-Pinning denied: auth_profile '{role}' is pinned to {:?} and cannot send credentials to '{target_origin}'",
-            allowed_origins
+            "Origin-Pinning denied: auth_profile '{role}' is pinned to {:?} (cookie_domains={:?}) and cannot send credentials to '{target_origin}'",
+            allowed_origins, cookie_domains
         ));
     }
 
@@ -1563,6 +1873,13 @@ pub fn extract_profile_headers(profile: &Value) -> BTreeMap<String, String> {
     let Some(obj) = profile.as_object() else {
         return out;
     };
+    if obj
+        .get("credential_kind")
+        .and_then(Value::as_str)
+        .is_some_and(|k| k.eq_ignore_ascii_case("loot"))
+    {
+        return out;
+    }
     if let (Some(hn), Some(hv)) = (
         obj.get("header_name").and_then(Value::as_str),
         obj.get("header_value").and_then(Value::as_str),
@@ -1599,6 +1916,66 @@ pub fn extract_profile_headers(profile: &Value) -> BTreeMap<String, String> {
         }
     }
     out
+}
+
+/// Extract URL query-parameter credentials (`query_params` map or `query_param_name`/`query_param_value`)
+/// from a Vault profile (`v4.6.9`). Returns empty for non-HTTP `loot` credentials.
+pub fn extract_profile_query_params(profile: &Value) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Some(obj) = profile.as_object() else {
+        return out;
+    };
+    if obj
+        .get("credential_kind")
+        .and_then(Value::as_str)
+        .is_some_and(|k| k.eq_ignore_ascii_case("loot"))
+    {
+        return out;
+    }
+    if let Some(qmap) = obj.get("query_params").and_then(Value::as_object) {
+        for (k, v) in qmap {
+            let ck = k.trim();
+            if !ck.is_empty()
+                && let Some(s) = v.as_str().filter(|s| !is_masked_secret_placeholder(s))
+            {
+                out.insert(ck.to_string(), s.trim().to_string());
+            }
+        }
+    }
+    if let (Some(qn), Some(qv)) = (
+        obj.get("query_param_name").and_then(Value::as_str),
+        obj.get("query_param_value").and_then(Value::as_str),
+    ) && !qn.trim().is_empty()
+        && !is_masked_secret_placeholder(qv)
+    {
+        out.entry(qn.trim().to_string())
+            .or_insert_with(|| qv.trim().to_string());
+    }
+    out
+}
+
+/// Append query-parameter credentials to `raw_url` without overwriting query keys already supplied
+/// explicitly in `raw_url` (`v4.6.9`).
+pub fn apply_query_params_to_url(raw_url: &str, qp: &BTreeMap<String, String>) -> String {
+    if qp.is_empty() {
+        return raw_url.to_string();
+    }
+    let Ok(mut parsed) = Url::parse(raw_url) else {
+        return raw_url.to_string();
+    };
+    let existing_keys: BTreeSet<String> = parsed
+        .query_pairs()
+        .map(|(k, _)| k.to_string())
+        .collect();
+    {
+        let mut pairs = parsed.query_pairs_mut();
+        for (k, v) in qp {
+            if !existing_keys.contains(k) {
+                pairs.append_pair(k, v);
+            }
+        }
+    }
+    parsed.to_string()
 }
 
 pub fn find_vault_profile_by_name<'a>(entries: &'a [Value], name: &str) -> Option<&'a Value> {

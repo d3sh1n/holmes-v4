@@ -44,9 +44,7 @@ pub(crate) fn is_stateful_mutating_spec(spec: &VerificationSpec) -> bool {
         }),
         VerificationSpec::CommandPoC { .. } => true,
         VerificationSpec::BrowserCheck { steps, .. } => !steps.is_empty(),
-        VerificationSpec::StaticCodeProof {
-            harness_command, ..
-        } => harness_command.is_some(),
+        VerificationSpec::StaticCodeProof { .. } => false,
         VerificationSpec::CrashTrace { .. } => false,
         VerificationSpec::HttpRace {
             setup_steps,
@@ -83,7 +81,10 @@ pub(crate) fn inspect_receipt_linked_stage1_reentry(
         return Stage1ReentryDisposition::RunStage1Normally;
     };
     if last.verification_hash.as_deref() != Some(spec_hash)
-        || last.outcome != VerificationOutcome::Inconclusive
+        || !matches!(
+            last.outcome,
+            VerificationOutcome::Inconclusive | VerificationOutcome::Tier1ReplayedPendingReview
+        )
     {
         return Stage1ReentryDisposition::RunStage1Normally;
     }
@@ -92,7 +93,11 @@ pub(crate) fn inspect_receipt_linked_stage1_reentry(
         .iter()
         .filter(|r| {
             r.verification_hash.as_deref() == Some(spec_hash)
-                && r.outcome == VerificationOutcome::Inconclusive
+                && matches!(
+                    r.outcome,
+                    VerificationOutcome::Inconclusive
+                        | VerificationOutcome::Tier1ReplayedPendingReview
+                )
                 && r.summary.contains("tier2_blind_judge error")
         })
         .count();

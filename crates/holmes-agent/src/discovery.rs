@@ -2833,8 +2833,21 @@ async fn run_discovery_agent_inner(
             }
             let current = opts.store.load_run(&opts.program_id, &opts.run_id)?;
             let is_finish = call.name == "finish_discovery_run";
-            let rejected_by_budget =
-                !is_finish && current.used_tool_calls >= current.policy.max_tool_calls;
+            // `v4.6.9`: Grant a bounded +2 reserve burst beyond `max_tool_calls` specifically for
+            // newly discovered cross-domain roots/API gateways so depth-1 CNAME/SAN leads are not
+            // stranded at `NOT yet enumerated — budget exhausted`.
+            const CROSS_DOMAIN_RESERVE_TOOL_CALLS: u32 = 2;
+            let is_cross_domain_reserve_call = matches!(
+                call.name.as_str(),
+                "run_local_discovery_pipeline" | "upsert_discovered_asset"
+            ) && current.used_tool_calls
+                < current
+                    .policy
+                    .max_tool_calls
+                    .saturating_add(CROSS_DOMAIN_RESERVE_TOOL_CALLS);
+            let rejected_by_budget = !is_finish
+                && current.used_tool_calls >= current.policy.max_tool_calls
+                && !is_cross_domain_reserve_call;
 
             let (content, ok, executed) = if rejected_by_budget {
                 (

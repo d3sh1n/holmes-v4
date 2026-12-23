@@ -187,7 +187,7 @@ impl ContextCompiler {
                 params.appendix.filter(|s| !s.trim().is_empty()),
             )
         };
-        let (whitebox_profile_block, whitebox_coverage_block) = if is_pure_whitebox {
+        let (whitebox_profile_block, whitebox_coverage_block) = if state_r.has_repo_target() {
             let target_repo = lens_target
                 .strip_prefix("repo:")
                 .map(|r| r.split('/').next().unwrap_or(r).trim().to_string())
@@ -220,7 +220,14 @@ impl ContextCompiler {
                 }
             }
             let cov = broker.compute_whitebox_coverage(state_r);
-            let c_text = cov.render_compact_delta(target_repo.as_deref(), 1_200);
+            let mut c_text = cov.render_compact_delta(target_repo.as_deref(), 1_400);
+            let rt_line = broker.render_host_runtimes_summary();
+            if !rt_line.is_empty() {
+                if !c_text.is_empty() {
+                    c_text.push('\n');
+                }
+                c_text.push_str(&rt_line);
+            }
             (p_text, c_text)
         } else {
             (String::new(), String::new())
@@ -688,11 +695,21 @@ impl ContextCompiler {
         if state_r.is_pure_whitebox() {
             system.push_str("\n\n");
             system.push_str(crate::prompts::STRATEGIST_WHITEBOX_ADDENDUM);
+        } else if state_r.has_repo_target() {
+            system.push_str("\n\n");
+            system.push_str(crate::prompts::STRATEGIST_GREYBOX_ADDENDUM);
+        }
+        if state_r.has_repo_target() {
             let cov = broker.compute_whitebox_coverage(state_r);
-            let delta = cov.render_compact_delta(None, 1_400);
+            let delta = cov.render_compact_delta(None, 1_500);
             if !delta.is_empty() {
                 risk_section.push_str("\n\n");
                 risk_section.push_str(&delta);
+            }
+            let rt_line = broker.render_host_runtimes_summary();
+            if !rt_line.is_empty() {
+                risk_section.push_str("\n\n");
+                risk_section.push_str(&rt_line);
             }
         }
         let estate_section =

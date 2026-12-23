@@ -288,15 +288,15 @@ impl ToolExecutor {
                     ));
                     continue;
                 }
-                if !ctx.actor_id.starts_with("spec-repair") {
-                    effective_target = None;
-                    if existing.claim_kind.is_some() {
-                        effective_claim_kind = None;
-                    }
+                effective_target = None;
+                if existing.claim_kind.is_some() {
+                    effective_claim_kind = None;
                 }
             }
 
-            let effective_claim = if existing.status == FindingStatus::Candidate {
+            let effective_claim = if existing.status == FindingStatus::Candidate
+                || ctx.actor == ActorRole::Operator
+            {
                 opt_str(&item, "claim")
                     .map(|c| clip_utf8_bytes(c.trim(), 512))
                     .filter(|c| !c.is_empty() && existing.claim.as_deref() != Some(c.as_str()))

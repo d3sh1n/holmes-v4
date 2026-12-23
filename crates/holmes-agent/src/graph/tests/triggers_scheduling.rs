@@ -150,6 +150,9 @@ async fn slice3_graph_cursors_migration_e0_to_e6_and_reactor_dispatch_trace() {
             if f.status == FindingStatus::Verified
                 && f.instances[0].status == InstanceVerificationStatus::Verified
                 && st.intents["int-seed-1"].status == IntentStatus::Completed
+                && !st.findings["f-preexisting-fixture"]
+                    .verifications
+                    .is_empty()
             {
                 break;
             }
@@ -161,8 +164,9 @@ async fn slice3_graph_cursors_migration_e0_to_e6_and_reactor_dispatch_trace() {
         "GraphReactor E2 + E3 must complete worker seed intent and verify finding + child instance",
     );
 
+    // `v4.6.8`: Crash-orphaned `ver=0` Candidate findings are automatically recovered on startup.
     assert!(
-        store.read_arc().unwrap().findings["f-preexisting-fixture"]
+        !store.read_arc().unwrap().findings["f-preexisting-fixture"]
             .verifications
             .is_empty()
     );
@@ -479,8 +483,15 @@ fn issue_101_slice4_pure_trigger_predicates_matrix_e0_to_e6() {
         mission_started_rev: 5,
         ..GraphCursors::default()
     };
-    // Both unseeded pre-mission finding AND seeded `dispatched_verifier_specs` are ignored initially
-    assert!(evaluate_e3_pending_verification(&st_e3, true, &inflight_idle, &cur_e3).is_empty());
+    // `v4.6.8`: Unverified `ver=0` Candidate is recovered even when `proposed_at_revision <= mission_started_rev`;
+    // once seeded into `dispatched_verifier_specs`, duplicate dispatch is suppressed until spec hash changes.
+    assert_eq!(
+        evaluate_e3_pending_verification(&st_e3, true, &inflight_idle, &cur_e3),
+        vec![VerifierTarget {
+            key: "f-pre".into(),
+            spec_hash: old_hash.clone(),
+        }]
+    );
     cur_e3
         .dispatched_verifier_specs
         .insert("f-pre".into(), old_hash);
